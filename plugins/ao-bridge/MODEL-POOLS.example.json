@@ -1,0 +1,14 @@
+{
+  "pools": {
+    "worker": [
+      {"channel":"ao-codex","harness":"codex","model":"example-code","family":"openai","weight":3,"effort":"high","enabled":true},
+      {"channel":"ao-kimi","harness":"kimi","model":"kimi-code/example","family":"kimi","weight":2,"effort":"medium","enabled":true}
+    ],
+    "planner": [
+      {"channel":"ao-codex","harness":"codex","model":"example-plan","family":"openai","weight":3,"enabled":true}
+    ],
+    "reviewer": [
+      {"channel":"ao-kimi","harness":"kimi","model":"kimi-code/example-review","family":"kimi","weight":2,"enabled":true}
+    ]
+  }
+}

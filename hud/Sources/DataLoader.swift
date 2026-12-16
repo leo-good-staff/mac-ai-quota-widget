@@ -1,0 +1,317 @@
+import Foundation
+
+/// Prefer the standalone snapshot. The bridge is optional and only owns routing in v2.
+final class DataLoader: ObservableObject {
+    @Published private(set) var widget: WidgetSnapshot?
+    @Published private(set) var ao: AOSnapshot?
+    @Published private(set) var aoAvailable = false
+    @Published private(set) var aoOnline = AOBridgeHealthTracker().isOnline
+    @Published private(set) var lastUpdated: Date?
+    @Published private(set) var autoRefreshEnabled: Bool = true
+    @Published private(set) var togglingAutoRefresh: Bool = false
+    @Published private(set) var manualRefreshing: Bool = false
+    @Published private(set) var refreshDone: Int = 0
+    @Published private(set) var refreshTotal: Int = 0
+    @Published private(set) var pendingChannels: Set<String> = []
+    @Published private(set) var pacingSettings = AOPacingSettings(enabled: true, surplusBoostEnabled: true)
+    @Published private(set) var pacingConfigError: String?
+
+    let pacingConfigURL: URL
+    static let daemonPath = NSHomeDirectory() + "/.local/bin/ai-quota-daemon"
+    static let bridgePath = NSHomeDirectory() + "/.local/bin/ao-quota-bridge"
+    private let snapshotQueue = DispatchQueue(label: "quota.snapshot", qos: .userInitiated)
+    private let quotaURL: URL
+    private let snapshotURL: URL?
+    private let manualSnapshotURL: URL
+    private let aoURL: URL
+    private let session: URLSession
+    private var timer: Timer?
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var manualFileSource: DispatchSourceFileSystemObject?
+    private var refreshing = false
+    private var aoHealth = AOBridgeHealthTracker()
+    private var loadingAOSnapshot = false
+    private var needsAOSnapshotReload = false
+
+    init(
+        quotaURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/ai-quota-hud/quota-snapshot.json"),
+        snapshotURL: URL? = nil,
+        manualSnapshotURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ao/state/quota-bridge/manual-widget-snapshot.json"),
+        aoURL: URL = URL(string: "http://127.0.0.1:17786/v1/snapshot")!,
+        pacingConfigURL: URL = PacingConfigStore.defaultURL
+    ) {
+        self.quotaURL = quotaURL
+        self.snapshotURL = snapshotURL
+        self.manualSnapshotURL = manualSnapshotURL
+        self.aoURL = aoURL
+        self.pacingConfigURL = pacingConfigURL
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:] // never go through a system proxy
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.session = URLSession(configuration: config)
+    }
+
+    func start() {
+        startPollingTimer() // Local reads and health probes continue while collection is paused.
+        startFileWatch()
+        refresh()
+    }
+
+    func stop() {
+        stopPollingTimer()
+        fileSource?.cancel()
+        fileSource = nil
+        manualFileSource?.cancel()
+        manualFileSource = nil
+    }
+
+    private func startPollingTimer() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    private func stopPollingTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        loadWidgetSnapshot()
+        loadAOSnapshot()
+        refreshing = false
+    }
+
+    func setPacingEnabled(_ enabled: Bool) {
+        updatePacingConfig(enabled: enabled, surplusBoostEnabled: nil)
+    }
+
+    func setSurplusBoostEnabled(_ enabled: Bool) {
+        updatePacingConfig(enabled: nil, surplusBoostEnabled: enabled)
+    }
+
+    private func updatePacingConfig(enabled: Bool?, surplusBoostEnabled: Bool?) {
+        do {
+            try PacingConfigStore.updateToggle(at: pacingConfigURL, enabled: enabled,
+                                               surplusBoostEnabled: surplusBoostEnabled)
+            pacingConfigError = nil
+            loadAOSnapshot()
+        } catch {
+            pacingConfigError = "配置保存失败，请检查文件或稍后重试"
+        }
+    }
+
+    func setAutoRefresh(_ enabled: Bool) {
+        guard !togglingAutoRefresh else { return }
+        togglingAutoRefresh = true
+        let daemon = FileManager.default.isExecutableFile(atPath: Self.daemonPath)
+        let args = ["auto-refresh", enabled ? "on" : "off"]
+        Task { @MainActor in
+            defer { self.togglingAutoRefresh = false; self.refresh() }
+            let primary = daemon ? Self.daemonPath : Self.bridgePath
+            guard (try? await CommandRunner.run([primary] + args, timeoutSec: 20)) != nil else { return }
+            self.autoRefreshEnabled = enabled
+            if daemon && self.aoAvailable {
+                _ = try? await CommandRunner.run([Self.bridgePath] + args, timeoutSec: 20)
+            }
+        }
+    }
+
+    // MARK: - Local snapshots
+
+    private func loadWidgetSnapshot() {
+        let url = snapshotURL
+        let manualURL = manualSnapshotURL
+        snapshotQueue.async { [weak self] in
+            guard let self else { return }
+            func readRoot(_ u: URL) -> [String: Any]? {
+                guard let data = try? Data(contentsOf: u),
+                      let obj = try? JSONSerialization.jsonObject(with: data),
+                      let root = obj as? [String: Any] else { return nil }
+                return root
+            }
+            if let root = readRoot(self.quotaURL), root["schema_version"] as? Int == 2,
+               root["channels"] is [Any] {
+                let parsed = QuotaSnapshotV2Parser.parse(root)
+                DispatchQueue.main.async {
+                    if self.widget?.autoRefreshEnabled == nil { self.startFileWatch() }
+                    self.widget = parsed
+                    if !self.togglingAutoRefresh { self.autoRefreshEnabled = parsed.autoRefreshEnabled ?? true }
+                    self.lastUpdated = Date()
+                }
+                return
+            }
+            let native = url.flatMap(readRoot)
+            let manual = readRoot(manualURL)
+            let roots = WidgetSnapshotParser.orderedRoots(native, manual)
+            guard let root = roots.first else {
+                return // keep previous data on transient read failure
+            }
+            let parsed = WidgetSnapshotParser.parse(root)
+            let other = parsed.channels.contains(where: \.needsAntigravityBackup)
+                ? roots.dropFirst().first.map { WidgetSnapshotParser.parse($0) } : nil
+            DispatchQueue.main.async {
+                self.widget = parsed.preservingAntigravity(from: other, previous: self.widget)
+                self.lastUpdated = Date()
+            }
+        }
+    }
+
+    private func startFileWatch() {
+        fileSource?.cancel()
+        manualFileSource?.cancel()
+        if FileManager.default.fileExists(atPath: quotaURL.path) {
+            fileSource = watchFile(quotaURL)
+            manualFileSource = nil
+        } else {
+            fileSource = snapshotURL.flatMap(watchFile)
+            manualFileSource = watchFile(manualSnapshotURL)
+        }
+    }
+
+    private func watchFile(_ url: URL) -> DispatchSourceFileSystemObject? {
+        let fd = open(url.path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .extend],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            // file may have been replaced atomically; re-arm then reload
+            self.startFileWatch()
+            self.loadWidgetSnapshot()
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
+    // MARK: - Streaming manual refresh
+
+    func refreshNow() {
+        loadWidgetSnapshot()
+        loadAOSnapshot()
+        guard !manualRefreshing else { return }
+        manualRefreshing = true
+        refreshDone = 0
+        refreshTotal = RefreshStreamParser.allProviders.count
+        pendingChannels = Set(RefreshStreamParser.allChannelIDs)
+        let daemon = FileManager.default.isExecutableFile(atPath: Self.daemonPath)
+        let tool = daemon ? Self.daemonPath : Self.bridgePath
+        Task { @MainActor in
+            defer {
+                self.manualRefreshing = false
+                self.pendingChannels = []
+                self.refresh()
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: tool)
+            proc.arguments = ["refresh-now", "--stream"]
+            let home = NSHomeDirectory()
+            proc.environment = ["HOME": home, "LANG": "en_US.UTF-8",
+                                "PATH": home + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            do {
+                try proc.run()
+                let timeout = Task { @MainActor in
+                    try await Task.sleep(for: .seconds(60))
+                    if proc.isRunning { proc.terminate() }
+                }
+                defer { timeout.cancel(); try? pipe.fileHandleForReading.close() }
+                var completed = false
+                for try await line in pipe.fileHandleForReading.bytes.lines {
+                    guard let event = RefreshStreamParser.parse(line: line) else { continue }
+                    if event.reloadsAOOnly { self.loadAOSnapshot(); continue }
+                    switch event.event {
+                    case "start", "provider", "done":
+                        if let total = event.total { self.refreshTotal = total }
+                        if let done = event.done { self.refreshDone = done }
+                        else if event.event == "provider" { self.refreshDone += 1 }
+                        if let pending = event.pending {
+                            self.pendingChannels = RefreshStreamParser.pendingChannelIDs(fromProviders: pending)
+                        } else if let provider = event.provider {
+                            self.pendingChannels.subtract(RefreshStreamParser.channelIDs(forProvider: provider))
+                        }
+                        if event.event == "provider" { self.loadWidgetSnapshot() }
+                        if event.event == "done" { completed = event.ok != false }
+                    default: continue
+                    }
+                }
+                if daemon && completed && self.aoAvailable {
+                    var request = URLRequest(url: self.aoURL.appendingPathComponent("refresh"))
+                    request.httpMethod = "POST"
+                    _ = try? await self.session.data(for: request)
+                }
+            } catch {
+                if proc.isRunning { proc.terminate() }
+            }
+        }
+    }
+
+    // MARK: - AO bridge
+
+    func loadAOSnapshot() {
+        // Callers run on the main thread. Coalesce updates that arrive during a probe.
+        let settings = PacingConfigStore.read(from: pacingConfigURL)
+        if pacingSettings != settings { pacingSettings = settings }
+        guard !loadingAOSnapshot else {
+            needsAOSnapshotReload = true
+            return
+        }
+        loadingAOSnapshot = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.loadingAOSnapshot = false
+                if self.needsAOSnapshotReload {
+                    self.needsAOSnapshotReload = false
+                    self.loadAOSnapshot()
+                }
+            }
+            do {
+                let health = self.aoURL.deletingLastPathComponent().deletingLastPathComponent()
+                    .appendingPathComponent("health")
+                var probe = URLRequest(url: health)
+                probe.timeoutInterval = 1.5
+                let (_, result) = try await self.session.data(for: probe)
+                guard let code = (result as? HTTPURLResponse)?.statusCode, (200..<300).contains(code) else {
+                    throw URLError(.badServerResponse)
+                }
+                self.aoAvailable = true
+                let (data, response) = try await self.session.data(from: self.aoURL)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                let obj = try JSONSerialization.jsonObject(with: data)
+                guard let root = obj as? [String: Any] else { throw URLError(.cannotParseResponse) }
+                let parsed = AOSnapshotParser.parse(root)
+                self.ao = parsed
+                self.recordAOResult(success: true)
+                if self.widget?.autoRefreshEnabled == nil && !self.togglingAutoRefresh {
+                    self.autoRefreshEnabled = parsed.autoRefreshEnabled
+                }
+            } catch {
+                self.aoAvailable = false
+                self.ao = nil
+                self.recordAOResult(success: false)
+            }
+        }
+    }
+
+    private func recordAOResult(success: Bool) {
+        let online = aoHealth.record(success: success)
+        if aoOnline != online { aoOnline = online }
+    }
+}

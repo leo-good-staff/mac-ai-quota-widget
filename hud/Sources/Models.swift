@@ -1,0 +1,1087 @@
+import Foundation
+import CoreGraphics
+import CoreFoundation
+import Darwin
+
+// MARK: - Data models
+
+/// Styling of the reset line under a ring.
+enum ResetStyle: Equatable {
+    case normal   // MM-dd, secondary text
+    case hourly   // HH:mm for a reset within 24h, highlighted teal
+    case muted    // 满额 / — when there is no meaningful reset time
+}
+
+struct GaugeDatum: Equatable {
+    let period: String        // 月 / 周 / 5h / 1h / AO
+    let remaining: Double?    // 0...100, nil = unknown
+    let resetText: String?    // reset time shown under the ring
+    let resetStyle: ResetStyle
+}
+
+struct ChannelQuota: Equatable {
+    let id: String             // channel key, e.g. "codex", "agy-gemini"
+    let name: String           // display name
+    let gauges: [GaugeDatum]   // one gauge per quota period, sorted 月 -> 周 -> hourly
+    let subText: String?       // compact second line under a single ring (WorkBuddy credits)
+    let detailTooltip: String? // full hover text for subText
+    fileprivate(set) var isStale: Bool // updatedAt older than the freshness window
+    fileprivate(set) var isDegradedAntigravity = false
+    fileprivate(set) var antigravityUpdatedAt: Date? = nil
+
+    var alert: ChannelAlert? = nil
+    var minRemaining: Double? { gauges.compactMap(\.remaining).min() }
+    var needsAntigravityBackup: Bool {
+        (id == "agy-gemini" || id == "agy-claude") && (isDegradedAntigravity || minRemaining == nil)
+    }
+
+    func applyingAntigravityWeeklyFallback(_ fallbackPct: Double?) -> ChannelQuota {
+        guard id == "agy-gemini" || id == "agy-claude",
+              let pct = fallbackPct, (0...100).contains(pct),
+              let week = gauges.first, isDegradedAntigravity || week.remaining == nil else { return self }
+        var updated = gauges
+        updated[0] = GaugeDatum(period: "周", remaining: pct, resetText: week.resetText, resetStyle: week.resetStyle)
+        return ChannelQuota(id: id, name: name, gauges: updated, subText: subText,
+                            detailTooltip: detailTooltip, isStale: isStale,
+                            isDegradedAntigravity: isDegradedAntigravity, antigravityUpdatedAt: antigravityUpdatedAt)
+    }
+
+    /// For the Kimi card: fills in the monthly ring's reset text (MM-dd, .normal) from
+    /// AO bridge `provider_resets.kimi_monthly` only when the widget snapshot has no valid
+    /// monthly reset date (muted with nil or "—" text). Snapshot values always win.
+    func applyingKimiMonthlyResetFallback(_ date: Date?) -> ChannelQuota {
+        guard id == "kimi",
+              let valid = ParserUtil.validResetDate(date),
+              let mmdd = ParserUtil.mmdd(valid) else { return self }
+        let updated = gauges.map { g -> GaugeDatum in
+            guard g.period == "月",
+                  g.resetStyle == .muted,
+                  g.resetText == nil || g.resetText == "—" else {
+                return g
+            }
+            return GaugeDatum(period: g.period, remaining: g.remaining,
+                              resetText: mmdd, resetStyle: .normal)
+        }
+        return ChannelQuota(id: id, name: name, gauges: updated,
+                            subText: subText, detailTooltip: detailTooltip, isStale: isStale)
+    }
+}
+
+struct WidgetSnapshot: Equatable {
+    let generatedAt: Date?
+    let channels: [ChannelQuota]
+    var autoRefreshEnabled: Bool? = nil // nil denotes a legacy widget snapshot
+
+    // Keep the source card's timestamp across refreshes, never the newer root's timestamp.
+    func preservingAntigravity(from other: WidgetSnapshot?, previous: WidgetSnapshot?,
+                               now: Date = Date()) -> WidgetSnapshot {
+        let repaired = channels.map { card -> ChannelQuota in
+            guard card.needsAntigravityBackup else { return card }
+            var best = card
+            var bestDate = Date.distantPast
+            for source in [other, previous] {
+                guard var backup = source?.channels.first(where: { $0.id == card.id }),
+                      !backup.needsAntigravityBackup, let date = backup.antigravityUpdatedAt,
+                      date > bestDate, (0...86400).contains(now.timeIntervalSince(date)) else { continue }
+                backup.isStale = backup.isStale || now.timeIntervalSince(date) > WidgetSnapshotParser.staleAfterSeconds
+                best = backup
+                bestDate = date
+            }
+            return best
+        }
+        return WidgetSnapshot(generatedAt: generatedAt, channels: repaired)
+    }
+}
+
+/// 渠道卡片右上角的极简中文异常提示（替代主面板底部英文告警行）。
+struct ChannelAlert: Equatable {
+    let badge: String    // 卡片右上角短签，2~4 字
+    let detail: String   // 完整中文说明，用于悬停 tooltip
+    let isError: Bool    // true = 红色（需人工处理），false = 琥珀橙（自动恢复）
+
+    /// 合并卡片原有积分/重置 tooltip 与异常说明：换行拼接，两者皆无时返回 nil。
+    static func mergedTooltip(base: String?, detail: String?) -> String? {
+        let parts = [base, detail].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+}
+
+struct CandidatePacing: Equatable {
+    let state: String
+    let surplusPct: Double?
+    let daysLeft: Double?
+    let scoreDelta: Double
+    let boostPreview: String?
+}
+
+struct AOCandidate: Equatable, Identifiable {
+    var id: String { model }
+    let model: String
+    let shortName: String
+    let provider: String
+    let score: Double
+    let quotaPct: Double?
+    let eligible: Bool
+    let skipReason: String?
+    let pacing: CandidatePacing?
+    let weight: Double
+    let effort: String?
+    let channel: String?
+    let fast: Bool
+
+    init(
+        model: String,
+        shortName: String,
+        provider: String,
+        score: Double,
+        quotaPct: Double?,
+        eligible: Bool,
+        skipReason: String?,
+        pacing: CandidatePacing?,
+        weight: Double = 1,
+        effort: String? = nil,
+        channel: String? = nil,
+        fast: Bool = false
+    ) {
+        self.model = model
+        self.shortName = shortName
+        self.provider = provider
+        self.score = score
+        self.quotaPct = quotaPct
+        self.eligible = eligible
+        self.skipReason = skipReason
+        self.pacing = pacing
+        self.weight = weight
+        self.effort = effort
+        self.channel = channel
+        self.fast = fast
+    }
+}
+
+struct RoleRotationPool: Equatable {
+    let role: String
+    let state: String
+    let candidates: [AOCandidate]
+    let previewModels: [String]
+    let omittedCount: Int
+}
+
+struct AOPacingSettings: Equatable {
+    var enabled: Bool
+    var surplusBoostEnabled: Bool
+}
+
+struct AOSnapshot: Equatable {
+    let nextModel: String?          // short model name, e.g. "gpt-6.2-sol"
+    let nextModelRemaining: Double? // 0...100
+    let watchdogState: String?      // raw state, e.g. "healthy"
+    let codexAlignment: String?     // e.g. "aligned"
+    let alerts: [String]            // short human-readable sync alerts
+    let channelAlerts: [String: ChannelAlert] // HUD 卡片 id -> 卡片内中文异常提示
+    let autoRefreshEnabled: Bool    // global auto-refresh switch from bridge
+    let bailianCredits: ProviderCredits? // real absolute credits from provider_credits.bailian
+    let kimiMonthlyResetAt: Date?   // fallback Kimi monthly reset date from provider_resets.kimi_monthly
+    let candidates: [AOCandidate]
+    let previewModels: [String]
+    let nextBoostPreview: String?
+    let rotationRoles: [String: RoleRotationPool]
+    let agyWeeklyFallback: [String: Double]
+
+    func pool(for role: String) -> RoleRotationPool? {
+        rotationRoles[role]
+    }
+}
+
+enum RolePoolFormatter {
+    static let primaryRoles = ["worker", "planner", "reviewer"]
+
+    static func displayName(for role: String) -> String {
+        switch role {
+        case "worker": return "Worker"
+        case "planner": return "Planner"
+        case "reviewer": return "Reviewer"
+        default: return role.capitalized
+        }
+    }
+
+    static func orderedRoleKeys(in roles: [String: RoleRotationPool]) -> [String] {
+        let extras = roles.keys.filter { !primaryRoles.contains($0) }.sorted()
+        return primaryRoles + extras
+    }
+
+    static func weightText(_ weight: Double) -> String {
+        if weight.isFinite && weight == weight.rounded() {
+            return "w\(Int(weight))"
+        }
+        return String(format: "w%.1f", weight)
+    }
+
+    static func configTag(for candidate: AOCandidate) -> String {
+        var parts = [weightText(candidate.weight)]
+        if let effort = candidate.effort, !effort.isEmpty {
+            parts.append(effort)
+        }
+        if candidate.fast {
+            parts.append("fast")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func channelLabel(for candidate: AOCandidate) -> String {
+        let provider = candidate.provider
+        if let channel = candidate.channel, !channel.isEmpty, channel != "other" {
+            if provider.isEmpty || provider == "unknown" {
+                return channel
+            }
+            if channel == "ao-\(provider)" {
+                return channel
+            }
+            return "\(provider) · \(channel)"
+        }
+        return provider.isEmpty ? "未知渠道" : provider
+    }
+}
+
+enum PacingBadgeFormatter {
+    enum Category: Equatable {
+        case boost, protect, skip, neutral
+    }
+
+    static func badge(for candidate: AOCandidate) -> (label: String, category: Category) {
+        if let reason = candidate.skipReason {
+            switch reason {
+            case "low_quota": return ("低余量", .skip)
+            case "cooldown": return ("冷却中", .skip)
+            case "auth_blocked": return ("鉴权拦截", .skip)
+            default: return ("跳过", .skip)
+            }
+        }
+        guard let pacing = candidate.pacing else { return ("均衡", .neutral) }
+        let percent = pacing.surplusPct.map { String(format: "%+.0f%% ", $0) } ?? ""
+        switch pacing.state {
+        case "surplus_urgent", "surplus":
+            return ("\(percent)↑\(pacing.boostPreview ?? "升档")", .boost)
+        case "deficit_severe", "deficit":
+            return ("\(percent)↓保护", .protect)
+        default:
+            return ("均衡", .neutral)
+        }
+    }
+}
+
+enum PacingConfigStore {
+    static var defaultURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ao/state/quota-pacing.json")
+    }
+
+    static func read(from url: URL) -> AOPacingSettings {
+        let config = (try? readObject(from: url)) ?? [:]
+        return AOPacingSettings(
+            enabled: boolean(config["enabled"]) ?? true,
+            surplusBoostEnabled: boolean(config["surplus_boost_enabled"]) ?? true
+        )
+    }
+
+    static func updateToggle(at url: URL, enabled: Bool?, surplusBoostEnabled: Bool?) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+
+        // The AO CLI uses this same lock when initializing or replacing the config.
+        let lockFD = Darwin.open(url.appendingPathExtension("lock").path,
+                                 O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard lockFD >= 0 else { throw posixError() }
+        defer { _ = Darwin.close(lockFD) }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw posixError() }
+
+        var config: [String: Any]
+        do {
+            config = try readObject(from: url)
+            if enabled == nil && surplusBoostEnabled == nil { return }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            config = ["version": 1]
+        }
+        if let enabled { config["enabled"] = enabled }
+        if let surplusBoostEnabled { config["surplus_boost_enabled"] = surplusBoostEnabled }
+        let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
+
+        var template = directory.appendingPathComponent(".quota-pacing.XXXXXX").path.utf8CString
+        let fd = template.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
+        guard fd >= 0 else { throw posixError() }
+        let tempPath = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { _ = unlink(tempPath) }
+        guard fchmod(fd, 0o600) == 0 else { throw posixError() }
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        try file.close()
+        guard rename(tempPath, url.path) == 0 else { throw posixError() }
+    }
+
+    private static func readObject(from url: URL) throws -> [String: Any] {
+        let data = try Data(contentsOf: url)
+        guard let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return config
+    }
+
+    private static func boolean(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
+    }
+
+    private static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+}
+
+/// Absolute credit balance of a credits-based provider (bridge `provider_credits`).
+/// Formatting is shared with the WorkBuddy credits line so both cards read identically.
+struct ProviderCredits: Equatable {
+    let remaining: Double
+    let total: Double
+
+    /// "74,786/171.2k分"
+    var compactText: String {
+        "\(WidgetSnapshotParser.groupedDigits(String(Int(remaining.rounded()))))/\(WidgetSnapshotParser.abbreviatedCredits(total))分"
+    }
+
+    /// "剩余 74,786 / 171,235 积分"
+    var tooltipText: String {
+        let left = WidgetSnapshotParser.groupedDigits(String(Int(remaining.rounded())))
+        let all = WidgetSnapshotParser.groupedDigits(String(Int(total.rounded())))
+        return "剩余 \(left) / \(all) 积分"
+    }
+}
+
+// MARK: - Helpers
+
+struct StatusIconChoice: Equatable {
+    let symbolNames: [String]
+    let summary: String
+    let refreshTitle: String
+
+    init(manualRefreshing: Bool, autoRefreshEnabled: Bool, aoOnline: Bool,
+         minRemaining: Double?, refreshDone: Int = 0, refreshTotal: Int = 0) {
+        let lowQuota = minRemaining.map { $0 < 10 } ?? false
+        refreshTitle = manualRefreshing
+            ? Self.refreshingTitle(done: refreshDone, total: refreshTotal)
+            : "立即真实刷新"
+
+        let detail: String
+        if manualRefreshing {
+            symbolNames = ["arrow.triangle.2.circlepath", "arrow.clockwise"]
+            detail = refreshTitle
+        } else if !autoRefreshEnabled {
+            symbolNames = ["pause.circle"]
+            detail = "自动刷新已暂停"
+        } else {
+            symbolNames = lowQuota
+                ? ["gauge.with.dots.needle.0percent", "gauge.low", "gauge"]
+                : ["gauge.with.dots.needle.67percent", "gauge.medium", "gauge"]
+            if !aoOnline {
+                detail = "AO 桥离线"
+            } else {
+                detail = lowQuota ? "余量不足 10%" : "正常"
+            }
+        }
+        summary = "AI 余量 · \(detail)"
+    }
+
+    private static func refreshingTitle(done: Int, total: Int) -> String {
+        total > 0 ? "刷新中 \(done)/\(total)…" : "刷新中…"
+    }
+}
+
+struct AOBridgeHealthTracker {
+    private static let failureThreshold = 2
+    private var consecutiveFailures = 0
+
+    var isOnline: Bool { consecutiveFailures < Self.failureThreshold }
+
+    mutating func record(success: Bool) -> Bool {
+        consecutiveFailures = success ? 0 : min(consecutiveFailures + 1, Self.failureThreshold)
+        return isOnline
+    }
+}
+
+enum ParserUtil {
+    static func num(_ any: Any?) -> Double? {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let s = any as? String { return Double(s) }
+        return nil
+    }
+
+    static func parseISO(_ s: Any?) -> Date? {
+        guard let s = s as? String else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    static func clampRemaining(usedPercent: Double?) -> Double? {
+        guard let u = usedPercent, u.isFinite else { return nil }
+        return max(0, min(100, 100 - u))
+    }
+
+    static func mmdd(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        return localString("MM-dd", from: date)
+    }
+
+    static func hhmm(_ date: Date) -> String {
+        localString("HH:mm", from: date)
+    }
+
+    private static func localString(_ format: String, from date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = format
+        return f.string(from: date)
+    }
+
+    /// Drops placeholder reset times: anything before 2000-01-01 is not a real
+    /// reset (e.g. Antigravity reports 1970-01-01T00:00:00Z while the 5h window is full).
+    static func validResetDate(_ date: Date?) -> Date? {
+        guard let date, date.timeIntervalSince1970 >= 946_684_800 else { return nil }
+        return date
+    }
+
+    /// Reset line under a ring.
+    /// - Hourly windows (period ends in "h"): HH:mm when the reset is within 24h, else MM-dd;
+    ///   without a valid time, a full window reads 满额 and anything else reads "—".
+    /// - Weekly / monthly windows: MM-dd when the reset time is known, else "—".
+    static func resetLabel(period: String, date: Date?, remaining: Double?, now: Date = Date())
+        -> (text: String, style: ResetStyle) {
+        let hourly = period.hasSuffix("h")
+        guard let date = validResetDate(date) else {
+            if hourly, let remaining, remaining >= 99.95 { return ("满额", .muted) }
+            return ("—", .muted)
+        }
+        if hourly, date.timeIntervalSince(now) < 24 * 3600 {
+            return (hhmm(date), .hourly)
+        }
+        return (mmdd(date) ?? "—", .normal)
+    }
+
+    /// "AI 余量" header absolute timestamp: MM-dd HH:mm:ss ("" when the date is unknown).
+    static func headerTimestamp(_ date: Date?, timeZone: TimeZone = .current) -> String {
+        guard let date else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = timeZone
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f.string(from: date)
+    }
+
+    /// "AI 余量" header relative timestamp: 刚刚 / Nm前 / Nh前 / Nd前
+    static func relativeAge(from date: Date?, now: Date = Date()) -> String {
+        guard let date else { return "" }
+        let s = now.timeIntervalSince(date)
+        if s < 45 { return "刚刚" }
+        if s < 3600 { return "\(Int(s / 60))m前" }
+        if s < 86400 { return "\(Int(s / 3600))h前" }
+        return "\(Int(s / 86400))d前"
+    }
+}
+
+// MARK: - Legacy widget-snapshot.json parser
+
+enum WidgetSnapshotParser {
+    static let staleAfterSeconds: TimeInterval = 15 * 60
+
+    /// Period label from a quota window's length in minutes.
+    static func periodLabel(windowMinutes: Double?) -> String {
+        guard let m = windowMinutes else { return "剩" }
+        if m <= 60 { return "1h" }
+        if m <= 1440 { return "\(Int(m / 60))h" }
+        if m <= 14400 { return "周" }
+        return "月"
+    }
+
+    static func parse(_ root: [String: Any], now: Date = Date()) -> WidgetSnapshot {
+        let generatedAt = ParserUtil.parseISO(root["generatedAt"])
+        var byProvider: [String: [String: Any]] = [:]
+        for entry in entryDicts(from: root) {
+            if let p = entry["provider"] as? String { byProvider[p] = entry }
+        }
+        func stale(_ entry: [String: Any]?) -> Bool {
+            guard let entry, let updatedAt = ParserUtil.parseISO(entry["updatedAt"]) else { return true }
+            return now.timeIntervalSince(updatedAt) > staleAfterSeconds
+        }
+        func row(_ entry: [String: Any]?, _ id: String) -> [String: Any]? {
+            (entry?["usageRows"] as? [[String: Any]])?.first { $0["id"] as? String == id }
+        }
+        // usageRows carry percentLeft directly; windows carry usedPercent. Row wins.
+        // Reset time: the row's own window wins, then the provider window.
+        func gauge(_ period: String, row r: [String: Any]?, fallbackWin win: [String: Any]?,
+                   fixedPeriod: Bool = false) -> GaugeDatum {
+            let rowReset = (r?["window"] as? [String: Any]).flatMap { ParserUtil.parseISO($0["resetsAt"]) }
+            let reset = ParserUtil.validResetDate(rowReset)
+                ?? ParserUtil.validResetDate(ParserUtil.parseISO(win?["resetsAt"]))
+            if let p = ParserUtil.num(r?["percentLeft"]) {
+                let remaining = max(0, min(100, p))
+                return makeGauge(period: period, remaining: remaining, reset: reset, now: now)
+            }
+            let resolvedPeriod = fixedPeriod ? period : (win.map { periodLabel(windowMinutes: num($0["windowMinutes"])) } ?? period)
+            return makeGauge(period: resolvedPeriod, remaining: remainingOf(win), reset: reset, now: now)
+        }
+        func makeGauge(period: String, remaining: Double?, reset: Date?, now: Date) -> GaugeDatum {
+            let label = ParserUtil.resetLabel(period: period, date: reset, remaining: remaining, now: now)
+            return GaugeDatum(period: period, remaining: remaining,
+                              resetText: label.text, resetStyle: label.style)
+        }
+        func sortedGauges(_ gs: [GaugeDatum]) -> [GaugeDatum] {
+            func rank(_ period: String) -> Int {
+                if period == "月" { return 0 }
+                if period == "周" { return 1 }
+                return 2
+            }
+            return gs.sorted { rank($0.period) < rank($1.period) }
+        }
+
+        var channels: [ChannelQuota] = []
+
+        // 1. Codex — weekly
+        let codex = byProvider["codex"]
+        let codexWin = codex.flatMap { window($0, "secondary") ?? window($0, "primary") }
+        channels.append(ChannelQuota(
+            id: "codex", name: "Codex",
+            gauges: [gauge("周", row: row(codex, "weekly"), fallbackWin: codexWin)],
+            subText: nil, detailTooltip: nil,
+            isStale: stale(codex)))
+
+        // 2–3. AGY: only an explicit 300-minute window belongs in the right ring.
+        let agy = byProvider["antigravity"]
+        let agyPrimary = agy.flatMap { window($0, "primary") }
+        let agySecondary = agy.flatMap { window($0, "secondary") }
+        let prefix = "antigravity-quota-summary-"
+        let hasSummary = (agy?["usageRows"] as? [[String: Any]])?.contains {
+            ($0["id"] as? String)?.hasPrefix(prefix) == true
+        } ?? false
+        let degraded = agy != nil && !hasSummary && num(agyPrimary?["windowMinutes"]) == nil
+            && num(agySecondary?["windowMinutes"]) == nil
+        func agyCard(_ id: String, _ name: String, _ key: String, _ win: [String: Any]?) -> ChannelQuota {
+            let fiveHour = num(win?["windowMinutes"]) == 300
+            return ChannelQuota(id: id, name: name, gauges: [
+                gauge("周", row: row(agy, prefix + key + "-weekly"), fallbackWin: fiveHour ? nil : win, fixedPeriod: true),
+                gauge("5h", row: row(agy, prefix + key + "-5h"), fallbackWin: fiveHour ? win : nil),
+            ], subText: nil, detailTooltip: nil, isStale: stale(agy),
+               isDegradedAntigravity: degraded, antigravityUpdatedAt: ParserUtil.parseISO(agy?["updatedAt"]) ?? generatedAt)
+        }
+        channels.append(agyCard("agy-gemini", "Gemini", "gemini", agyPrimary))
+        channels.append(agyCard("agy-claude", "Claude", "3p", agySecondary))
+
+        // 4. Kimi Code — monthly + weekly + 5h
+        let kimi = byProvider["kimi"]
+        let kimiPrimary = kimi.flatMap { window($0, "primary") }
+        let kimiSecondary = kimi.flatMap { window($0, "secondary") }
+        channels.append(ChannelQuota(
+            id: "kimi", name: "Kimi",
+            gauges: sortedGauges([
+                gauge("月", row: row(kimi, "kimi-monthly"), fallbackWin: nil),
+                gauge("周", row: row(kimi, "primary"), fallbackWin: kimiPrimary),
+                gauge("5h", row: row(kimi, "secondary"), fallbackWin: kimiSecondary),
+            ]),
+            subText: nil, detailTooltip: nil,
+            isStale: stale(kimi)))
+
+        // 5. 阿里百炼 — monthly
+        let bailian = byProvider["alibabatokenplan"]
+        let bailianWin = bailian.flatMap { window($0, "primary") }
+        channels.append(ChannelQuota(
+            id: "alibabatokenplan", name: "百炼",
+            gauges: [gauge("月", row: row(bailian, "primary"), fallbackWin: bailianWin)],
+            subText: nil, detailTooltip: nil,
+            isStale: stale(bailian)))
+
+        // 6. MiniMax — weekly (throttling) + 5h
+        let mm = byProvider["minimax"]
+        let mmPrimary = mm.flatMap { window($0, "primary") }
+        let mmSecondary = mm.flatMap { window($0, "secondary") }
+        channels.append(ChannelQuota(
+            id: "minimax", name: "MiniMax",
+            gauges: sortedGauges([
+                gauge("周", row: row(mm, "secondary"), fallbackWin: mmSecondary),
+                gauge("5h", row: row(mm, "primary"), fallbackWin: mmPrimary),
+            ]),
+            subText: nil, detailTooltip: nil,
+            isStale: stale(mm)))
+
+        // 7. WorkBuddy — credit pack
+        let wb = byProvider["workbuddy"]
+        let wbWin = wb.flatMap { window($0, "primary") }
+        let wbResetsAt = ParserUtil.validResetDate(ParserUtil.parseISO(wbWin?["resetsAt"]))
+        let credits = creditParts(wbWin?["resetDescription"] as? String)
+        channels.append(ChannelQuota(
+            id: "workbuddy", name: "WorkBuddy",
+            gauges: [gauge(wbResetsAt != nil ? "月" : "余", row: row(wb, "primary"), fallbackWin: wbWin)],
+            subText: credits.map { "\($0.left)/\($0.totalShort)分" },
+            detailTooltip: credits.map { "剩余 \($0.left) / \($0.total) 积分" },
+            isStale: stale(wb)))
+
+        return WidgetSnapshot(generatedAt: generatedAt, channels: channels)
+    }
+
+    /// "1,050.43 / 52,100 credits left" -> (left: "1,050", total: "52,100", totalShort: "52.1k").
+    /// Totals of 10,000 and up are abbreviated with a single non-zero decimal (52.1k, 50k).
+    private static func creditParts(_ desc: String?) -> (left: String, total: String, totalShort: String)? {
+        guard let desc else { return nil }
+        let parts = desc.components(separatedBy: "/")
+        guard parts.count >= 2,
+              let left = creditInteger(parts[0]),
+              let total = creditInteger(parts[1]),
+              let totalValue = Double(total.replacingOccurrences(of: ",", with: "")) else { return nil }
+        return (left, total, abbreviatedCredits(totalValue))
+    }
+
+    /// "1,050.43 credits left" -> "1,050" (whole part only, thousands separated)
+    private static func creditInteger(_ raw: String) -> String? {
+        let head = raw.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+        let digits = head.filter(\.isNumber)
+        guard !digits.isEmpty else { return nil }
+        return groupedDigits(digits)
+    }
+
+    static func groupedDigits(_ digits: String) -> String {
+        var rest = Substring(digits)
+        var out = ""
+        while rest.count > 3 {
+            out = "," + rest.suffix(3) + out
+            rest = rest.dropLast(3)
+        }
+        return rest + out
+    }
+
+    static func abbreviatedCredits(_ value: Double) -> String {
+        guard value >= 10_000 else { return groupedDigits(String(Int(value))) }
+        let k = String(format: "%.1f", value / 1000)
+        return (k.hasSuffix(".0") ? String(k.dropLast(2)) : k) + "k"
+    }
+
+    /// `entries` has been observed both as an array and as a provider-keyed object; accept both.
+    static func entryDicts(from root: [String: Any]) -> [[String: Any]] {
+        if let arr = root["entries"] as? [[String: Any]] { return arr }
+        if let obj = root["entries"] as? [String: Any] {
+            return obj.compactMap { key, value in
+                guard var v = value as? [String: Any] else { return nil }
+                if v["provider"] == nil { v["provider"] = key }
+                return v
+            }
+        }
+        return []
+    }
+
+    /// 双快照择新：Legacy 原生快照与桥接手动快照（manual-widget-snapshot.json）
+    /// 谁 generatedAt 更新读谁；任一缺失或无合法 generatedAt 时用另一份。
+    static func pickNewerRoot(_ a: [String: Any]?, _ b: [String: Any]?) -> [String: Any]? {
+        orderedRoots(a, b).first
+    }
+
+    static func orderedRoots(_ a: [String: Any]?, _ b: [String: Any]?) -> [[String: Any]] {
+        [a, b].compactMap { $0 }.sorted {
+            (ParserUtil.parseISO($0["generatedAt"]) ?? .distantPast) >
+            (ParserUtil.parseISO($1["generatedAt"]) ?? .distantPast)
+        }
+    }
+
+    private static func window(_ entry: [String: Any], _ key: String) -> [String: Any]? {
+        entry[key] as? [String: Any]
+    }
+
+    private static func remainingOf(_ win: [String: Any]?) -> Double? {
+        ParserUtil.clampRemaining(usedPercent: ParserUtil.num(win?["usedPercent"]))
+    }
+
+    private static func num(_ any: Any?) -> Double? { ParserUtil.num(any) }
+
+}
+
+// MARK: - refresh-now --stream NDJSON 进度
+
+/// 一行 `ao-quota-bridge refresh-now --stream` 进度事件。
+struct RefreshStreamEvent: Equatable {
+    let event: String       // start / provider / ao_pool / ao_pool_agy / done
+    let provider: String?   // provider 事件：widget 快照 provider 名
+    let ok: Bool?
+    let done: Int?
+    let total: Int?
+    let pending: [String]?  // 尚未完成的快照 provider 名
+
+    var reloadsAOOnly: Bool {
+        switch event {
+        case "ao_pool", "ao_pool_fast", "ao_pool_agy": return true
+        default: return false
+        }
+    }
+}
+
+enum RefreshStreamParser {
+    /// refresh-now 并发刷新的 6 家快照 provider（与 bridge 侧顺序一致）。
+    static let allProviders: [String] = [
+        "codex", "alibabatokenplan", "antigravity", "minimax", "kimi", "workbuddy",
+    ]
+
+    /// HUD 全部 7 张卡片的 channel id（刷新开始时的 pending 初值）。
+    static let allChannelIDs: [String] = allProviders.flatMap { channelIDs(forProvider: $0) }
+
+    /// 解析单行 NDJSON；非 JSON、缺 event 字段一律返回 nil（调用方直接忽略）。
+    static func parse(line: String) -> RefreshStreamEvent? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let root = obj as? [String: Any],
+              let event = root["event"] as? String, !event.isEmpty else { return nil }
+        let providers = root["providers"] as? [String]
+        return RefreshStreamEvent(
+            event: event,
+            provider: root["provider"] as? String,
+            ok: root["ok"] as? Bool,
+            done: root["done"] as? Int,
+            total: root["total"] as? Int ?? providers?.count,
+            pending: root["pending"] as? [String] ?? providers)
+    }
+
+    /// 快照 provider -> HUD 卡片 channel id；antigravity 对应两张 agy 卡，其余 1 对 1。
+    static func channelIDs(forProvider provider: String) -> [String] {
+        switch provider {
+        case "bailian": return ["alibabatokenplan"]
+        case "antigravity": return ["agy-gemini", "agy-claude"]
+        case "codex", "alibabatokenplan", "minimax", "kimi", "workbuddy": return [provider]
+        default: return []
+        }
+    }
+
+    /// 事件里的 pending provider 列表 -> 仍在等待刷新的 HUD channel id 集合。
+    static func pendingChannelIDs(fromProviders pending: [String]) -> Set<String> {
+        Set(pending.flatMap { channelIDs(forProvider: $0) })
+    }
+
+    /// 顶栏进度文字：「刷新 3/6…」；total 未知时「刷新中…」。
+    static func progressText(done: Int, total: Int) -> String {
+        total > 0 ? "刷新 \(done)/\(total)…" : "刷新中…"
+    }
+}
+
+// MARK: - AO bridge /v1/snapshot parser
+
+enum AOSnapshotParser {
+    static func parse(_ root: [String: Any]) -> AOSnapshot {
+        let rotation = root["rotation"] as? [String: Any]
+        let preview = rotation?["preview"] as? [[String: Any]]
+        let first = preview?.first
+        let firstModel = first?["model"] as? String
+        let nextModel = shortModelName(firstModel)
+        let nextRemaining = ParserUtil.num(first?["quota_pct"])
+        let previewModels = preview?.prefix(3).compactMap { shortModelName($0["model"] as? String) } ?? []
+        let candidates = (rotation?["candidates"] as? [Any] ?? []).compactMap(parseCandidate)
+        let nextBoostPreview = firstModel.flatMap { model in
+            candidates.first { $0.model == model }?.pacing?.boostPreview
+        }
+
+        var rotationRoles: [String: RoleRotationPool] = [:]
+        var measured: [String: Double] = [:]
+        var stale: [String: Double] = [:]
+        func collectWeekly(_ pool: [String: Any]) {
+            for case let row as [String: Any] in pool["candidates"] as? [Any] ?? [] {
+                if let value = row["quota_pct"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() { continue }
+                guard let id = text(row["provider"]), id == "agy-gemini" || id == "agy-claude",
+                      let pct = finiteNumber(row["quota_pct"]), (0...100).contains(pct) else { continue }
+                switch text(row["quota_state"]) {
+                case "measured": measured[id] = pct
+                case "stale": stale[id] = pct
+                default: break
+                }
+            }
+        }
+        if let rotation { collectWeekly(rotation) }
+        if let rawRoles = root["rotation_roles"] as? [String: Any] {
+            for roleKey in rawRoles.keys.sorted() {
+                guard let roleDict = rawRoles[roleKey] as? [String: Any] else { continue }
+                collectWeekly(roleDict)
+                let roleName = text(roleDict["role"]) ?? roleKey
+                rotationRoles[roleKey] = parseRolePool(role: roleName, raw: roleDict)
+            }
+        }
+        if rotationRoles["worker"] == nil, let rotation {
+            rotationRoles["worker"] = parseRolePool(role: text(rotation["role"]) ?? "worker", raw: rotation)
+        }
+
+        let watchdog = root["watchdog"] as? [String: Any]
+        let watchdogState = watchdog?["state"] as? String
+
+        let codex = root["codex"] as? [String: Any]
+        let alignment = codex?["alignment"] as? String
+
+        var alerts: [String] = []
+        if let alignment, alignment != "aligned" {
+            alerts.append("Codex \(alignment)")
+        }
+        if let channels = root["channels"] as? [[String: Any]] {
+            for ch in channels {
+                guard let id = ch["identity_id"] as? String else { continue }
+                if let actionState = ch["last_action_state"] as? String,
+                   !["done", "running", "queued", "ok", "idle", "app_user_confirmed"].contains(actionState) {
+                    alerts.append("\(id) \(translate(actionState))")
+                    continue
+                }
+                if let fp = ch["fp_status"] as? String,
+                   fp == "missing" || fp == "unreachable" {
+                    // workbuddy_billing is expected to have no billing credential; not an alert
+                    if id == "workbuddy_billing" && fp == "missing" { continue }
+                    // monitor channels flap with app/browser reachability; only routing/exec
+                    // channel fingerprint problems are actionable faults
+                    if ch["kind"] as? String == "monitor" { continue }
+                    alerts.append("\(id) \(translate(fp))")
+                    continue
+                }
+                if ch["needs_app_refresh"] as? Bool == true {
+                    // monitor channels flap with app/browser reachability; not actionable
+                    if ch["kind"] as? String == "monitor" { continue }
+                    alerts.append("\(id) 待刷新")
+                }
+            }
+        }
+        let autoRefresh = root["auto_refresh"] as? [String: Any]
+        let autoRefreshEnabled = autoRefresh?["enabled"] as? Bool ?? true
+
+        let channelAlerts = Self.channelAlerts(from: root["channels"] as? [[String: Any]] ?? [])
+
+        var bailianCredits: ProviderCredits?
+        if let credits = (root["provider_credits"] as? [String: Any])?["bailian"] as? [String: Any],
+           let remaining = ParserUtil.num(credits["remaining"]), remaining.isFinite,
+           let total = ParserUtil.num(credits["total"]), total.isFinite, total > 0 {
+            bailianCredits = ProviderCredits(remaining: remaining, total: total)
+        }
+
+        let providerResets = root["provider_resets"] as? [String: Any]
+        let kimiMonthlyResetAt = ParserUtil.validResetDate(ParserUtil.parseISO(providerResets?["kimi_monthly"]))
+
+        return AOSnapshot(
+            nextModel: nextModel,
+            nextModelRemaining: nextRemaining,
+            watchdogState: watchdogState,
+            codexAlignment: alignment,
+            alerts: alerts,
+            channelAlerts: channelAlerts,
+            autoRefreshEnabled: autoRefreshEnabled,
+            bailianCredits: bailianCredits,
+            kimiMonthlyResetAt: kimiMonthlyResetAt,
+            candidates: candidates,
+            previewModels: previewModels,
+            nextBoostPreview: nextBoostPreview,
+            rotationRoles: rotationRoles,
+            agyWeeklyFallback: measured.merging(stale) { current, _ in current }
+        )
+    }
+
+    // MARK: - 卡片内中文异常提示
+
+    /// 桥接通道 id -> HUD 卡片 id；antigravity 对应 Gemini / Claude 两张卡。
+    /// `antigravity-*` 是同一组卡的历史别名，与 `agy-*` 同步产出。
+    static func cardIDs(forBridgeChannel id: String) -> [String] {
+        switch id {
+        case "codex", "codex_device": return ["codex"]
+        case "antigravity":
+            return ["agy-gemini", "agy-claude", "antigravity-gemini", "antigravity-claude"]
+        case "kimi": return ["kimi"]
+        case "bailian": return ["alibabatokenplan"]
+        case "minimax", "minimax_exec": return ["minimax"]
+        case "workbuddy_billing", "workbuddy_chrome": return ["workbuddy"]
+        default: return []
+        }
+    }
+
+    private static let authErrorKeywords = ["auth", "unauthorized", "token", "login", "denied"]
+
+    /// 桥接 channels -> HUD 卡片 id -> 中文异常提示。
+    /// 同一张卡对应多个桥接通道时按 需重登 > 其他失败 > 待同步 取最严重的一条。
+    static func channelAlerts(from channels: [[String: Any]]) -> [String: ChannelAlert] {
+        var ranked: [String: (alert: ChannelAlert, rank: Int)] = [:]
+        for ch in channels {
+            guard let id = (ch["identity_id"] as? String) ?? (ch["id"] as? String) else { continue }
+            let actionState = lowered(ch["last_action_state"])
+            let errorClass = lowered(ch["last_error_class"])
+            let isMonitor = (ch["kind"] as? String) == "monitor"
+            // monitor 通道的 needs_app_refresh 随 App/浏览器可达性抖动，不作为异常。
+            let needsRefresh = lowered(ch["sync_state"]) == "needs_refresh"
+                || (ch["needs_app_refresh"] as? Bool == true && !isMonitor)
+
+            var candidate: (alert: ChannelAlert, rank: Int)?
+            if actionState == "failed" {
+                if errorClass == "timeout" {
+                    candidate = (ChannelAlert(badge: "刷新超时",
+                                               detail: "上次同步超时，当前展示缓存数据",
+                                               isError: false), 1)
+                } else if let errorClass, authErrorKeywords.contains(where: { errorClass.contains($0) }) {
+                    candidate = (ChannelAlert(badge: "需重登",
+                                               detail: "账号登录态异常，请重新登录",
+                                               isError: true), 0)
+                } else {
+                    candidate = (ChannelAlert(badge: "同步异常",
+                                               detail: "上次同步失败，稍后自动重试",
+                                               isError: false), 1)
+                }
+            } else if needsRefresh {
+                candidate = (ChannelAlert(badge: "待同步",
+                                           detail: "检测到账号切换，正在等待同步",
+                                           isError: false), 2)
+            }
+            guard let candidate else { continue }
+            for cardID in cardIDs(forBridgeChannel: id) {
+                if let existing = ranked[cardID], existing.rank <= candidate.rank { continue }
+                ranked[cardID] = candidate
+            }
+        }
+        return ranked.mapValues(\.alert)
+    }
+
+    private static func lowered(_ value: Any?) -> String? {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
+    private static func parseRolePool(role: String, raw: [String: Any]?) -> RoleRotationPool {
+        let state = text(raw?["state"]) ?? "unavailable"
+        let preview = raw?["preview"] as? [[String: Any]]
+        let previewModels = preview?.prefix(3).compactMap { shortModelName($0["model"] as? String) } ?? []
+        let candidates = (raw?["candidates"] as? [Any] ?? []).compactMap(parseCandidate)
+        let omittedCount = (raw?["omitted_count"] as? Int) ?? 0
+        return RoleRotationPool(
+            role: role,
+            state: state,
+            candidates: candidates,
+            previewModels: previewModels,
+            omittedCount: omittedCount
+        )
+    }
+
+    private static func parseCandidate(_ value: Any) -> AOCandidate? {
+        guard let row = value as? [String: Any],
+              let model = row["model"] as? String,
+              let name = shortModelName(model) else { return nil }
+        let pacing = (row["pacing"] as? [String: Any]).map { fields in
+            CandidatePacing(
+                state: text(fields["state"]) ?? "neutral",
+                surplusPct: finiteNumber(fields["surplus_pct"]),
+                daysLeft: finiteNumber(fields["days_left"]),
+                scoreDelta: finiteNumber(fields["score_delta"]) ?? 0,
+                boostPreview: text(fields["boost_preview"])
+            )
+        }
+        return AOCandidate(
+            model: model, shortName: name,
+            provider: text(row["provider"]) ?? "",
+            score: finiteNumber(row["score"]) ?? 0,
+            quotaPct: finiteNumber(row["quota_pct"]),
+            eligible: row["eligible"] as? Bool ?? false,
+            skipReason: text(row["skip_reason"]),
+            pacing: pacing,
+            weight: finiteNumber(row["weight"]) ?? 1,
+            effort: text(row["effort"]),
+            channel: text(row["channel"]),
+            fast: row["fast"] as? Bool ?? false
+        )
+    }
+
+    private static func text(_ value: Any?) -> String? {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
+    private static func finiteNumber(_ value: Any?) -> Double? {
+        guard let number = ParserUtil.num(value), number.isFinite else { return nil }
+        return number
+    }
+
+    static func shortModelName(_ model: String?) -> String? {
+        guard let model, !model.isEmpty else { return nil }
+        if let idx = model.lastIndex(of: "/") {
+            return String(model[model.index(after: idx)...])
+        }
+        return model
+    }
+
+    private static func translate(_ raw: String) -> String {
+        switch raw {
+        case "app_unobserved": return "待确认"
+        case "missing": return "指纹缺失"
+        case "unreachable": return "不可达"
+        default: return raw
+        }
+    }
+}
+
+// MARK: - Menu bar anchor layout
+
+enum MenuBarAnchorLayout {
+    /// Computes the panel's bottom-left origin directly below a menu bar status item
+    /// in AppKit screen coordinates, clamping horizontally within `visibleFrame` and
+    /// protecting the bottom edge when a tall panel would dip below `visibleFrame.minY`.
+    static func originBelowStatusItem(
+        buttonScreenFrame: CGRect,
+        panelSize: CGSize,
+        visibleFrame: CGRect,
+        topGap: CGFloat = 6,
+        edgeMargin: CGFloat = 8
+    ) -> CGPoint {
+        let minX = visibleFrame.minX + edgeMargin
+        let maxX = max(minX, visibleFrame.maxX - panelSize.width - edgeMargin)
+        let rawX = buttonScreenFrame.midX - panelSize.width / 2
+        let x = min(max(rawX, minX), maxX)
+
+        let rawY = visibleFrame.maxY - panelSize.height - topGap
+        let y = max(visibleFrame.minY + edgeMargin, rawY)
+
+        return CGPoint(x: round(x), y: round(y))
+    }
+}
+
+enum QuotaSnapshotV2Parser {
+    static func parse(_ root: [String: Any], now: Date = Date()) -> WidgetSnapshot {
+        let channels = (root["channels"] as? [[String: Any]] ?? []).compactMap { row -> ChannelQuota? in
+            guard let detected = row["detected"] as? NSNumber,
+                  CFGetTypeID(detected) == CFBooleanGetTypeID(), detected.boolValue,
+                  let id = row["id"] as? String else { return nil }
+            let gauges = (row["gauges"] as? [[String: Any]] ?? []).compactMap { g -> GaugeDatum? in
+                guard let period = g["period"] as? String, ["月", "周", "5h"].contains(period),
+                      let pct = ParserUtil.num(g["remaining_pct"]), (0...100).contains(pct) else { return nil }
+                let reset = ParserUtil.resetLabel(period: period, date: ParserUtil.parseISO(g["resets_at"]),
+                                                  remaining: pct, now: now)
+                return GaugeDatum(period: period, remaining: pct, resetText: reset.text, resetStyle: reset.style)
+            }
+            var credits: ProviderCredits?
+            if let raw = row["credits"] as? [String: Any],
+               let left = ParserUtil.num(raw["remaining"]), left >= 0, left < Double(Int.max),
+               let total = ParserUtil.num(raw["total"]), total > 0, total < Double(Int.max) {
+                credits = ProviderCredits(remaining: left, total: total)
+            }
+            let status = row["status"] as? String
+            let error = row["error_code"] as? String
+            var card = ChannelQuota(id: id, name: row["name"] as? String ?? id, gauges: gauges,
+                                    subText: credits?.compactText, detailTooltip: credits?.tooltipText,
+                                    isStale: status == "stale")
+            if status == "auth_required" || error == "auth_required" {
+                card.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
+            } else if status == "timeout" || error == "timeout" {
+                card.alert = ChannelAlert(badge: "刷新超时", detail: "刷新超时，稍后可重试", isError: false)
+            } else if status == "error" || status == "stale" || error != nil {
+                card.alert = ChannelAlert(badge: "同步异常", detail: "额度同步异常，请稍后重试", isError: false)
+            }
+            return card
+        }
+        let auto = root["auto_refresh"] as? [String: Any]
+        return WidgetSnapshot(generatedAt: ParserUtil.parseISO(root["generated_at"]), channels: channels,
+                              autoRefreshEnabled: auto?["enabled"] as? Bool ?? true)
+    }
+}

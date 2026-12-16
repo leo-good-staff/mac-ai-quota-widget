@@ -1,0 +1,29 @@
+# macOS / Xcode / Swift build artifacts
+.DS_Store
+*.app/
+.build/
+build/
+DerivedData/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local runtime state & credentials (never commit)
+.credentials/
+*.salt
+*.log
+*.db
+*.sqlite*
+.ruff_cache/
+.env*
+*.pem
+*.key
+toolbox.json
+quota-snapshot.json
+workbuddy-session.json
+MODEL-POOLS.json

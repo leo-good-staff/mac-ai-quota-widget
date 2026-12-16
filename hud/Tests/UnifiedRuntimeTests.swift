@@ -1,0 +1,291 @@
+import Foundation
+import WebKit
+
+@main
+struct UnifiedRuntimeTests {
+    @MainActor static func testIcons(_ web: CustomToolItem, temp: URL, check: (Bool, String) -> Void) throws {
+        typealias Icons = ToolIconResolver
+        check(web.icon == nil && Icons.resolve(web.icon, runtime: web.runtime) == .symbol("globe"), "legacy icon")
+        check(Icons.resolve(" \n", runtime: .webBundle) == .symbol("folder"), "blank icon")
+        check(Icons.resolve(nil, runtime: .command) == .symbol("terminal"), "command default")
+        check(Icons.validate(" ") == nil && Icons.validate(nil) == nil, "optional icon")
+        check(Icons.presets.count == 14 && Icons.presets.allSatisfy { Icons.validate($0.symbol) == nil }, "system presets")
+        check(Icons.resolve(" iphone ", runtime: .webURL) == .symbol("iphone"), "trim system symbol")
+        check(Icons.validate("unknown.symbol", symbolExists: { _ in false })?.contains("SF Symbol") == true, "unknown symbol")
+        check(Icons.resolve("unknown.symbol", runtime: .webBundle, symbolExists: { _ in false }) == .symbol("folder"), "unknown fallback")
+        check(Icons.validate("bad name", symbolExists: { _ in true }) != nil, "invalid ASCII syntax")
+        check(Icons.resolve("bad!", runtime: .command) == .symbol("terminal"), "ASCII punctuation fallback")
+        for value in ["🖥️", "🖨️", "👨‍💻", "⚡"] {
+            check(Icons.resolve(value + "📱", runtime: .webURL) == .emoji(value), "complete grapheme")
+            check(Icons.validate(value + "📱") == nil, "two graphemes")
+        }
+        check(Icons.validate("📱📱📱") != nil, "long emoji")
+
+        let png = temp.appendingPathComponent("test icon.PNG")
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                      bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.setColor(NSColor(deviceRed: 1, green: 0, blue: 0, alpha: 1), atX: 0, y: 0)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: png)
+        check(Icons.displayPath(png, homeDirectory: temp) == "~/test icon.PNG", "home abbreviation")
+        check(Icons.displayPath(png, homeDirectory: temp.appendingPathComponent("other")) == png.path, "outside home")
+        for path in ["~/test icon.PNG", png.path, png.absoluteString] {
+            check(Icons.validate(path, homeDirectory: temp) == nil, "accept image")
+            check(Icons.resolve(path, runtime: .webURL, homeDirectory: temp) == .imageFile(png.standardizedFileURL), "local path")
+        }
+        check(ToolIconView.loadImage(png) != nil, "decode real PNG")
+        check(Icons.validate("/sample.txt", fileExists: { _ in true }) != nil, "unsupported extension")
+        check(Icons.validate("file://remote.invalid/icon.png", fileExists: { _ in true }) != nil, "local images only")
+        check(Icons.validate("test.webp", fileExists: { _ in true }) == nil, "relative image")
+        let store = ToolboxStore(fileURL: temp.appendingPathComponent("icons.json"))
+        let model = ToolboxModel(store: store)
+        model.beginAdd()
+        model.formName = web.name
+        model.formURL = web.urlString!
+        model.formIcon = "missing.symbol.name"
+        check(!model.saveForm() && model.formError != nil && model.tools.isEmpty, "invalid form icon")
+        model.formIcon = " iphone "
+        check(model.saveForm(), "save icon")
+        var item = try store.load()[0]
+        check(item.icon == "iphone" && item == model.tools[0], "persist normalized icon")
+        model.beginEdit(item)
+        check(model.formIcon == "iphone", "edit loads icon")
+        model.formIcon = png.path
+        item.icon = png.path
+        check(model.saveForm(), "edit icon")
+        try Data("broken".utf8).write(to: png)
+        check(ToolIconView.loadImage(png) == nil, "decode failure")
+        try FileManager.default.removeItem(at: png)
+        check(try store.load() == [item], "missing image does not invalidate manifest")
+        check(Icons.validate(png.path)?.contains("不存在") == true, "missing file error")
+        check(Icons.resolve(png.path, runtime: .command) == .symbol("terminal"), "missing image fallback")
+        model.beginEdit(item)
+        model.formIcon = ""
+        check(model.saveForm(), "reset icon")
+        item.icon = nil
+        check(try store.load() == [item], "reset leaves other fields intact")
+        check(!String(decoding: try Data(contentsOf: store.fileURL), as: UTF8.self).contains("\"icon\""), "omit nil icon")
+    }
+
+    @MainActor static func testLogin(_ temp: URL, check: (Bool, String) -> Void) async throws {
+        let store = WorkBuddySessionStore(url: temp.appendingPathComponent("test-session.json"))
+        let tool = temp.appendingPathComponent("test-daemon")
+        let script = """
+        #!/bin/sh
+        [ "$*" = "refresh-now --provider workbuddy --json" ] || exit 1
+        echo '{"channels":[{"id":"workbuddy","status":"ok","gauges":[{"period":"月","remaining_pct":0}]}]}'
+        """
+        try Data(script.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let browser = WKWebView(frame: .zero, configuration: config)
+        let login = WorkBuddyLogin(store: store, daemonPath: tool.path)
+        login.web = browser
+        var reloads = 0
+        login.onRefresh = { reloads += 1 }
+        browser.navigationDelegate = login
+        let jar = config.websiteDataStore.httpCookieStore
+        func cookie(_ value: String) -> HTTPCookie {
+            HTTPCookie(properties: [.domain: ".workbuddy.cn", .name: "fixture", .value: value, .path: "/"])!
+        }
+        await jar.setCookie(cookie("first"))
+        browser.loadHTMLString("<title>fixture</title>", baseURL: URL(string: "https://www.workbuddy.cn"))
+        for _ in 0..<150 where reloads == 0 { try await Task.sleep(for: .milliseconds(30)) }
+        check(login.connected && reloads == 1, "navigation verifies even exhausted quota")
+        check(try store.read()["cookie"] == "fixture=first", "isolated WebKit cookie stored")
+        try Data(script.replacingOccurrences(of: "ok", with: "auth_required").utf8).write(to: tool)
+        await jar.setCookie(cookie("anonymous"))
+        login.sync()
+        for _ in 0..<150 where login.syncing { try await Task.sleep(for: .milliseconds(30)) }
+        check(!login.connected && login.message == WorkBuddyLogin.prompt && reloads == 2, "login prompt on auth failure")
+        check(try store.read()["cookie"] == "fixture=first", "failed landing page preserves prior session")
+    }
+
+    @MainActor static func main() async throws {
+        var count = 0
+        func check(_ ok: Bool, _ label: String) {
+            if !ok { print("FAIL \(label)"); exit(1) }
+            count += 1
+        }
+
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: temp) }
+        let root = temp.appendingPathComponent("site")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = ToolboxStore(fileURL: temp.appendingPathComponent("tools.json"))
+        let v1 = #"{"version":1,"tools":[{"id":"EDDA2216-36DD-4F40-8455-843444DDEDCF","name":"Test","url":"http://localhost/ui","size":"compact"}]}"#
+        try Data(v1.utf8).write(to: store.fileURL)
+        let web = try store.load()[0]
+        check(web.runtime == .webURL && web.size == .compact && web.urlString == "http://localhost/ui", "v1")
+        check(!web.autoStart && !web.allowInsecureHTTP && web.startCmd == nil, "safe defaults")
+        check(try Data(contentsOf: store.fileURL) == Data(v1.utf8), "read does not migrate")
+        for url in ["javascript:alert(1)", "data:text/html,X", "file:///tmp/x", "", "https://bad..test",
+                    "http://host:99999", "https://user@localhost", "https://bad host", "http://-invalid.test"] {
+            check((try? WebToolValidator.validateURL(url, allowInsecureHTTP: true)) == nil, "reject \(url)")
+        }
+        check((try? WebToolValidator.validateURL("https://example.org")) != nil, "external HTTPS")
+        check((try? WebToolValidator.validateURL("http://example.org")) == nil, "deny plain")
+        check((try? WebToolValidator.validateURL("http://example.org", allowInsecureHTTP: true)) != nil, "opt in")
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            check(HostBridgePolicy.isTrustedOrigin(for: web, loadedURL: URL(string: "http://\(host)")), "trust \(host)")
+        }
+        for url in ["https://example.org", "https://localhost.example.org", "http://dev.local", "http://10.0.0.1",
+                    "http://sub.localhost", "file://localhost/x", "aihud-bundle://local/index.html"] {
+            check(!HostBridgePolicy.isTrustedOrigin(for: web, loadedURL: URL(string: url)), "no bridge \(url)")
+        }
+        let page = root.appendingPathComponent("home.html")
+        try Data("Hello".utf8).write(to: page)
+        let bundle = CustomToolItem(name: "Local", runtime: .webBundle, bundlePath: page.path)
+        check(HostBridgePolicy.isTrustedOrigin(for: bundle, loadedURL: bundle.url), "local bridge")
+        check(!HostBridgePolicy.isTrustedOrigin(for: bundle, loadedURL: web.url), "bundle scheme only")
+        let directory = CustomToolItem(name: "Directory", runtime: .webBundle, bundlePath: root.path)
+        check(directory.url?.path == "/index.html", "default directory entry")
+        var nested = directory
+        nested.entryFile = "pages/home.html"
+        check(nested.url?.path == "/pages/home.html", "custom directory entry")
+        let nonHTML = root.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: nonHTML)
+        let invalidFile = CustomToolItem(name: "Other", runtime: .webBundle, bundlePath: nonHTML.path)
+        check((try? invalidFile.validated()) == nil, "reject non-HTML standalone file")
+        let handler = BundleSchemeHandler(item: bundle)
+        check(handler.file(for: "/index.html")?.lastPathComponent == "home.html", "single file")
+        check(handler.file(for: "/app.js")?.deletingLastPathComponent().path == root.resolvingSymlinksInPath().path, "siblings")
+        let outside = temp.appendingPathComponent("site-other")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data().write(to: outside.appendingPathComponent("private.txt"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        for path in ["../etc/passwd", "/../site-other/private.txt", "link/private.txt", "/%2e%2e/etc/passwd",
+                     "/..%2fsecret", "/a/../../b", "/..\\hidden", "/%00"] {
+            check(resolveBundleFile(root: root, requestPath: path) == nil, "reject \(path)")
+        }
+        check(resolveBundleFile(root: root, requestPath: "/assets/a%20b.js")?.lastPathComponent == "a b.js", "relative path")
+        for entry in ["", "../home.html", "dir/../home.html", "/etc/passwd"] {
+            var bad = bundle
+            bad.entryFile = entry
+            check((try? store.add(bad)) == nil, "invalid entry")
+        }
+        let command = CustomToolItem(name: "Demo", runtime: .command, cmd: ["echo", "a b", "", "'"], cwd: temp.path, timeoutSec: 4)
+        var service = web
+        service.startCmd = ["echo", "ok"]
+        service.autoStart = true
+        service.healthUrl = "http://localhost/health"
+        try store.update(service)
+        try store.add(command)
+        try store.add(bundle)
+        check(try store.load() == [service, command, bundle], "mixed manifest")
+        let model = ToolboxModel(store: store)
+        model.reload()
+        for var item in [service, command, bundle] {
+            model.beginEdit(item)
+            check(model.saveForm() && model.tool(for: item.id) == item, "edit round trip")
+            item.size = item.size.next
+            check(model.cycleSize(for: item.id) == item, "resize preserves runtime fields")
+        }
+        for args in [[], ["  "], ["echo", "a\u{0}b"]] {
+            var bad = command
+            bad.cmd = args
+            check((try? store.add(bad)) == nil, "bad argv")
+        }
+        var bad = service
+        bad.healthUrl = "file:///tmp/x"
+        check((try? store.update(bad)) == nil, "validate health")
+        bad = service
+        bad.startCmd = []
+        check((try? store.update(bad)) == nil, "validate start")
+        for (input, expected) in [(0.5, 1.0), (120.0, 60.0)] {
+            var bounded = command
+            bounded.timeoutSec = input
+            check(try bounded.validated().timeoutSec == expected, "timeout bounds")
+        }
+        for value in [0, -1, Double.infinity, Double.nan] {
+            var invalid = command
+            invalid.timeoutSec = value
+            check((try? store.add(invalid)) == nil, "bad timeout")
+        }
+        check(try ToolArguments.parse(#"echo "one two" 'a;b' x\ y $(id) """#) == ["echo","one two","a;b","x y","$(id)",""], "literal arguments")
+        check((try? ToolArguments.parse("echo 'oops")) == nil, "unmatched quote")
+
+        let json = #"{"title":"Status","subtitle":"Test","updatedAt":"today","metrics":[{"label":"Jobs","value":"3","tone":"ok"}],"items":[{"label":"A","value":"B","progress":0.3,"badge":"new","tone":"warn","copy":"abc"}],"actions":[{"label":"Go","cmd":["echo","x"],"confirm":true},{"label":"Open","openUrl":"https://example.org"},{"label":"Copy","copy":"ok"}],"text":"tail"}"#
+        let output = try await CommandRunner.run(["/bin/echo", json])
+        let card = CommandCardPayload.parse(output)
+        check(card.title == "Status" && card.subtitle == "Test" && card.updatedAt == "today", "JSON header")
+        check(card.metrics?.first?.tone == "ok" && card.items?.first?.badge == "new" && card.items?.first?.progress == 0.3, "JSON rows")
+        check(card.actions?.first?.cmd == ["echo", "x"] && card.actions?.first?.confirm == true && card.actions?.count == 3, "JSON actions")
+        check(CommandCardPayload.parse("log line").text == "log line", "plain fallback")
+        check(try await CommandRunner.run(["echo", "$(id); *"]).hasPrefix("$(id); *"), "no shell")
+        check(try await CommandRunner.run(["pwd"], cwd: root.path).contains(root.lastPathComponent), "cwd")
+        do { _ = try await CommandRunner.run(["/bin/ls", root.appendingPathComponent("missing").path]); check(false, "exit") }
+        catch { check(error.localizedDescription.contains("missing"), "stderr") }
+        do { _ = try await CommandRunner.run(["/usr/bin/yes"]); check(false, "overflow") }
+        catch { check(error.localizedDescription.contains("256"), "output limit") }
+        let start = ContinuousClock.now
+        do { _ = try await CommandRunner.run(["/bin/sleep","8"], timeoutSec: 1); check(false, "timeout") }
+        catch { check(error.localizedDescription.contains("超时") && start.duration(to: .now) < .seconds(3), "timeout") }
+        let task = Task { try await CommandRunner.run(["/bin/sleep","8"]) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        do { _ = try await task.value; check(false, "cancel") }
+        catch { check(error is CancellationError, "cancelled") }
+        // Real WebKit, synthetic pages. No network requests, pasteboard use or user files.
+        _ = NSApplication.shared
+        try await testLogin(temp, check: check)
+        let quota = temp.appendingPathComponent("quota.json")
+        let legacy = temp.appendingPathComponent("widget.json")
+        try Data(#"{"entries":[]}"#.utf8).write(to: legacy)
+        try Data(#"{"schema_version":2,"channels":[],"auto_refresh":{"enabled":false}}"#.utf8).write(to: quota)
+        let loader = DataLoader(quotaURL: quota, snapshotURL: legacy, manualSnapshotURL: legacy,
+                                aoURL: URL(string: "http://127.0.0.1:1/v1/snapshot")!,
+                                pacingConfigURL: temp.appendingPathComponent("pacing.json"))
+        loader.start()
+        for _ in 0..<100 where loader.widget == nil || loader.aoOnline {
+            try await Task.sleep(for: .milliseconds(20))
+            if loader.aoOnline { loader.loadAOSnapshot() }
+        }
+        check(loader.widget?.channels.isEmpty == true && !loader.autoRefreshEnabled, "v2 wins over legacy")
+        check(!loader.aoAvailable && !loader.aoOnline, "missing bridge hides routes")
+        try fm.removeItem(at: quota)
+        loader.refresh()
+        for _ in 0..<100 where loader.widget?.channels.isEmpty == true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(loader.widget?.channels.count == 7, "v2 removal falls back to legacy")
+        loader.stop()
+        try testIcons(web, temp: temp, check: check)
+        let html = #"<meta charset="utf-8"><script src="app.js"></script>"#
+        try Data(html.utf8).write(to: page)
+        try Data("window.testTheme = AIHUD.theme; AIHUD.resize('wide'); AIHUD.close()".utf8)
+            .write(to: root.appendingPathComponent("app.js"))
+        var resized: WebToolSize?
+        var closed = false
+        let local = WebToolWebView(tool: bundle, controller: WebToolController(),
+                                   onBack: { closed = true }, onResize: { resized = $0 })
+        let coordinator = local.makeCoordinator()
+        let browser = local.makeWebView(coordinator: coordinator)
+        defer { WebToolWebView.dismantleNSView(browser, coordinator: coordinator) }
+        browser.load(URLRequest(url: bundle.url!))
+        for _ in 0..<200 where !closed && local.controller.loadError == nil {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        check(local.controller.loadError == nil, "WebKit loads local page")
+        check(try await browser.evaluateJavaScript("['dark','light'].includes(window.testTheme)") as? Bool == true, "resource MIME + theme")
+        let ua = try await WorkBuddyLogin.userAgent(browser)
+        check(ua?.isEmpty == false, "WebKit current user agent")
+        check(resized == .wide && closed, "trusted main frame messages")
+        let remote = WebToolWebView(tool: CustomToolItem(name: "Remote", urlString: "https://example.org"),
+                                    controller: WebToolController(), onBack: {}, onResize: { _ in })
+        let remoteCoordinator = remote.makeCoordinator()
+        let external = remote.makeWebView(coordinator: remoteCoordinator)
+        defer { WebToolWebView.dismantleNSView(external, coordinator: remoteCoordinator) }
+        check(external.configuration.userContentController.userScripts.isEmpty, "no remote scripts")
+        external.loadHTMLString("<title>synthetic</title>", baseURL: remote.tool.url)
+        for _ in 0..<200 where external.isLoading { try await Task.sleep(for: .milliseconds(40)) }
+        check(try await external.evaluateJavaScript("typeof window.AIHUD === 'undefined' && !window.webkit?.messageHandlers?.aihud && document.title === 'synthetic'") as? Bool == true, "no remote handler")
+        try fm.removeItem(at: page)
+        browser.reload()
+        for _ in 0..<100 where local.controller.loadError == nil { try await Task.sleep(for: .milliseconds(40)) }
+        check(local.controller.loadError != nil, "missing entry returns 404")
+        print("UNIFIED RUNTIME TESTS PASSED: \(count)")
+    }
+}

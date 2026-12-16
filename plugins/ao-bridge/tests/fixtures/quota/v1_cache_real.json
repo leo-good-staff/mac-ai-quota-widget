@@ -1,0 +1,58 @@
+{
+  "minimax": {
+    "provider": "minimax",
+    "status": "ok",
+    "remaining_pct": 62.5,
+    "detail": "5h=80% / 7d=62.5%",
+    "reset_local": "12-06 00:00",
+    "source": "coding_plan/remains",
+    "fetched_at": 1796400000.0
+  },
+  "kimi-code": {
+    "provider": "kimi-code",
+    "status": "ok",
+    "remaining_pct": 0.0,
+    "last_error": "token_expired",
+    "fetched_at": 1796400000.0
+  },
+  "codex": {
+    "provider": "codex",
+    "status": "ok",
+    "remaining_pct": 88.0,
+    "detail": "7d=88% (ok)",
+    "reset_local": "12-08 08:00",
+    "source": "ao/agents/codex/accounts",
+    "fetched_at": 1796400000.0
+  },
+  "agy-gemini": {
+    "provider": "agy-gemini",
+    "status": "ok",
+    "remaining_pct": 47.0,
+    "detail": "5h=47.0% / 7d=90.0%",
+    "reset_local": "12-05 20:00",
+    "source": "agy statusLine",
+    "fetched_at": 1796400000.0
+  },
+  "agy-claude": {
+    "provider": "agy-claude",
+    "status": "timeout",
+    "error": "statusLine quota not emitted within 14s",
+    "remaining_pct": null,
+    "fetched_at": 1796400000.0
+  },
+  "bailian": {
+    "provider": "bailian",
+    "status": "bl_not_installed",
+    "remaining_pct": null,
+    "fetched_at": 1796400000.0
+  },
+  "codebuddy": {
+    "provider": "codebuddy",
+    "status": "auth_required",
+    "remaining_pct": null,
+    "detail": "CLI 未内置余额接口",
+    "reset_local": "-",
+    "source": "workbuddy.cn/billing/meter",
+    "fetched_at": 1796400000.0
+  }
+}

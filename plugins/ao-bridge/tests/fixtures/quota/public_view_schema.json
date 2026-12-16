@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["provider", "status", "status_class", "remaining_pct", "display_pct", "routing_effect", "quota_state", "identity_state", "account_fp8", "fp_match", "effective_source"],
+  "additionalProperties": false,
+  "properties": {
+    "provider": {"enum": ["codex", "agy-gemini", "agy-claude", "kimi-code", "bailian", "minimax", "codebuddy"]},
+    "status": {"enum": ["ok", "no_active_account", "auth_not_authorized", "capacity_unknown", "auth_invalid", "probe_denied", "auth_required", "token_expired", "session_expired", "no_credentials", "timeout", "error", "parse_error", "no_bucket", "no_quota_data", "empty_windows", "zero_total", "agy_not_installed", "bl_not_installed", "http_4xx", "http_5xx", "other"]},
+    "status_class": {"enum": ["ok", "auth_exec", "probe_denied", "capacity_unknown", "transient", "config"]},
+    "source": {"enum": ["ao/agents/codex/accounts", "agy -p /usage", "agy statusLine", "api.kimi.com/coding/v1/usages", "bl usage token-plan", "coding_plan/remains", "workbuddy.cn/billing/meter", "widget_snapshot", "manual_override", "v1", "unknown"]},
+    "remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "cycle_period": {"enum": ["weekly", "monthly", null]},
+    "cycle_reset_at": {"type": ["number", "null"]},
+    "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "monthly_reset_at": {"type": ["number", "null"]},
+    "credits_total": {"type": ["number", "null"]},
+    "credits_used": {"type": ["number", "null"]},
+    "credits_remaining": {"type": ["number", "null"]},
+    "display_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "routing_effect": {"enum": ["normal", "unknown", "blocked"]},
+    "quota_state": {"enum": ["measured", "stale", "override", "override_unbound", "unverified", "unknown", "blocked"]},
+    "identity_state": {"enum": ["bound", "unverified", "mismatch", "unknown"]},
+    "account_fp8": {"type": ["string", "null"], "pattern": "^[0-9a-f]{8}$", "minLength": 8, "maxLength": 8},
+    "fp_match": {"type": ["boolean", "null"]},
+    "fetched_at": {"type": ["number", "null"]},
+    "observed_age_s": {"type": ["number", "null"], "minimum": 0},
+    "reset_local": {"type": "string", "maxLength": 32, "pattern": "^[0-9: -]*$", "not": {"pattern": "[0-9a-fA-F]{16}|[\\r\\n]"}},
+    "detail": {"type": "string", "maxLength": 120, "not": {"pattern": "[0-9a-fA-F]{16}|eyJ[A-Za-z0-9_-]{8}|sk-[A-Za-z0-9]{8}|[Bb]earer\\s|@|[\\r\\n]"}},
+    "error": {"type": "string", "maxLength": 120, "not": {"pattern": "[0-9a-fA-F]{16}|eyJ[A-Za-z0-9_-]{8}|sk-[A-Za-z0-9]{8}|[Bb]earer\\s|@|[\\r\\n]"}},
+    "last_error": {"enum": ["timeout", "network", "http", "parse", "auth", "config"]},
+    "error_class": {"enum": [null, "timeout", "network", "http", "parse", "auth", "config"]},
+    "effective_source": {"enum": ["probe", "override"]},
+    "last_ok": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "remaining_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "observed_age_s": {"type": "number", "minimum": 0},
+        "account_fp8": {"type": ["string", "null"], "pattern": "^[0-9a-f]{8}$", "minLength": 8, "maxLength": 8},
+        "cycle_period": {"enum": ["weekly", "monthly", null]},
+        "cycle_reset_at": {"type": ["number", "null"]},
+        "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "monthly_reset_at": {"type": ["number", "null"]}
+      }
+    },
+    "override": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "remaining_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "state": {"enum": ["active", "mismatch", "suspended", "needs_reconfirm", "expired"]},
+        "bound": {"type": "boolean"},
+        "until": {"type": "number"},
+        "set_age_s": {"type": "number", "minimum": 0}
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"quota_state": {"enum": ["measured", "stale", "override"]}}, "required": ["quota_state"]},
+     "then": {"properties": {"remaining_pct": {"type": "number"}, "routing_effect": {"const": "normal"}}}},
+    {"if": {"properties": {"quota_state": {"enum": ["unverified", "override_unbound"]}}, "required": ["quota_state"]},
+     "then": {"properties": {"remaining_pct": {"type": "null"}, "display_pct": {"type": "number"}, "routing_effect": {"const": "unknown"}}}},
+    {"if": {"properties": {"quota_state": {"const": "blocked"}}, "required": ["quota_state"]},
+     "then": {"properties": {"remaining_pct": {"type": "null"}, "routing_effect": {"const": "blocked"}}}},
+    {"if": {"properties": {"quota_state": {"const": "unknown"}}, "required": ["quota_state"]},
+     "then": {"properties": {"remaining_pct": {"type": "null"}, "routing_effect": {"const": "unknown"}}}}
+  ]
+}

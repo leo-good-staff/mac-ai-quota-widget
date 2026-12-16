@@ -1,0 +1,365 @@
+"""Read-only dashboard projection. No account sync or provider subprocesses."""
+
+import concurrent.futures
+import http.client
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+VALID_PROVIDERS = {
+    "codex",
+    "agy-gemini",
+    "agy-claude",
+    "kimi-code",
+    "bailian",
+    "minimax",
+    "codebuddy",
+    "unknown",
+}
+VALID_QUOTA_STATES = {
+    "measured",
+    "stale",
+    "override",
+    "override_unbound",
+    "unverified",
+    "unknown",
+    "blocked",
+}
+VALID_ROUTING_EFFECTS = {"normal", "unknown", "blocked"}
+VALID_SKIP_REASONS = {None, "cooldown", "low_quota", "auth_blocked"}
+VALID_PACING_STATES = {
+    "surplus_urgent",
+    "surplus",
+    "neutral",
+    "deficit",
+    "deficit_severe",
+}
+VALID_CHANNELS = {"ao-codex", "ao-kimi", "ao-agy", "codebuddy-cli", "other"}
+VALID_EFFORTS = {
+    "high",
+    "ultra",
+    "max",
+    "medium",
+    "low",
+    "on",
+    "xhigh",
+    "minimal",
+    "off",
+}
+_MODEL_ALLOWED_RE = re.compile(r"^[A-Za-z0-9._/:-]+$")
+_HEX16_RE = re.compile(r"[0-9a-fA-F]{16}")
+
+
+def _project_rotation_role(
+    role_name: str,
+    role_data: dict[str, Any],
+    window_minutes: float,
+    model_whitelist: set[str],
+) -> dict[str, Any]:
+    raw_cands = role_data.get("current") or []
+    raw_prev = role_data.get("next_picks") or []
+    cands: list[dict[str, Any]] = []
+    for c in raw_cands:
+        if not isinstance(c, dict):
+            continue
+        qstate = str(c.get("quota_state") or "unknown")
+        if qstate not in VALID_QUOTA_STATES:
+            qstate = "unknown"
+        qpct = c.get("quota_pct")
+        if qstate == "measured" and (
+            not isinstance(qpct, (int, float)) or not math.isfinite(float(qpct))
+        ):
+            qstate = "unknown"
+            qpct = None
+        prov = str(c.get("provider") or "unknown")
+        if prov not in VALID_PROVIDERS:
+            prov = "unknown"
+        reff = str(c.get("routing_effect") or "unknown")
+        if reff not in VALID_ROUTING_EFFECTS:
+            reff = "unknown"
+        sr = c.get("skip_reason")
+        if sr not in VALID_SKIP_REASONS:
+            sr = None
+        raw_effort = c.get("effort")
+        effort_val = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
+        if effort_val not in VALID_EFFORTS:
+            effort_val = None
+        raw_channel = c.get("channel")
+        channel_val = raw_channel.strip() if isinstance(raw_channel, str) else "other"
+        if channel_val not in VALID_CHANNELS:
+            channel_val = "other"
+        cand_item: dict[str, Any] = {
+            "model": _project_model(c.get("model"), model_whitelist),
+            "provider": prov,
+            "channel": channel_val,
+            "effort": effort_val,
+            "fast": bool(c.get("fast", False)),
+            "weight": float(c.get("weight", 1)),
+            "used": max(0, int(c.get("used", 0))),
+            "active": max(0, int(c.get("active", 0))),
+            "score": float(c.get("score", 0)),
+            "quota_pct": round(float(qpct), 1)
+            if isinstance(qpct, (int, float)) and math.isfinite(float(qpct))
+            else None,
+            "quota_state": qstate,
+            "eligible": bool(c.get("eligible", False)),
+            "routing_effect": reff,
+            "skip_reason": sr,
+        }
+        raw_pacing = c.get("pacing")
+        if isinstance(raw_pacing, dict):
+            p_state = str(raw_pacing.get("state") or "neutral")
+            if p_state not in VALID_PACING_STATES:
+                p_state = "neutral"
+            raw_surplus = raw_pacing.get("surplus_pct")
+            surplus_pct = (
+                round(float(raw_surplus), 1)
+                if not isinstance(raw_surplus, bool)
+                and isinstance(raw_surplus, (int, float))
+                and math.isfinite(float(raw_surplus))
+                else None
+            )
+            raw_days = raw_pacing.get("days_left")
+            days_left = (
+                round(max(0.0, float(raw_days)), 1)
+                if not isinstance(raw_days, bool)
+                and isinstance(raw_days, (int, float))
+                and math.isfinite(float(raw_days))
+                else None
+            )
+            raw_delta = raw_pacing.get("score_delta")
+            score_delta = (
+                round(float(raw_delta), 2)
+                if not isinstance(raw_delta, bool)
+                and isinstance(raw_delta, (int, float))
+                and math.isfinite(float(raw_delta))
+                else 0.0
+            )
+            raw_bp = raw_pacing.get("boost_preview")
+            boost_preview = None
+            if isinstance(raw_bp, str) and raw_bp.strip():
+                bp_clean = re.sub(r"[\r\n]", "", raw_bp.strip())[:24]
+                if re.fullmatch(
+                    r"[a-zA-Z0-9_.:+/↑→ -]{1,24}", bp_clean
+                ) and not _HEX16_RE.search(bp_clean):
+                    boost_preview = bp_clean
+            cand_item["pacing"] = {
+                "state": p_state,
+                "surplus_pct": surplus_pct,
+                "days_left": days_left,
+                "score_delta": score_delta,
+                "boost_preview": boost_preview,
+            }
+        cands.append(cand_item)
+    cands.sort(
+        key=lambda x: (
+            0 if x["eligible"] else 1,
+            -float(x["score"]),
+            -(float(x["quota_pct"]) if x["quota_pct"] is not None else -1.0),
+            x["model"],
+        )
+    )
+    omitted = max(0, len(cands) - 16)
+    cands_16 = cands[:16]
+    all_blocked = bool(cands) and all(
+        (not c["eligible"]) and c.get("skip_reason") == "auth_blocked" for c in cands
+    )
+    prev_list: list[dict[str, Any]] = []
+    if not all_blocked:
+        for ps in raw_prev[:3]:
+            if not isinstance(ps, dict):
+                continue
+            qstate = str(ps.get("quota_state") or "unknown")
+            if qstate not in VALID_QUOTA_STATES:
+                qstate = "unknown"
+            qpct = ps.get("quota_pct")
+            if qstate == "measured" and (
+                not isinstance(qpct, (int, float)) or not math.isfinite(float(qpct))
+            ):
+                qstate = "unknown"
+                qpct = None
+            prov = str(ps.get("provider") or "unknown")
+            if prov not in VALID_PROVIDERS:
+                prov = "unknown"
+            prev_list.append(
+                {
+                    "step": max(1, int(ps.get("step", len(prev_list) + 1))),
+                    "model": _project_model(ps.get("model"), model_whitelist),
+                    "provider": prov,
+                    "score": float(ps.get("score", 0)),
+                    "quota_pct": round(float(qpct), 1)
+                    if isinstance(qpct, (int, float)) and math.isfinite(float(qpct))
+                    else None,
+                    "quota_state": qstate,
+                    "tie_band_size": max(1, int(ps.get("tie_band_size", 1))),
+                }
+            )
+    return {
+        "role": role_name,
+        "state": "all_blocked" if all_blocked else "ok",
+        "window_minutes": window_minutes,
+        "candidates": cands_16,
+        "omitted_count": omitted,
+        "preview": prev_list,
+    }
+
+
+def _project_model(model: Any, whitelist: set[str]) -> str:
+    if (
+        isinstance(model, str)
+        and model in whitelist
+        and len(model) <= 64
+        and _MODEL_ALLOWED_RE.match(model)
+        and not _HEX16_RE.search(model)
+        and "\r" not in model
+        and "\n" not in model
+    ):
+        return model
+    return "other"
+
+
+def pool(*args):
+    command = [
+        sys.executable,
+        str(Path(__file__).with_name("ao-pool.py")),
+        *args,
+        "--json",
+    ]
+    try:
+        data = json.loads(
+            subprocess.check_output(command, timeout=5, stderr=subprocess.DEVNULL)
+        )
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {}
+
+
+def alignment():
+    try:
+        port = 3001
+        config = Path.home() / ".ao/running.json"
+        if config.is_file():
+            port = int(json.loads(config.read_text()).get("port", 3001))
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            conn.request("GET", "/api/v1/agents/codex/accounts")
+            response = conn.getresponse()
+            if response.status != 200:
+                return "unknown"
+            info = json.loads(response.read(1024 * 1024)).get("deviceReconciliation")
+        finally:
+            conn.close()
+        if not isinstance(info, dict):
+            return "unknown"
+        if info.get("activeAccountVerified") is False:
+            return "drift"
+        if (
+            info.get("activeAccountVerified") is True
+            and info.get("status") == "verified"
+        ):
+            return "aligned"
+        return "unverified"
+    except (
+        ValueError,
+        OSError,
+        http.client.HTTPException,
+        TypeError,
+        AttributeError,
+        OverflowError,
+    ):
+        return "unknown"
+
+
+def snapshot():
+    path = Path(
+        os.environ.get("AI_QUOTA_POOLS", "~/.config/ai-quota-hud/MODEL-POOLS.json")
+    ).expanduser()
+    pools = json.loads(path.read_text())["pools"]
+    allowed = {
+        r["model"] for rows in pools.values() for r in rows if r.get("enabled", True)
+    }
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        wd = ex.submit(pool, "watchdog", "daemon", "status")
+        codex = ex.submit(alignment)
+        raw = pool("rotation", "--steps", "3", "--dashboard", "--pools", str(path))
+    state = wd.result()
+    health = "unknown"
+    if state:
+        health = "stopped"
+        if state.get("running"):
+            health = (
+                "healthy"
+                if time.time() - (state.get("lastCheckAt") or 0) <= 45
+                else "stale"
+            )
+    roles = {
+        name: _project_rotation_role(name, role, raw.get("window_minutes", 60), allowed)
+        for name, role in raw.get("roles", {}).items()
+        if name in ("worker", "planner", "reviewer")
+    }
+    return {
+        "version": 1,
+        "rotation_roles": roles,
+        "rotation": roles.get(
+            "worker", {"state": "unavailable", "preview": [], "candidates": []}
+        ),
+        "watchdog": {"state": health},
+        "codex": {"alignment": codex.result()},
+        "channels": [],
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.headers.get("Host") not in (
+            f"127.0.0.1:{self.server.server_port}",
+            f"localhost:{self.server.server_port}",
+        ):
+            self.send_error(403)
+            return
+        if self.path == "/health":
+            body = b'{"ok":true}'
+        elif self.path == "/v1/snapshot":
+            body = self.server.payload
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Dashboard(ThreadingHTTPServer):
+    def refresh(self):
+        try:
+            self.payload = json.dumps(snapshot(), allow_nan=False).encode()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.payload = b'{"rotation":{"state":"unavailable"}}'
+            print(
+                "Cannot project snapshot. Check MODEL-POOLS.json and pool CLI.",
+                file=sys.stderr,
+            )
+        self.next_refresh = time.monotonic() + 10
+
+    def service_actions(self):
+        if time.monotonic() >= self.next_refresh:
+            self.refresh()
+
+
+def server(port=17786):
+    httpd = Dashboard(("127.0.0.1", port), Handler)
+    httpd.refresh()
+    return httpd

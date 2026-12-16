@@ -1,0 +1,5252 @@
+#!/usr/bin/env python3
+"""
+ao-pool: Orchestrator 多渠道模型池真随机路由、一键标准 AO 会话派发与限额冷却工具。
+仅使用 Python 标准库，支持：
+  - spawn: 按角色池抽签并通过标准 AO 会话派发。ao-kimi 在首条任务前启用 Kimi Chat 的原生 Never Ask 模式。
+  - pick: 从指定角色池（worker/reviewer/planner）按权重真随机抽取可用模型，自动跳过冷却项，支持排除同模型/同家族（异源审查）
+  - cooldown: 标记限流/配额耗尽模型进入临时冷却（默认 30 分钟），供后续 pick/spawn 自动切换
+  - clear-cooldown: 清理冷却记录
+  - list: 查看各池候选与当前冷却状态
+"""
+
+import argparse
+import concurrent.futures
+import contextlib
+import copy
+import datetime
+import fcntl
+import http.client
+import json
+import math
+import os
+import pathlib
+import platform
+import pty
+import random
+import re
+import select
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any
+
+import ao_account_fp as fp
+from ao_widget_snapshot import NATIVE_SNAPSHOT_TIMEOUT_SEC, read_widget_snapshot
+
+SCRIPT_REAL = pathlib.Path(os.path.realpath(__file__))
+DEFAULT_POOLS_FALLBACK = pathlib.Path.home() / ".config/ai-quota-hud/MODEL-POOLS.json"
+DEFAULT_COOLDOWN_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_COOLDOWN_FILE", "~/.ao/state/model-pool-cooldown.json")
+).expanduser()
+DEFAULT_QUOTA_CACHE_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_QUOTA_CACHE_FILE", "~/.ao/state/model-pool-quota.json")
+).expanduser()
+DEFAULT_QUOTA_OVERRIDES_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_QUOTA_OVERRIDES_FILE", "~/.ao/state/model-pool-quota-overrides.json")
+).expanduser()
+DEFAULT_ROTATION_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_ROTATION_FILE", "~/.ao/state/model-pool-rotation.json")
+).expanduser()
+DEFAULT_ROTATION_LOCK_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_ROTATION_LOCK_FILE", "~/.ao/state/model-pool-rotation.lock")
+).expanduser()
+DEFAULT_WATCHDOG_DIR = pathlib.Path(
+    os.environ.get("AO_POOL_WATCHDOG_DIR", "~/.ao/state/watchdogs")
+).expanduser()
+AO_RUNNING_JSON = pathlib.Path("~/.ao/running.json").expanduser()
+AO_BIN = os.environ.get("AO_BIN", str(pathlib.Path("~/.local/bin/ao").expanduser()))
+AGY_BIN = os.environ.get("AGY_BIN", str(pathlib.Path("~/.local/bin/agy").expanduser()))
+BL_BIN = os.environ.get("BL_BIN", str(pathlib.Path("~/.local/bin/bl").expanduser()))
+QUOTA_FAST_TTL_SEC = 120.0
+QUOTA_AGY_TTL_SEC = 600.0
+QUOTA_LOW_THRESHOLD_PCT = 5.0
+QUOTA_TIE_BAND_PCT = 5.0
+QUOTA_UNKNOWN_FALLBACK_PCT = 50.0
+ROTATION_DEFAULT_WINDOW_MIN = float(os.environ.get("AO_POOL_ROTATION_WINDOW_MIN", "60"))
+ACTIVE_SESSION_STATUSES = {"working", "starting", "running", "active"}
+KIMI_SESSION_SETTINGS = {"mode": "chat", "approvalMode": "default"}
+KIMI_PERMISSION_MODE = "auto"
+KIMI_CHAT_START_TIMEOUT = 90
+CODEX_CHAT_START_TIMEOUT = 90
+WATCHDOG_DEFAULT_COLD_START_MIN = 5.0
+WATCHDOG_DEFAULT_STALL_MIN = 20.0
+WATCHDOG_DEFAULT_IDLE_GRACE_SEC = 60.0
+WATCHDOG_DEFAULT_WAITING_GRACE_SEC = 20.0
+WATCHDOG_DEFAULT_POLL_SEC = 30.0
+WATCHDOG_GLOBAL_POLL_SEC = 15.0
+WATCHDOG_DEFAULT_MAX_HOURS = 12.0
+STOPPED_SESSION_STATUSES = {"idle", "terminated", "failed", "error", "completed", "hibernated"}
+WAITING_INPUT_STATUSES = {
+    "blocked", "waiting", "waiting_input", "needs_input", "need_input",
+    "awaiting_input", "approval", "approval_required", "permission_required", "interrupted",
+}
+WAITING_DISPLAY_KEYWORDS = (
+    "waiting for", "waiting input", "needs input", "need input",
+    "approval", "blocked", "interrupted", "permission", "askuser",
+)
+GLOBAL_WATCHDOG_LOCK_PATH = DEFAULT_WATCHDOG_DIR / "_global.lock"
+GLOBAL_WATCHDOG_STATE_PATH = DEFAULT_WATCHDOG_DIR / "_global.json"
+GLOBAL_WATCHDOG_LOG_PATH = DEFAULT_WATCHDOG_DIR / "_global.log"
+AO_DB_PATH = pathlib.Path(os.environ.get("AO_DB_PATH", "~/.ao/data/ao.db")).expanduser()
+WATCHDOG_BUDGET_POLL_SEC = 60.0
+WATCHDOG_WORKER_BUDGET_L1 = {"turns": 25, "calls": 250, "input_tokens": 80_000_000, "usd": 15.0}
+WATCHDOG_WORKER_BUDGET_L2 = {"turns": 50, "calls": 500, "input_tokens": 200_000_000, "usd": 30.0}
+WATCHDOG_PROJECT_24H_L1 = {"calls": 1000, "input_tokens": 300_000_000, "usd": 50.0}
+WATCHDOG_PROJECT_24H_L2 = {"calls": 2000, "input_tokens": 600_000_000, "usd": 100.0}
+LAUNCHD_LABEL = "tech.luban.ao-pool-watchdog"
+LAUNCHD_PLIST_PATH = pathlib.Path("~/Library/LaunchAgents/tech.luban.ao-pool-watchdog.plist").expanduser()
+
+# --- 配额缓存 v2（C2）：隔离路径与锁，v1 仅作只读种子 ---
+DEFAULT_QUOTA_CACHE_V2_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_QUOTA_CACHE_V2_FILE", "~/.ao/state/model-pool-quota.v2.json")
+).expanduser()
+DEFAULT_QUOTA_OVERRIDES_V2_PATH = pathlib.Path(
+    os.environ.get("AO_POOL_QUOTA_OVERRIDES_V2_FILE", "~/.ao/state/model-pool-quota-overrides.v2.json")
+).expanduser()
+QUOTA_PROVIDERS = ("codex", "agy-gemini", "agy-claude", "kimi-code", "bailian", "minimax", "codebuddy")
+FAST_PROVIDERS = {"codex", "kimi-code", "bailian", "minimax", "codebuddy"}
+AGY_PROVIDERS = {"agy-gemini", "agy-claude"}
+MAX_AGE = {**{p: 900.0 for p in FAST_PROVIDERS}, **{p: 1800.0 for p in AGY_PROVIDERS}}
+UNVERIFIED_MAX_AGE = {**{p: 120.0 for p in FAST_PROVIDERS}, **{p: 600.0 for p in AGY_PROVIDERS}}
+AUTH_BLOCK_TTL = {**{p: 300.0 for p in FAST_PROVIDERS}, **{p: 900.0 for p in AGY_PROVIDERS}}
+REFRESH_TTL = {**{p: QUOTA_FAST_TTL_SEC for p in FAST_PROVIDERS}, **{p: QUOTA_AGY_TTL_SEC for p in AGY_PROVIDERS}}
+AUTH_EXEC_ENUM = {
+    "codex": {"no_active_account"},
+    "minimax": {"auth_invalid"},
+    "agy-gemini": {"auth_required"},
+    "agy-claude": {"auth_required"},
+}
+FILE_SIG_IDENTITY = {"minimax": "minimax", "kimi-code": "kimi", "bailian": "bailian", "codebuddy": "workbuddy_billing"}
+PUBLIC_STATUS_ENUM = {
+    "ok", "no_active_account", "auth_not_authorized", "capacity_unknown", "auth_invalid", "probe_denied",
+    "auth_required", "token_expired", "session_expired", "no_credentials", "timeout", "error", "parse_error",
+    "no_bucket", "no_quota_data", "empty_windows", "zero_total", "agy_not_installed", "bl_not_installed",
+    "http_4xx", "http_5xx", "other",
+}
+PUBLIC_SOURCE_ENUM = {
+    "ao/agents/codex/accounts", "agy -p /usage", "agy statusLine", "api.kimi.com/coding/v1/usages",
+    "bl usage token-plan", "coding_plan/remains", "workbuddy.cn/billing/meter", "widget_snapshot",
+    "manual_override", "v1", "unknown",
+}
+ERROR_CLASS_ENUM = {"timeout", "network", "http", "parse", "auth", "config"}
+OVERRIDE_REASON_ENUM = {"session_signal", "manual", "identity_mismatch", "expired"}
+
+
+def resolve_pools_path(explicit: str | None) -> pathlib.Path:
+    if explicit:
+        p = pathlib.Path(explicit).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Pools file not found: {p}")
+        return p
+    # Default to the global SSOT so long-lived AO orchestrator worktrees never stay pinned
+    # to stale branch snapshots of MODEL-POOLS.json. Set AO_POOL_USE_LOCAL=1 or pass --pools
+    # when a repository intentionally overrides the global pool.
+    local = pathlib.Path.cwd() / "MODEL-POOLS.json"
+    if os.environ.get("AO_POOL_USE_LOCAL") == "1" and local.is_file():
+        return local
+    if DEFAULT_POOLS_FALLBACK.is_file():
+        return DEFAULT_POOLS_FALLBACK
+    if local.is_file():
+        return local
+    raise FileNotFoundError(f"MODEL-POOLS.json not found in {DEFAULT_POOLS_FALLBACK} or cwd")
+
+
+def load_pools(path: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    pools = data.get("pools")
+    if not isinstance(pools, dict):
+        raise ValueError(f"Invalid MODEL-POOLS.json (missing 'pools' object): {path}")
+    return pools
+
+
+def load_cooldowns(path: pathlib.Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+    except Exception:
+        return {}
+    now = time.time()
+    valid: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            until = float(v.get("until", 0))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(until) and until > now:
+            valid[k] = v
+    return valid
+
+
+def save_cooldowns(path: pathlib.Path, data: dict[str, dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cooldown-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def get_ao_api_base() -> str:
+    env = os.environ.get("AO_API_BASE")
+    if env:
+        return env
+    port = 3001
+    running = pathlib.Path("~/.ao/running.json").expanduser()
+    if running.is_file():
+        try:
+            info = json.loads(running.read_text(encoding="utf-8"))
+            if isinstance(info.get("port"), int):
+                port = info["port"]
+        except Exception:
+            pass
+    return f"http://127.0.0.1:{port}"
+
+
+def request_ao_json(
+    method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: int = 30
+) -> dict[str, Any]:
+    request = urllib.request.Request(
+        f"{get_ao_api_base()}/api/v1/{path}",
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        headers={"Content-Type": "application/json"},
+        method=method,
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def send_kimi_task(
+    session_id: str,
+    request_id: str,
+    sender_id: str,
+    prompt: str,
+    effort: str | None = None,
+) -> str | None:
+    target = urllib.parse.quote(session_id, safe="")
+    path = f"sessions/{target}/conversation"
+    config = request_ao_json("GET", f"{path}/config-options")
+    # The top-level AO approval policy and Kimi's native ACP mode are separate.
+    if not kimi_auto_enabled(config):
+        config = request_ao_json("PATCH", f"{path}/config-options/mode", {"value": KIMI_PERMISSION_MODE})
+        if not kimi_auto_enabled(config):
+            raise RuntimeError("Kimi 未确认启用 Never Ask，首条任务尚未发送")
+
+    if effort:
+        target_effort = str(effort)
+        if kimi_config_value(config, "thinking") != target_effort:
+            config = request_ao_json("PATCH", f"{path}/config-options/thinking", {"value": target_effort})
+            actual_effort = kimi_config_value(config, "thinking")
+            if actual_effort != target_effort:
+                raise RuntimeError(
+                    f"Kimi 未确认启用思考档位 thinking={target_effort}（当前={actual_effort}），首条任务尚未发送"
+                )
+
+    result = request_ao_json("POST", f"{path}/steer-or-send", {
+        "text": prompt,
+        "clientMessageId": request_id,
+        "senderSessionId": sender_id,
+    })
+    if result.get("outcome") != "sent" and not result.get("duplicate"):
+        raise RuntimeError("AO 未确认收到首条任务")
+    return kimi_config_value(config, "thinking")
+
+
+def kimi_config_value(config: dict[str, Any], option_id: str) -> str | None:
+    for option in config.get("options", []):
+        if option.get("id") == option_id:
+            val = option.get("currentValue")
+            return str(val) if val is not None else None
+    return None
+
+
+def kimi_auto_enabled(config: dict[str, Any]) -> bool:
+    return kimi_config_value(config, "mode") == KIMI_PERMISSION_MODE
+
+
+def send_codex_fast_task(
+    session_id: str, request_id: str, sender_id: str, prompt: str, effort: str | None = None
+) -> dict[str, Any]:
+    target = urllib.parse.quote(session_id, safe="")
+    path = f"sessions/{target}/conversation"
+    settings_payload: dict[str, Any] = {"fastMode": True}
+    if effort:
+        settings_payload["reasoningEffort"] = str(effort)
+
+    settings: dict[str, Any] = {}
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            settings = request_ao_json("PATCH", f"{path}/settings", settings_payload)
+            last_err = None
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (409, 503) and attempt < 2:
+                last_err = e
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    if settings.get("fastMode") is not True:
+        raise RuntimeError(f"Codex 未确认启用 Fast 模式（settings={settings}），首条任务尚未发送")
+
+    result = request_ao_json("POST", f"{path}/steer-or-send", {
+        "text": prompt,
+        "clientMessageId": request_id,
+        "senderSessionId": sender_id,
+    })
+    if result.get("outcome") != "sent" and not result.get("duplicate"):
+        raise RuntimeError("AO 未确认收到首条任务")
+    return settings
+
+
+def build_command_hint(entry: dict[str, Any], role: str) -> str:
+    ch = entry.get("channel")
+    model = entry["model"]
+    if ch == "ao-agy":
+        return f"ao spawn --project <project-id> --kind worker --harness agy --model {model} --mode chat --name '<{role}任务>' --prompt '<prompt>'"
+    if ch == "ao-codex":
+        effort = entry.get("effort")
+        fast = bool(entry.get("fast", False))
+        if fast:
+            eff_desc = f", effort={effort}" if effort else ""
+            return (
+                f"ao-pool spawn --role {role} --project <project-id> --name '<{role}任务>' --prompt '<prompt>' "
+                f"# AO Codex Chat (model={model}{eff_desc}, fastMode=true)"
+            )
+        effort_part = f" --effort {effort}" if effort else ""
+        return f"ao spawn --project <project-id> --kind worker --harness codex --model {model}{effort_part} --mode chat --name '<{role}任务>' --prompt '<prompt>'"
+    if ch == "ao-kimi":
+        effort = entry.get("effort")
+        eff_part = f", thinking={effort}" if effort else ""
+        return (
+            f"ao-pool spawn --role {role} --project <project-id> --name '<{role}任务>' --prompt '<prompt>' "
+            f"# AO Kimi Chat (model={model}{eff_part}, Never Ask)"
+        )
+    if ch == "codebuddy-cli":
+        effort = entry.get("effort")
+        eff_part = f", effort={effort}" if effort else ""
+        return (
+            f"ao-pool spawn --role {role} --project <project-id> --name '<{role}任务>' --prompt '<prompt>' "
+            f"# WorkBuddy/CodeBuddy 托管 worktree + headless(-p) 后台执行（model={model}{eff_part}，日志见 ~/.ao/state/codebuddy-logs/）"
+        )
+    return f"# channel={ch} model={model}"
+
+
+def quota_provider_for_entry(entry: dict[str, Any]) -> str:
+    ch = str(entry.get("channel") or "")
+    model = str(entry.get("model") or "")
+    family = str(entry.get("family") or "")
+    if ch == "ao-codex":
+        return "codex"
+    if ch == "ao-agy":
+        return "agy-claude" if (family == "claude" or "claude" in model.lower()) else "agy-gemini"
+    if ch == "codebuddy-cli":
+        return "codebuddy"
+    if model.startswith("minimax/"):
+        return "minimax"
+    if model.startswith("kimi-code/"):
+        return "kimi-code"
+    if model.startswith("bailian/"):
+        return "bailian"
+    return family or ch or "unknown"
+
+
+def _local_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _to_epoch_sec(ts_or_iso: Any) -> float | None:
+    """将 Unix 秒/毫秒或 ISO-8601 字符串转为 Unix epoch 秒；无效或 epoch-0 返回 None。"""
+    if isinstance(ts_or_iso, bool):
+        return None
+    if isinstance(ts_or_iso, (int, float)):
+        if not math.isfinite(ts_or_iso) or ts_or_iso <= 0:
+            return None
+        sec = ts_or_iso / 1000.0 if ts_or_iso > 1e11 else float(ts_or_iso)
+        return round(sec, 3)
+    if isinstance(ts_or_iso, str) and ts_or_iso.strip():
+        s = ts_or_iso.strip()
+        if s.startswith("1970-01-01"):
+            return None
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            ts = dt.timestamp()
+            return round(ts, 3) if math.isfinite(ts) and ts > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _widget_snapshot_path() -> pathlib.Path:
+    env = os.environ.get("AO_POOL_WIDGET_SNAPSHOT_FILE")
+    if env:
+        return pathlib.Path(env).expanduser()
+    return pathlib.Path.home() / ".config/ai-quota-hud/widget-snapshot.json"
+
+
+def _manual_snapshot_path() -> pathlib.Path:
+    env = os.environ.get("AO_POOL_MANUAL_SNAPSHOT_FILE")
+    if env:
+        return pathlib.Path(env).expanduser()
+    bdir = os.environ.get("AO_QUOTA_BRIDGE_STATE_DIR")
+    if bdir:
+        return pathlib.Path(bdir).expanduser() / "manual-widget-snapshot.json"
+    return pathlib.Path.home() / ".ao" / "state" / "quota-bridge" / "manual-widget-snapshot.json"
+
+
+def _provider_resets_path() -> pathlib.Path:
+    env = os.environ.get("AO_POOL_PROVIDER_RESETS_FILE")
+    if env:
+        return pathlib.Path(env).expanduser()
+    bdir = os.environ.get("AO_QUOTA_BRIDGE_STATE_DIR")
+    if bdir:
+        return pathlib.Path(bdir).expanduser() / "provider-resets.json"
+    return pathlib.Path.home() / ".ao" / "state" / "quota-bridge" / "provider-resets.json"
+
+
+def _read_json_dict(path: pathlib.Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _load_latest_widget_snapshot(
+    widget_path: pathlib.Path | None = None,
+    manual_path: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    """只读读取本地两份 widget 快照（兼容格式 原生 + 手动桥接），按 generatedAt 择新。"""
+    a = read_widget_snapshot(
+        widget_path or _widget_snapshot_path(), timeout=NATIVE_SNAPSHOT_TIMEOUT_SEC
+    )
+    b = read_widget_snapshot(manual_path or _manual_snapshot_path())
+    if a is None:
+        return b
+    if b is None:
+        return a
+    ta = _to_epoch_sec(a.get("generatedAt"))
+    tb = _to_epoch_sec(b.get("generatedAt"))
+    if ta is not None and tb is not None:
+        return b if tb > ta else a
+    if tb is not None and ta is None:
+        return b
+    return a
+
+
+def _snapshot_entry(root: dict[str, Any] | None, provider_id: str) -> dict[str, Any] | None:
+    if not isinstance(root, dict):
+        return None
+    entries = root.get("entries")
+    if isinstance(entries, list):
+        for item in entries:
+            if isinstance(item, dict) and item.get("provider") == provider_id:
+                return item
+    elif isinstance(entries, dict):
+        item = entries.get(provider_id)
+        if isinstance(item, dict):
+            return item
+    return None
+
+
+def _extract_kimi_monthly_from_local(
+    account_fp: str | None = None,
+    *,
+    widget_path: pathlib.Path | None = None,
+    manual_path: pathlib.Path | None = None,
+    resets_path: pathlib.Path | None = None,
+) -> tuple[float | None, float | None]:
+    snap = _load_latest_widget_snapshot(widget_path=widget_path, manual_path=manual_path)
+    k_entry = _snapshot_entry(snap, "kimi")
+    m_rem: float | None = None
+    m_reset: float | None = None
+    row_reset_raw: Any = None
+    if isinstance(k_entry, dict):
+        rows = k_entry.get("usageRows")
+        if isinstance(rows, list):
+            for r in rows:
+                if isinstance(r, dict) and r.get("id") == "kimi-monthly":
+                    pl = r.get("percentLeft")
+                    if not isinstance(pl, bool) and isinstance(pl, (int, float)) and math.isfinite(pl) and 0 <= float(pl) <= 100:
+                        m_rem = round(float(pl), 1)
+                    win = r.get("window")
+                    if isinstance(win, dict):
+                        row_reset_raw = win.get("resetsAt")
+                    break
+    pr = _read_json_dict(resets_path or _provider_resets_path())
+    if isinstance(pr, dict) and pr.get("kimi_monthly"):
+        pr_fp8 = pr.get("kimi_fp8")
+        if not (isinstance(pr_fp8, str) and pr_fp8 and account_fp and pr_fp8 != account_fp[:8]):
+            m_reset = _to_epoch_sec(pr.get("kimi_monthly"))
+    if m_reset is None and row_reset_raw is not None:
+        m_reset = _to_epoch_sec(row_reset_raw)
+    return m_rem, m_reset
+
+
+def _daemon_snapshot_v2_path() -> pathlib.Path:
+    env_home = os.environ.get("AI_QUOTA_HOME", "").strip()
+    if env_home:
+        return pathlib.Path(env_home).expanduser() / "quota-snapshot.json"
+    return pathlib.Path.home() / ".config" / "ai-quota-hud" / "quota-snapshot.json"
+
+
+def _extract_workbuddy_from_v2_snapshot(
+    now: float,
+    *,
+    daemon_snapshot_path: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    snap = _read_json_dict(daemon_snapshot_path or _daemon_snapshot_v2_path())
+    if not isinstance(snap, dict) or snap.get("schema_version") != 2:
+        return None
+    channels = snap.get("channels")
+    if not isinstance(channels, list):
+        return None
+    wb: dict[str, Any] | None = None
+    for ch in channels:
+        if isinstance(ch, dict) and ch.get("id") == "workbuddy":
+            wb = ch
+            break
+    if wb is None or wb.get("status") != "ok":
+        return None
+    upd_ts = _to_epoch_sec(wb.get("updated_at") or snap.get("generated_at"))
+    if upd_ts is None or not 0 <= now - upd_ts <= 3600.0:
+        return None
+    pct: float | None = None
+    reset_raw: Any = None
+    gauges = wb.get("gauges")
+    if isinstance(gauges, list):
+        for g in gauges:
+            if not isinstance(g, dict):
+                continue
+            rem = g.get("remaining_pct")
+            if not isinstance(rem, bool) and isinstance(rem, (int, float)) and math.isfinite(rem) and 0 <= float(rem) <= 100:
+                pct = round(float(rem), 1)
+                reset_raw = g.get("resets_at")
+                break
+    if pct is None:
+        return None
+    credits: dict[str, float] = {}
+    cred = wb.get("credits")
+    if isinstance(cred, dict):
+        rem_c = cred.get("remaining")
+        tot_c = cred.get("total")
+        used_c = cred.get("used")
+        if (
+            not isinstance(rem_c, bool)
+            and not isinstance(tot_c, bool)
+            and isinstance(rem_c, (int, float))
+            and isinstance(tot_c, (int, float))
+            and math.isfinite(rem_c)
+            and math.isfinite(tot_c)
+            and float(tot_c) > 0
+            and 0 <= float(rem_c) <= float(tot_c)
+        ):
+            used_val = (
+                float(used_c)
+                if (
+                    not isinstance(used_c, bool)
+                    and isinstance(used_c, (int, float))
+                    and math.isfinite(used_c)
+                    and float(used_c) >= 0
+                )
+                else float(tot_c) - float(rem_c)
+            )
+            credits = {
+                "credits_remaining": float(rem_c),
+                "credits_total": float(tot_c),
+                "credits_used": used_val,
+            }
+    return {
+        "credits": credits,
+        "remaining_pct": pct,
+        "cycle_reset_at": _to_epoch_sec(reset_raw),
+        "reset_local": _format_reset_local(reset_raw),
+    }
+
+
+def _extract_workbuddy_from_snapshot(
+    now: float,
+    *,
+    widget_path: pathlib.Path | None = None,
+    manual_path: pathlib.Path | None = None,
+    daemon_snapshot_path: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    v2_hit = _extract_workbuddy_from_v2_snapshot(now, daemon_snapshot_path=daemon_snapshot_path)
+    if v2_hit is not None:
+        return v2_hit
+    snap = _load_latest_widget_snapshot(widget_path=widget_path, manual_path=manual_path)
+    wb = _snapshot_entry(snap, "workbuddy")
+    if not isinstance(wb, dict):
+        return None
+    upd_ts = _to_epoch_sec(wb.get("updatedAt"))
+    if upd_ts is None or not 0 <= now - upd_ts <= 3600.0:
+        return None
+    pct: float | None = None
+    primary_row: dict[str, Any] | None = None
+    rows = wb.get("usageRows")
+    if isinstance(rows, list):
+        for r in rows:
+            if isinstance(r, dict) and (r.get("id") == "primary" or primary_row is None):
+                pl = r.get("percentLeft")
+                if not isinstance(pl, bool) and isinstance(pl, (int, float)) and math.isfinite(pl) and 0 <= float(pl) <= 100:
+                    primary_row = r
+                    pct = round(float(pl), 1)
+                    if r.get("id") == "primary":
+                        break
+    prim = wb.get("primary") if isinstance(wb.get("primary"), dict) else {}
+    if pct is None and prim:
+        pl = prim.get("percentLeft")
+        if not isinstance(pl, bool) and isinstance(pl, (int, float)) and math.isfinite(pl) and 0 <= float(pl) <= 100:
+            pct = round(float(pl), 1)
+        else:
+            up = prim.get("usedPercent")
+            if not isinstance(up, bool) and isinstance(up, (int, float)) and math.isfinite(up) and 0 <= float(up) <= 100:
+                pct = round(max(0.0, min(100.0, 100.0 - float(up))), 1)
+    if pct is None:
+        return None
+    window = (primary_row or {}).get("window")
+    window = window if isinstance(window, dict) else {}
+    reset_raw = prim.get("resetsAt") or window.get("resetsAt")
+    credits = {}
+    for part in (prim, window, primary_row or {}):
+        desc = part.get("resetDescription")
+        if not isinstance(desc, str):
+            continue
+        match = re.search(r"(?<![\d.,-])(\d+(?:,\d{3})*(?:\.\d+)?)\s*/\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s+credits\b", desc, re.I)
+        if match:
+            remaining, total = (float(x.replace(",", "")) for x in match.groups())
+            if math.isfinite(total) and 0 <= remaining <= total:
+                credits = {"credits_remaining": remaining, "credits_total": total, "credits_used": total - remaining}
+                break
+    return {
+        "credits": credits,
+        "remaining_pct": pct,
+        "cycle_reset_at": _to_epoch_sec(reset_raw),
+        "reset_local": _format_reset_local(reset_raw),
+    }
+
+
+def _format_reset_local(ts_or_iso: Any) -> str:
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    if isinstance(ts_or_iso, (int, float)) and ts_or_iso > 0:
+        sec = ts_or_iso / 1000.0 if ts_or_iso > 1e11 else float(ts_or_iso)
+        return datetime.datetime.fromtimestamp(sec, tz).strftime("%m-%d %H:%M")
+    if isinstance(ts_or_iso, str) and ts_or_iso.strip():
+        s = ts_or_iso.strip()
+        if s.startswith("1970-01-01"):
+            return "-"
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(tz)
+            return dt.strftime("%m-%d %H:%M")
+        except ValueError:
+            return s
+    return "-"
+
+
+V2_CACHE_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": ["schema", "providers"],
+    "additionalProperties": False,
+    "properties": {
+        "schema": {"const": 2},
+        "migrated_from_v1_at": {"type": ["number", "null"]},
+        "providers": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "required": ["provider", "status", "status_class", "account_fp", "identity_source", "generation", "obs_started_at", "observed_at", "identity_verified_at"],
+                "additionalProperties": False,
+                "properties": {
+                    "provider": {"enum": list(QUOTA_PROVIDERS)},
+                    "status": {"type": "string", "maxLength": 32},
+                    "status_class": {"enum": ["ok", "auth_exec", "probe_denied", "capacity_unknown", "transient", "config"]},
+                    "remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "cycle_period": {"enum": ["weekly", "monthly", None]},
+                    "cycle_reset_at": {"type": ["number", "null"]},
+                    "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "monthly_reset_at": {"type": ["number", "null"]},
+                    "credits_total": {"type": ["number", "null"]},
+                    "credits_used": {"type": ["number", "null"]},
+                    "credits_remaining": {"type": ["number", "null"]},
+                    "detail": {"type": "string", "maxLength": 120},
+                    "reset_local": {"type": "string", "maxLength": 32},
+                    "source": {"type": "string", "maxLength": 64},
+                    "account_fp": {"type": ["string", "null"], "pattern": "^[0-9a-f]{16}$"},
+                    "exec_fp": {"type": ["string", "null"], "pattern": "^[0-9a-f]{16}$"},
+                    "probe_is_exec": {"type": ["boolean", "null"]},
+                    "evidence_sig": {"type": ["string", "null"], "pattern": "^[0-9a-f]{12}$"},
+                    "identity_source": {"type": "string", "maxLength": 32},
+                    "account_revision": {"type": ["integer", "null"]},
+                    "generation": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
+                    "obs_started_at": {"type": "number"},
+                    "observed_at": {"type": "number"},
+                    "identity_verified_at": {"type": "number"},
+                    "error_class": {"enum": [None, "timeout", "network", "http", "parse", "auth", "config"]},
+                    "consecutive_errors": {"type": "integer", "minimum": 0},
+                    "race_count": {"type": "integer", "minimum": 0},
+                    "last_race_at": {"type": ["number", "null"]},
+                    "last_ok": {
+                        "type": ["object", "null"],
+                        "required": ["remaining_pct", "observed_at", "account_fp", "generation"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "remaining_pct": {"type": "number", "minimum": 0, "maximum": 100},
+                            "cycle_period": {"enum": ["weekly", "monthly", None]},
+                            "cycle_reset_at": {"type": ["number", "null"]},
+                            "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                            "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                            "monthly_reset_at": {"type": ["number", "null"]},
+                            "credits_total": {"type": ["number", "null"]},
+                            "credits_used": {"type": ["number", "null"]},
+                            "credits_remaining": {"type": ["number", "null"]},
+                            "observed_at": {"type": "number"},
+                            "account_fp": {"type": ["string", "null"], "pattern": "^[0-9a-f]{16}$"},
+                            "generation": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
+                            "detail": {"type": "string", "maxLength": 120},
+                            "reset_local": {"type": "string", "maxLength": 32},
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+def _gen12() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _v2_lock_path() -> pathlib.Path:
+    return DEFAULT_QUOTA_CACHE_V2_PATH.with_name(DEFAULT_QUOTA_CACHE_V2_PATH.name + ".lock")
+
+
+def _overrides_v2_lock_path() -> pathlib.Path:
+    return DEFAULT_QUOTA_OVERRIDES_V2_PATH.with_name(DEFAULT_QUOTA_OVERRIDES_V2_PATH.name + ".lock")
+
+
+def _ensure_private_dir(path: pathlib.Path) -> None:
+    """工具新建的私有目录从创建时设 0700；既有（含自选共享）父目录权限保持不变。"""
+    if path.exists():
+        return
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: pathlib.Path):
+    _ensure_private_dir(lock_path.parent)
+    f = open(lock_path, "a+", encoding="utf-8")
+    try:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f.close()
+
+
+def _write_json_0600(path: pathlib.Path, data: Any) -> None:
+    _ensure_private_dir(path.parent)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _write_v2_cache(data: dict[str, Any]) -> None:
+    _write_json_0600(DEFAULT_QUOTA_CACHE_V2_PATH, data)
+
+
+def _empty_v2() -> dict[str, Any]:
+    return {"schema": 2, "migrated_from_v1_at": None, "providers": {}}
+
+
+def _classify_v1_status(rec: dict[str, Any]) -> str:
+    st = str(rec.get("status") or "")
+    if st == "ok":
+        return "transient" if rec.get("last_error") else "ok"
+    if st in ("no_active_account",):
+        return "auth_exec"
+    if st in ("auth_invalid", "auth_required"):
+        return "auth_exec" if st == "auth_invalid" else "probe_denied"
+    if st in ("token_expired", "session_expired", "probe_denied", "auth_not_authorized"):
+        return "probe_denied"
+    if st == "capacity_unknown":
+        return "capacity_unknown"
+    if st in ("timeout", "error", "parse_error") or st.startswith("http_"):
+        return "transient"
+    return "config"
+
+
+def _migrate_v1_record(prov: str, rec: dict[str, Any], now: float) -> dict[str, Any]:
+    cls = _classify_v1_status(rec)
+    fetched = float(rec.get("fetched_at", now) or now)
+    gen = _gen12()
+    pct = rec.get("remaining_pct")
+    last_ok = None
+    if cls == "ok" and pct is not None:
+        last_ok = {"remaining_pct": float(pct), "observed_at": fetched, "account_fp": None, "generation": gen}
+    return {
+        "provider": prov,
+        "status": str(rec.get("status") or "other")[:32],
+        "status_class": cls,
+        "remaining_pct": float(pct) if pct is not None else None,
+        "detail": str(rec.get("detail") or "")[:120],
+        "reset_local": str(rec.get("reset_local") or "-")[:32],
+        "source": str(rec.get("source") or "v1")[:64],
+        "account_fp": None,
+        "exec_fp": None,
+        "probe_is_exec": None,
+        "evidence_sig": None,
+        "identity_source": "v1",
+        "account_revision": None,
+        "generation": gen,
+        "obs_started_at": fetched,
+        "observed_at": fetched,
+        "identity_verified_at": fetched,
+        "error_class": None,
+        "consecutive_errors": 0,
+        "race_count": 0,
+        "last_race_at": None,
+        "last_ok": last_ok,
+    }
+
+
+_V2_REQUIRED = ("provider", "status", "status_class", "account_fp", "identity_source", "generation", "obs_started_at", "observed_at", "identity_verified_at")
+_V2_STATUS_CLASSES = {"ok", "auth_exec", "probe_denied", "capacity_unknown", "transient", "config"}
+
+
+def _valid_record(rec: Any) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    for k in _V2_REQUIRED:
+        if k not in rec:
+            return False
+    for k in ("obs_started_at", "observed_at", "identity_verified_at"):
+        if not isinstance(rec[k], (int, float)) or not math.isfinite(rec[k]):
+            return False
+    if rec.get("status_class") not in _V2_STATUS_CLASSES:
+        return False
+    lo = rec.get("last_ok")
+    if lo is not None:
+        if not isinstance(lo, dict):
+            return False
+        for k in ("remaining_pct", "observed_at", "account_fp", "generation"):
+            if k not in lo:
+                return False
+        for k in ("remaining_pct", "observed_at"):
+            if not isinstance(lo[k], (int, float)) or not math.isfinite(lo[k]):
+                return False
+        if lo["account_fp"] is not None and not isinstance(lo["account_fp"], str):
+            return False  # 拒非字符串，防公开投影切片 TypeError
+        if not isinstance(lo["generation"], str):
+            return False
+    return True
+
+
+def _filter_providers(data: dict[str, Any]) -> dict[str, Any]:
+    data["providers"] = {p: r for p, r in data["providers"].items() if p in QUOTA_PROVIDERS and _valid_record(r)}
+    return data
+
+
+def _read_v2_cache_locked() -> dict[str, Any]:
+    """调用方已持 v2 锁。缺失→v1 种子；损坏→隔离后空缓存。"""
+    path = DEFAULT_QUOTA_CACHE_V2_PATH
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema") == 2 and isinstance(data.get("providers"), dict):
+                return _filter_providers(data)
+        except Exception:
+            pass
+        ts = int(time.time())
+        try:
+            os.replace(path, path.with_name(f"{path.name}.corrupt-{ts}"))
+        except OSError:
+            pass
+        data = _empty_v2()
+        _write_v2_cache(data)
+        return data
+    # 一次性读 v1 作种子（v1 只读）
+    data = _empty_v2()
+    v1 = DEFAULT_QUOTA_CACHE_PATH
+    if v1.is_file():
+        try:
+            raw = json.loads(v1.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                now = time.time()
+                for prov, rec in raw.items():
+                    if isinstance(rec, dict) and prov in QUOTA_PROVIDERS:
+                        data["providers"][prov] = _migrate_v1_record(prov, rec, now)
+                data["migrated_from_v1_at"] = now
+        except Exception:
+            pass
+    _write_v2_cache(data)
+    return data
+
+
+def _read_v2_cache() -> dict[str, Any]:
+    with _file_lock(_v2_lock_path()):
+        return _read_v2_cache_locked()
+
+
+def _read_v2_cache_readonly() -> dict[str, Any]:
+    """纯只读诊断：不建文件、不加写锁、不隔离重写。缺失/损坏返回空缓存。"""
+    path = DEFAULT_QUOTA_CACHE_V2_PATH
+    if not path.is_file():
+        return _empty_v2()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("schema") == 2 and isinstance(data.get("providers"), dict):
+            return _filter_providers(data)
+    except Exception:
+        pass
+    return _empty_v2()
+
+
+def _load_overrides_v1_raw() -> dict[str, Any]:
+    path = DEFAULT_QUOTA_OVERRIDES_PATH
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _seed_overrides_v1() -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for prov, rec in _load_overrides_v1_raw().items():
+        if not isinstance(rec, dict):
+            continue
+        overrides[prov] = {
+            "remaining_pct": float(rec.get("remaining_pct", 0) or 0),
+            "set_at": float(rec.get("set_at", 0) or 0),
+            "until": float(rec.get("until", 0) or 0),
+            "account_fp": None,
+            "monitor_fp": None,
+            "bound": False,
+            "state": "needs_reconfirm",
+            "reason": None,
+        }
+    return overrides
+
+
+def _read_overrides_locked() -> dict[str, Any]:
+    path = DEFAULT_QUOTA_OVERRIDES_V2_PATH
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema") == 2 and isinstance(data.get("overrides"), dict):
+                return data["overrides"]
+        except Exception:
+            pass
+        ts = int(time.time())
+        try:
+            os.replace(path, path.with_name(f"{path.name}.corrupt-{ts}"))
+        except OSError:
+            pass
+        return {}
+    return _seed_overrides_v1()
+
+
+def _load_overrides_v2() -> dict[str, dict[str, Any]]:
+    with _file_lock(_overrides_v2_lock_path()):
+        overrides = _read_overrides_locked()
+        if not DEFAULT_QUOTA_OVERRIDES_V2_PATH.is_file():
+            _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": overrides})
+        return overrides
+
+
+def _save_overrides_v2(overrides: dict[str, Any]) -> None:
+    with _file_lock(_overrides_v2_lock_path()):
+        _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": overrides})
+
+
+def _overrides_transaction(mutator):
+    """单短事务：锁内重读最新校准 → mutator 仅改目标渠道 → 原子写。
+
+    身份/信号读取必须在调用本函数之前（锁外）完成；mutator 不做网络/子进程。
+    返回 mutator 的结果（可为 (rc, payload) 元组）。
+    """
+    with _file_lock(_overrides_v2_lock_path()):
+        overrides = _read_overrides_locked()
+        result = mutator(overrides)
+        _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": overrides})
+        return result
+
+
+def _strip_private(obs: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in obs.items() if not k.startswith("_")}
+
+
+def _inherit_credits_into_last_ok(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """同账号回退时，在 last_ok 中保留旧绝对积分与有效长周期字段。"""
+    if new.get("status_class") != "ok":
+        return new
+    new_fp = new.get("account_fp")
+    old_ok = old.get("last_ok")
+    new_ok = new.get("last_ok")
+    if not isinstance(old_ok, dict) or not isinstance(new_ok, dict):
+        return new
+    if new_fp is None or old_ok.get("account_fp") != new_fp:
+        return new
+    merged_ok = dict(new_ok)
+    merged_new = dict(new)
+    changed = False
+    if (new_ok.get("credits_total") is None or new_ok.get("credits_remaining") is None) and (
+        old_ok.get("credits_total") is not None and old_ok.get("credits_remaining") is not None
+    ):
+        merged_ok["credits_total"] = old_ok.get("credits_total")
+        merged_ok["credits_used"] = old_ok.get("credits_used")
+        merged_ok["credits_remaining"] = old_ok.get("credits_remaining")
+        changed = True
+    old_cp = old_ok.get("cycle_period")
+    new_cp = new_ok.get("cycle_period")
+    if new_cp is None and old_cp is not None:
+        for k in ("cycle_period", "cycle_reset_at", "cycle_remaining_pct"):
+            merged_ok[k] = old_ok.get(k)
+            if merged_new.get(k) is None:
+                merged_new[k] = old_ok.get(k)
+        changed = True
+    elif new_cp is not None and new_cp == old_cp:
+        for k in ("cycle_reset_at", "cycle_remaining_pct"):
+            if new_ok.get(k) is None and old_ok.get(k) is not None:
+                merged_ok[k] = old_ok.get(k)
+                if merged_new.get(k) is None:
+                    merged_new[k] = old_ok.get(k)
+                changed = True
+    for k in ("monthly_remaining_pct", "monthly_reset_at"):
+        if new_ok.get(k) is None and old_ok.get(k) is not None:
+            merged_ok[k] = old_ok.get(k)
+            if merged_new.get(k) is None:
+                merged_new[k] = old_ok.get(k)
+            changed = True
+    return {**merged_new, "last_ok": merged_ok} if changed else new
+
+
+def _merge_record(old: dict[str, Any] | None, new: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """C2.4 合并。返回合并记录；None 表示丢弃待提交结果。"""
+    if old is None:
+        return new
+    prov = new["provider"]
+    new_fp = new.get("account_fp")
+    old_fp = old.get("account_fp")
+    # codex 修订号重置：在 old.observed_at 之后发起的新鲜观测到更小修订号（AO 重启，可同时换号）
+    # → 清零旧修订号，回落 identity_verified_at 排序；旧响应迟到（发起更早）不判重置
+    if prov == "codex" and old.get("account_revision") is not None and new.get("account_revision") is not None:
+        if new["obs_started_at"] > old["observed_at"] and new["account_revision"] < old["account_revision"]:
+            old = {**old, "account_revision": None}
+    # 同指纹（含双空 null==null）：先按发起时间排序并保留有效 last_ok，
+    # 避免未证身份的旧超时抹掉新成功（必须先于异身份无归属失败处理）
+    if new_fp == old_fp:
+        if old["obs_started_at"] > new["obs_started_at"]:
+            return None
+        if new.get("status_class") == "ok":
+            return _inherit_credits_into_last_ok(old, new)
+        if (old.get("status_class") == "auth_exec" and now - old["observed_at"] <= AUTH_BLOCK_TTL[prov]
+                and old.get("evidence_sig") and old["evidence_sig"] == new.get("evidence_sig")
+                and new.get("status_class") == "transient"):
+            return {**old, "consecutive_errors": old.get("consecutive_errors", 0) + 1, "error_class": new.get("error_class")}
+        return {**new, "last_ok": old.get("last_ok"), "consecutive_errors": old.get("consecutive_errors", 0) + 1}
+    # 异指纹：无归属失败不覆盖已知账号的有效观测
+    if new_fp is None and new.get("status_class") != "ok":
+        ok = old.get("last_ok")
+        fresh_ok = bool(ok and ok.get("account_fp") and now - ok["observed_at"] <= MAX_AGE[prov])
+        fresh_auth = old.get("status_class") == "auth_exec" and bool(old_fp) and now - old["observed_at"] <= AUTH_BLOCK_TTL[prov]
+        if old_fp and (fresh_ok or fresh_auth):
+            return None
+        return new
+    # 异指纹：先比序
+    if prov == "codex" and old.get("account_revision") is not None and new.get("account_revision") is not None:
+        newer = new["account_revision"] >= old["account_revision"]
+    else:
+        newer = new["identity_verified_at"] >= old["identity_verified_at"]
+    if not newer:
+        return None
+    merged = dict(new)
+    if new.get("status_class") != "ok":
+        merged["last_ok"] = None
+    return merged
+
+
+def _proj_status(st: str | None) -> str:
+    st = st or ""
+    if st in PUBLIC_STATUS_ENUM:
+        return st
+    m = re.match(r"http_(\d+)$", st)
+    if m:
+        return "http_4xx" if int(m.group(1)) < 500 else "http_5xx"
+    return "other"
+
+
+def _proj_source(src: str | None) -> str:
+    return src if src in PUBLIC_SOURCE_ENUM else "unknown"
+
+
+def _proj_reset_local(val: Any) -> str:
+    s = str(val or "-").replace("\n", " ").replace("\r", " ")[:32]
+    if not re.fullmatch(r"[0-9: -]*", s):
+        return "-"
+    if re.search(r"[0-9a-fA-F]{16,}", s):  # 纯数字长串亦属 16hex，禁止穿过
+        return "-"
+    return s or "-"
+
+
+def _override_eval(prov: str, ovr: dict[str, Any] | None, cur: str | None, monitor_fp_now: str | None, auth_valid: bool, now: float) -> dict[str, Any]:
+    if not ovr:
+        return {"routable": False, "displayable": False, "pct": None, "state": None}
+    pct = float(ovr["remaining_pct"])
+    state = ovr.get("state", "active")
+    until = float(ovr.get("until", 0) or 0)
+    if state == "needs_reconfirm":
+        return {"routable": False, "displayable": False, "pct": pct, "state": "needs_reconfirm"}
+    if until != 0 and now > until:
+        return {"routable": False, "displayable": False, "pct": pct, "state": "expired"}
+    if state == "suspended":
+        return {"routable": False, "displayable": False, "pct": pct, "state": "suspended"}
+    if ovr.get("bound"):
+        if cur and ovr.get("account_fp") == cur:
+            return {"routable": state == "active" and not auth_valid, "displayable": False, "pct": pct, "state": "active"}
+        return {"routable": False, "displayable": False, "pct": pct, "state": "mismatch"}
+    displayable = state == "active" and cur is None and monitor_fp_now == ovr.get("monitor_fp")
+    return {"routable": False, "displayable": displayable, "pct": pct, "state": "active" if displayable else "suspended"}
+
+
+def _effective_view(prov: str, rec: dict[str, Any] | None, *, cur: str | None, cur_exec_minimax: str | None,
+                    cur_sig: str | None, ovr: dict[str, Any] | None, monitor_fp_now: str | None, now: float) -> dict[str, Any]:
+    ok = rec.get("last_ok") if rec else None
+    bound = bool(cur and ok and ok.get("account_fp") and ok["account_fp"] == cur)
+    auth_valid = bool(
+        rec and rec.get("status_class") == "auth_exec" and rec.get("account_fp") and rec["account_fp"] == cur
+        and now - rec["observed_at"] <= AUTH_BLOCK_TTL[prov]
+        and rec.get("status") in AUTH_EXEC_ENUM.get(prov, set())
+        and rec.get("evidence_sig") and rec["evidence_sig"] == cur_sig
+        and (prov != "minimax" or (
+            rec.get("probe_is_exec") is True and rec.get("exec_fp")
+            and rec["exec_fp"] == cur_exec_minimax and rec["account_fp"] == rec["exec_fp"]
+            and cur == cur_exec_minimax
+        ))
+    )
+    ovr_eval = _override_eval(prov, ovr, cur, monitor_fp_now, auth_valid, now)
+    display = None
+    if auth_valid:
+        effect, route, qstate = "blocked", None, "blocked"
+    elif ovr_eval["routable"]:
+        effect, route, qstate = "normal", ovr_eval["pct"], "override"
+        display = route
+    elif ovr_eval["displayable"]:
+        effect, route, qstate = "unknown", None, "override_unbound"
+        display = ovr_eval["pct"]
+    elif (rec and rec.get("account_fp") == cur
+          and (rec.get("status_class") in {"config", "probe_denied", "capacity_unknown"}
+               or (prov == "kimi-code" and rec.get("status") == "token_expired"))):
+        effect, route, qstate = "unknown", None, "unknown"
+    elif bound and now - ok["observed_at"] <= MAX_AGE[prov]:
+        effect, route = "normal", ok["remaining_pct"]
+        qstate = "measured" if rec["generation"] == ok["generation"] else "stale"
+        display = route
+    elif (prov == "codebuddy" and (not cur) and ok and not ok.get("account_fp")
+          and rec and rec.get("source") == "widget_snapshot"
+          and now - ok["observed_at"] <= MAX_AGE[prov]):
+        effect, route = "normal", ok["remaining_pct"]
+        qstate = "measured" if rec["generation"] == ok["generation"] else "stale"
+        display = route
+    else:
+        effect, route = "unknown", None
+        if (not cur) and ok and not ok.get("account_fp") and now - ok["observed_at"] <= UNVERIFIED_MAX_AGE[prov]:
+            display, qstate = ok["remaining_pct"], "unverified"
+        else:
+            qstate = "unknown"
+    if cur is None:
+        identity_state = "unknown"
+    elif not rec or rec.get("account_fp") is None:
+        identity_state = "unverified"
+    elif rec["account_fp"] == cur:
+        identity_state = "bound"
+    else:
+        identity_state = "mismatch"
+    fp_match = (cur == rec["account_fp"]) if (cur and rec and rec.get("account_fp")) else None
+    account_fp8 = rec["account_fp"][:8] if rec and rec.get("account_fp") else None
+    effective_source = "override" if (ovr_eval["routable"] or ovr_eval["displayable"]) else "probe"
+    if rec:
+        source = _proj_source(rec.get("source"))
+    else:
+        source = "manual_override" if effective_source == "override" else "unknown"
+    snap_codebuddy_ok = bool(
+        prov == "codebuddy" and (not cur) and ok and not ok.get("account_fp")
+        and rec and rec.get("source") == "widget_snapshot" and qstate in ("measured", "stale")
+    )
+    if (bound or snap_codebuddy_ok) and qstate in ("measured", "stale"):
+        rec_cp = rec.get("cycle_period") if rec else None
+        ok_cp = ok.get("cycle_period") if ok else None
+        if rec_cp is not None:
+            c_period = rec_cp
+            c_reset = rec.get("cycle_reset_at") if rec.get("cycle_reset_at") is not None else (ok.get("cycle_reset_at") if ok and ok_cp == rec_cp else None)
+            c_rem = rec.get("cycle_remaining_pct") if rec.get("cycle_remaining_pct") is not None else (ok.get("cycle_remaining_pct") if ok and ok_cp == rec_cp else None)
+        elif ok:
+            c_period = ok_cp
+            c_reset = ok.get("cycle_reset_at")
+            c_rem = ok.get("cycle_remaining_pct")
+        else:
+            c_period = c_reset = c_rem = None
+        m_rem = (rec.get("monthly_remaining_pct") if rec and rec.get("monthly_remaining_pct") is not None else (ok.get("monthly_remaining_pct") if ok else None))
+        m_reset = (rec.get("monthly_reset_at") if rec and rec.get("monthly_reset_at") is not None else (ok.get("monthly_reset_at") if ok else None))
+    elif qstate == "override" and rec and rec.get("account_fp") == cur:
+        c_period = rec.get("cycle_period")
+        c_reset = rec.get("cycle_reset_at")
+        c_rem = rec.get("cycle_remaining_pct")
+        m_rem = rec.get("monthly_remaining_pct")
+        m_reset = rec.get("monthly_reset_at")
+    else:
+        c_period = c_reset = c_rem = None
+        m_rem = m_reset = None
+    view: dict[str, Any] = {
+        "provider": prov,
+        "status": _proj_status(rec.get("status") if rec else None),
+        "status_class": rec.get("status_class") if rec else "config",
+        "source": source,
+        "remaining_pct": route,
+        "cycle_period": c_period,
+        "cycle_reset_at": c_reset,
+        "cycle_remaining_pct": c_rem,
+        "monthly_remaining_pct": m_rem,
+        "monthly_reset_at": m_reset,
+        "credits_total": rec.get("credits_total") if rec else None,
+        "credits_used": rec.get("credits_used") if rec else None,
+        "credits_remaining": rec.get("credits_remaining") if rec else None,
+        "display_pct": display,
+        "routing_effect": effect,
+        "quota_state": qstate,
+        "identity_state": identity_state,
+        "account_fp8": account_fp8,
+        "fp_match": fp_match,
+        "effective_source": effective_source,
+        "fetched_at": round(rec["observed_at"], 3) if rec else None,
+        "observed_age_s": round(max(0.0, now - rec["observed_at"]), 3) if rec else None,
+        "reset_local": _proj_reset_local(rec.get("reset_local") if rec else "-"),
+        "error_class": rec.get("error_class") if rec else None,
+        "last_ok": None,
+        "override": None,
+    }
+    if rec and rec.get("detail"):
+        view["detail"] = fp.redact_error(rec["detail"])
+    if rec and rec.get("error"):
+        view["error"] = fp.redact_error(rec["error"])
+    if rec and rec.get("error_class"):
+        view["last_error"] = rec["error_class"]
+    if ok:
+        view["last_ok"] = {
+            "remaining_pct": ok["remaining_pct"],
+            "observed_age_s": round(max(0.0, now - ok["observed_at"]), 3),
+            "account_fp8": ok["account_fp"][:8] if ok.get("account_fp") else None,
+            "cycle_period": ok.get("cycle_period"),
+            "cycle_reset_at": ok.get("cycle_reset_at"),
+            "cycle_remaining_pct": ok.get("cycle_remaining_pct"),
+            "monthly_remaining_pct": ok.get("monthly_remaining_pct"),
+            "monthly_reset_at": ok.get("monthly_reset_at"),
+        }
+    if ovr:
+        view["override"] = {
+            "remaining_pct": float(ovr["remaining_pct"]),
+            "state": ovr_eval["state"],
+            "bound": bool(ovr.get("bound")),
+            "until": round(float(ovr.get("until", 0) or 0), 3),
+            "set_age_s": round(max(0.0, now - float(ovr.get("set_at", now) or now)), 3),
+        }
+    return view
+
+
+def _needs_refresh(prov: str, rec: dict[str, Any] | None, cur_fp: str | None, cur_sig: str | None, now: float, force: bool) -> bool:
+    if force:
+        return True
+    if not rec:
+        return True
+    age = now - rec["observed_at"]
+    if cur_fp and rec.get("account_fp") != cur_fp:
+        return True  # 当前身份已证且与记录不同（含 v1 种子记录为空）→ 强制刷新
+    if cur_fp is None and rec.get("account_fp"):
+        return True
+    if rec.get("status_class") == "auth_exec":
+        if prov in FAST_PROVIDERS:
+            if rec.get("evidence_sig") != cur_sig:
+                return True
+            if age > 3.0:
+                return True
+        if age > AUTH_BLOCK_TTL[prov]:
+            return True
+    return age > REFRESH_TTL[prov]
+
+
+def _base_obs(prov: str, status: str, status_class: str, *, now: float, source: str,
+              account_fp: str | None = None, evidence_sig: str | None = None,
+              identity_source: str = "probe", remaining_pct: float | None = None,
+              detail: str = "", reset_local: str = "-", error: str | None = None,
+              error_class: str | None = None, exec_fp: str | None = None,
+              probe_is_exec: bool | None = None, account_revision: int | None = None,
+              generation: str | None = None, watch_sig: tuple | None = None,
+              obs_started_at: float | None = None, identity_verified_at: float | None = None,
+              credits_total: float | None = None, credits_used: float | None = None,
+              credits_remaining: float | None = None,
+              cycle_period: str | None = None, cycle_reset_at: float | None = None,
+              cycle_remaining_pct: float | None = None,
+              monthly_remaining_pct: float | None = None, monthly_reset_at: float | None = None) -> dict[str, Any]:
+    gen = generation or _gen12()
+    started = obs_started_at if obs_started_at is not None else now
+    verified = identity_verified_at if identity_verified_at is not None else now
+    obs = {
+        "provider": prov,
+        "status": status,
+        "status_class": status_class,
+        "remaining_pct": remaining_pct,
+        "cycle_period": cycle_period,
+        "cycle_reset_at": cycle_reset_at,
+        "cycle_remaining_pct": cycle_remaining_pct,
+        "monthly_remaining_pct": monthly_remaining_pct,
+        "monthly_reset_at": monthly_reset_at,
+        "credits_total": credits_total,
+        "credits_used": credits_used,
+        "credits_remaining": credits_remaining,
+        "detail": fp.redact_error(detail)[:120],
+        "reset_local": _proj_reset_local(reset_local),
+        "source": source,
+        "account_fp": account_fp,
+        "exec_fp": exec_fp,
+        "probe_is_exec": probe_is_exec,
+        "evidence_sig": evidence_sig,
+        "identity_source": identity_source[:32],
+        "account_revision": account_revision,
+        "generation": gen,
+        "obs_started_at": started,
+        "observed_at": now,
+        "identity_verified_at": verified,
+        "error_class": error_class,
+        "consecutive_errors": 0,
+        "race_count": 0,
+        "last_race_at": None,
+        "last_ok": None,
+    }
+    if status_class == "ok" and remaining_pct is not None:
+        obs["last_ok"] = {"remaining_pct": remaining_pct, "observed_at": now, "account_fp": account_fp, "generation": gen,
+                          "detail": fp.redact_error(detail)[:120], "reset_local": _proj_reset_local(reset_local),
+                          "cycle_period": cycle_period, "cycle_reset_at": cycle_reset_at,
+                          "cycle_remaining_pct": cycle_remaining_pct,
+                          "monthly_remaining_pct": monthly_remaining_pct,
+                          "monthly_reset_at": monthly_reset_at,
+                          "credits_total": credits_total, "credits_used": credits_used,
+                          "credits_remaining": credits_remaining}
+    if error:
+        obs["error"] = fp.redact_error(error)
+    if watch_sig is not None:
+        obs["_watch_sig"] = watch_sig
+    return obs
+
+
+def _fetch_quota_minimax(timeout: float = 5.0, **kw) -> dict[str, Any] | None:
+    started = time.time()
+    key, label = fp.resolve_minimax_key()
+    exec_key = fp.minimax_exec_key()
+    wsig = fp.watch_signature("minimax")
+    esig = fp.sig_from_watch(fp.watch_signature("minimax_exec"))
+    if not key:
+        return _base_obs("minimax", "no_credentials", "config", now=time.time(), obs_started_at=started,
+                         source="coding_plan/remains", identity_source=label, evidence_sig=esig, watch_sig=wsig)
+    account_fp = fp.fp_from_material("minimax", key)
+    exec_fp = fp.fp_from_material("minimax_exec", exec_key) if exec_key else None
+    probe_is_exec = exec_key is not None and key == exec_key
+    req = urllib.request.Request(
+        "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
+
+    def reverify() -> bool:
+        return fp.identity("minimax").fp_full == account_fp
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+        observed = time.time()
+        if not reverify():
+            return None  # 响应后同源复核失配 → 驱动完整重抓一次
+        verified = time.time()
+        rem = (data.get("model_remains") or [{}])[0]
+        p5 = float(rem.get("current_interval_remaining_percent"))
+        pw = float(rem.get("current_weekly_remaining_percent"))
+        if not (math.isfinite(p5) and math.isfinite(pw) and 0 <= p5 <= 100 and 0 <= pw <= 100):
+            return _base_obs("minimax", "parse_error", "transient", now=observed, obs_started_at=started,
+                             identity_verified_at=verified, source="coding_plan/remains", account_fp=account_fp,
+                             exec_fp=exec_fp, probe_is_exec=probe_is_exec, evidence_sig=esig, identity_source=label,
+                             error="invalid quota fields", error_class="parse", watch_sig=wsig)
+        eff = round(min(p5, pw), 1)
+        reset = _format_reset_local(rem.get("end_time") if p5 <= pw else rem.get("weekly_end_time"))
+        return _base_obs("minimax", "ok", "ok", now=observed, obs_started_at=started, identity_verified_at=verified,
+                         source="coding_plan/remains", account_fp=account_fp, exec_fp=exec_fp, probe_is_exec=probe_is_exec,
+                         evidence_sig=esig, identity_source=label, remaining_pct=eff,
+                         detail=f"5h={p5:g}% / 7d={pw:g}%", reset_local=reset,
+                         cycle_period="weekly", cycle_reset_at=_to_epoch_sec(rem.get("weekly_end_time")),
+                         cycle_remaining_pct=round(pw, 1), watch_sig=wsig)
+    except urllib.error.HTTPError as e:
+        observed = time.time()
+        if not reverify():
+            return None
+        verified = time.time()
+        if e.code == 401:
+            st, cls = ("auth_invalid", "auth_exec") if probe_is_exec else ("probe_denied", "probe_denied")
+            ec = "auth"
+        elif e.code == 403:
+            st, cls, ec = "probe_denied", "probe_denied", "auth"
+        else:
+            st, cls, ec = f"http_{e.code}", "transient", "http"
+        return _base_obs("minimax", st, cls, now=observed, obs_started_at=started, identity_verified_at=verified,
+                         source="coding_plan/remains", account_fp=account_fp, exec_fp=exec_fp, probe_is_exec=probe_is_exec,
+                         evidence_sig=esig, identity_source=label, error=f"HTTP {e.code}", error_class=ec, watch_sig=wsig)
+    except Exception:
+        observed = time.time()
+        if not reverify():
+            return None
+        return _base_obs("minimax", "error", "transient", now=observed, obs_started_at=started, identity_verified_at=time.time(),
+                         source="coding_plan/remains", account_fp=account_fp, exec_fp=exec_fp, probe_is_exec=probe_is_exec,
+                         evidence_sig=esig, identity_source=label, error="request failed", error_class="network", watch_sig=wsig)
+
+
+# Kimi CLI's built-in KIMI_CODE_FLOW_CONFIG (public OAuth device client).
+KIMI_OAUTH_TOKEN_URL = "https://auth.kimi.com/api/oauth/token"
+KIMI_OAUTH_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098"
+
+
+@contextlib.contextmanager
+def _kimi_refresh_lock(config_dir: pathlib.Path, timeout: float):
+    """Share the CLI's proper-lockfile directory and its five-second stale lease."""
+    lock = config_dir / "oauth" / "kimi-code.lock"
+    _ensure_private_dir(lock.parent)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            lock.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Kimi OAuth refresh is busy")
+            time.sleep(0.05)
+    fd = os.open(lock, os.O_RDONLY)
+    stop = threading.Event()
+
+    def renew():
+        while not stop.wait(1):
+            os.utime(fd)
+
+    heartbeat = threading.Thread(target=renew, daemon=True)
+    heartbeat.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        heartbeat.join()
+        try:
+            if lock.exists() and os.path.samestat(os.fstat(fd), lock.stat()):
+                lock.rmdir()
+        finally:
+            os.close(fd)
+
+
+def _refresh_kimi_oauth_token(home=None, timeout: float = 6.0, *, expected_token: str | None = None) -> str | None:
+    h = pathlib.Path(home) if home is not None else pathlib.Path.home()
+    initial, source, _ = fp._kimi_token(h)
+    if not initial:
+        return None
+    selected = fp.kimi_credential_paths(h)[source]
+    try:
+        with _kimi_refresh_lock(selected.parent.parent, timeout):
+            path = selected.resolve(strict=True)
+            creds = _read_json_dict(path) or {}
+            current = creds.get("access_token")
+            if not isinstance(current, str) or not current:
+                return None
+            if current != (expected_token or initial):
+                # A concurrent login or refresh won. The caller verifies account identity.
+                return current
+            refresh = creds.get("refresh_token")
+            if not isinstance(refresh, str) or not refresh.strip():
+                return None
+            body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh,
+                                           "client_id": KIMI_OAUTH_CLIENT_ID}).encode("ascii")
+            req = urllib.request.Request(KIMI_OAUTH_TOKEN_URL, data=body, headers={
+                "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                payload = json.load(response)
+            access = payload.get("access_token")
+            rotated = payload.get("refresh_token", refresh)
+            lifetime = payload.get("expires_in")
+            if (not isinstance(access, str) or not access.strip() or not isinstance(rotated, str) or not rotated.strip()
+                    or type(lifetime) not in (int, float) or not 0 < lifetime < 1e308):
+                return None
+            current_uid = fp._jwt_user_id(current)
+            if current_uid and fp._jwt_user_id(access) != current_uid:
+                return None
+            if selected.resolve(strict=True) != path or _read_json_dict(path) != creds:
+                return None
+            fp._atomic_write_json(path, {**creds, "access_token": access, "refresh_token": rotated,
+                                         "expires_in": lifetime, "expires_at": time.time() + lifetime})
+            return access
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _fetch_quota_kimi(timeout: float = 5.0, **kw) -> dict[str, Any] | None:
+    started = time.time()
+    wsig = fp.watch_signature("kimi")
+    esig = fp.sig_from_watch(wsig)
+    tok, source, _div = fp._kimi_token(pathlib.Path.home())
+    if not tok:
+        return _base_obs("kimi-code", "no_credentials", "config", now=time.time(), obs_started_at=started,
+                         source="api.kimi.com/coding/v1/usages", identity_source=source, evidence_sig=esig, watch_sig=wsig)
+    uid = fp._jwt_user_id(tok)
+    account_fp = fp.fp_from_material("kimi", uid) if uid else None
+    if account_fp is None:
+        return _base_obs("kimi-code", "parse_error", "transient", now=time.time(), obs_started_at=started,
+                         source="api.kimi.com/coding/v1/usages", identity_source=source, evidence_sig=esig,
+                         error="invalid token", error_class="parse", watch_sig=wsig)
+    path = fp.kimi_credential_paths(pathlib.Path.home())[source]
+    expires = (_read_json_dict(path) or {}).get("expires_at")
+    refresh_due = type(expires) in (int, float) and expires <= started + 60.0
+    usage_url = "https://api.kimi.com/coding/v1/usages"
+
+    def read_usage(access):
+        req = urllib.request.Request(usage_url, headers={
+            "Authorization": f"Bearer {access}", "User-Agent": "KimiCLI/2.9.0", "X-Msh-Platform": "kimi_cli",
+            "X-Msh-Version": "2.9.0", "X-Msh-Device-Name": platform.node(), "X-Msh-Os-Version": platform.release(),
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+
+    try:
+        if not refresh_due:
+            try:
+                data = read_usage(tok)
+            except urllib.error.HTTPError as error:
+                if error.code != 401:
+                    raise
+                error.close()
+                refresh_due = True
+        if refresh_due:
+            fresh = _refresh_kimi_oauth_token(timeout=timeout, expected_token=tok)
+            if not fresh:
+                raise urllib.error.HTTPError(usage_url, 401, "Kimi login required", {}, None)
+            if fp._jwt_user_id(fresh) != uid:
+                return None
+            wsig = fp.watch_signature("kimi")
+            esig = fp.sig_from_watch(wsig)
+            data = read_usage(fresh)
+        observed = time.time()
+        if fp.identity("kimi").fp_full != account_fp:
+            return None
+        verified = time.time()
+        usages = data.get("usages") or {}
+        u5 = (usages.get("limit_5h") or {}).get("used_ratio")
+        u7 = (usages.get("limit_7d") or {}).get("used_ratio")
+        if u5 is None or u7 is None:
+            return _base_obs("kimi-code", "no_quota_data", "config", now=observed, obs_started_at=started,
+                             identity_verified_at=verified, source="api.kimi.com/coding/v1/usages", account_fp=account_fp,
+                             evidence_sig=esig, identity_source=source, watch_sig=wsig)
+        f5, f7 = float(u5), float(u7)
+        if not (math.isfinite(f5) and math.isfinite(f7) and 0 <= f5 <= 1 and 0 <= f7 <= 1):
+            return _base_obs("kimi-code", "parse_error", "transient", now=observed, obs_started_at=started,
+                             identity_verified_at=verified, source="api.kimi.com/coding/v1/usages", account_fp=account_fp,
+                             evidence_sig=esig, identity_source=source, error="invalid used_ratio", error_class="parse", watch_sig=wsig)
+        r5, r7 = (1.0 - f5) * 100.0, (1.0 - f7) * 100.0
+        eff = round(max(0.0, min(100.0, min(r5, r7))), 1)
+        lim5 = usages.get("limit_5h") or {}
+        lim7 = usages.get("limit_7d") or {}
+        weekly_reset_raw = lim7.get("reset_time") or lim7.get("resetTime") or usages.get("resetTime")
+        reset_iso = (lim5.get("reset_time") or lim5.get("resetTime")) if r5 <= r7 else weekly_reset_raw
+        m_rem, m_reset = _extract_kimi_monthly_from_local(account_fp)
+        return _base_obs("kimi-code", "ok", "ok", now=observed, obs_started_at=started, identity_verified_at=verified,
+                         source="api.kimi.com/coding/v1/usages", account_fp=account_fp, evidence_sig=esig, identity_source=source,
+                         remaining_pct=eff, detail=f"5h={r5:.1f}% / 7d={r7:.1f}%", reset_local=_format_reset_local(reset_iso),
+                         cycle_period="weekly", cycle_reset_at=_to_epoch_sec(weekly_reset_raw),
+                         cycle_remaining_pct=round(max(0.0, min(100.0, r7)), 1),
+                         monthly_remaining_pct=m_rem, monthly_reset_at=m_reset, watch_sig=wsig)
+    except urllib.error.HTTPError as e:
+        observed = time.time()
+        if fp.identity("kimi").fp_full != account_fp:
+            return None
+        st = "token_expired" if e.code == 401 else f"http_{e.code}"
+        cls = "auth_exec" if e.code == 401 else "transient"
+        return _base_obs("kimi-code", st, cls, now=observed, obs_started_at=started, identity_verified_at=time.time(),
+                         source="api.kimi.com/coding/v1/usages", account_fp=account_fp, evidence_sig=esig, identity_source=source,
+                         detail="请执行 kimi login" if e.code == 401 else "",
+                         error=f"HTTP {e.code}", error_class="auth" if e.code == 401 else "http", watch_sig=wsig)
+    except Exception:
+        observed = time.time()
+        if fp.identity("kimi").fp_full != account_fp:
+            return None
+        return _base_obs("kimi-code", "error", "transient", now=observed, obs_started_at=started, identity_verified_at=time.time(),
+                         source="api.kimi.com/coding/v1/usages", account_fp=account_fp, evidence_sig=esig, identity_source=source,
+                         error="request failed", error_class="network", watch_sig=wsig)
+
+
+def _fetch_quota_codex(timeout: float = 4.0, **kw) -> dict[str, Any] | None:
+    started = time.time()
+    info = fp.codex_account_info(timeout=timeout)
+    observed = time.time()
+    if info["fp"].status == "unreachable":
+        return _base_obs("codex", "error", "transient", now=observed, obs_started_at=started,
+                         source="ao/agents/codex/accounts", error="AO unreachable", error_class="network")
+    account_fp = info["fp"].fp_full
+    esig = info["evidence_sig"]
+    rev = info["account_revision"]
+    # 同源复核：第二次 GET 比对完整证据（指纹+修订号+认证状态），任一改变即重抓；
+    # 容量始终取自第一次同一份响应
+    info2 = fp.codex_account_info(timeout=timeout)
+    if info2["fp"].fp_full != account_fp or info2["evidence_sig"] != esig:
+        return None
+    verified = time.time()
+    common = dict(now=observed, obs_started_at=started, identity_verified_at=verified, source="ao/agents/codex/accounts",
+                  account_fp=account_fp, evidence_sig=esig, identity_source="ao_api", account_revision=rev)
+    if info["active_account_id"] is None:
+        return _base_obs("codex", "no_active_account", "auth_exec", **common)
+    if info["auth_state"] != "authorized":
+        return _base_obs("codex", "auth_not_authorized", "probe_denied", **common)
+    cap = info.get("capacity") or {}
+    rem = cap.get("remainingPercent")
+    if rem is None:
+        return _base_obs("codex", "capacity_unknown", "capacity_unknown", **common)
+    try:
+        rem_f = round(float(rem), 1)
+    except (TypeError, ValueError):
+        return _base_obs("codex", "capacity_unknown", "capacity_unknown", **common)
+    if not (math.isfinite(rem_f) and 0 <= rem_f <= 100):
+        return _base_obs("codex", "parse_error", "transient", error="invalid capacity", error_class="parse", **common)
+    return _base_obs("codex", "ok", "ok", remaining_pct=rem_f, detail=f"7d={rem_f:g}% ({cap.get('state', 'ok')})",
+                     reset_local=_format_reset_local(cap.get("resetsAt")),
+                     cycle_period="weekly", cycle_reset_at=_to_epoch_sec(cap.get("resetsAt")),
+                     cycle_remaining_pct=rem_f, **common)
+
+
+BAILIAN_CONSOLE_USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
+_BAILIAN_WINDOWS = (
+    ("per5HourPercentage", "5h", "per5HourResetTime"),
+    ("per1WeekPercentage", "7d", "per1WeekResetTime"),
+    ("per1MonthPercentage", "1m", "per1MonthResetTime"),
+)
+
+
+def _find_bailian_usage(node: Any) -> dict[str, Any] | None:
+    """递归查找含 per1MonthPercentage 或 per1MonthTotalCredits 的用量对象。"""
+    if isinstance(node, dict):
+        if node.get("per1MonthPercentage") is not None or node.get("per1MonthTotalCredits") is not None:
+            return node
+        for v in node.values():
+            found = _find_bailian_usage(v)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = _find_bailian_usage(v)
+            if found is not None:
+                return found
+    return None
+
+
+def _bailian_credits(usage: dict[str, Any]) -> dict[str, float] | None:
+    try:
+        total = float(usage.get("per1MonthTotalCredits"))
+        used = float(usage.get("per1MonthUsedCredits"))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(total) and math.isfinite(used)) or total <= 0:
+        return None
+    return {"credits_total": total, "credits_used": used, "credits_remaining": max(0.0, total - used)}
+
+
+def _bailian_windows(d: dict[str, Any]) -> tuple[list[tuple[str, float, Any]], bool]:
+    """返回 (窗口列表, 是否解析失败)。百分比 ≤1 视为已用比例。"""
+    vals: list[tuple[str, float, Any]] = []
+    for key, label, rkey in _BAILIAN_WINDOWS:
+        if key in d and d[key] is not None:
+            try:
+                raw = float(d[key])
+            except (TypeError, ValueError):
+                return [], True
+            if not math.isfinite(raw) or raw < 0:
+                return [], True
+            used = raw * 100.0 if raw <= 1.0 else raw
+            if used > 100.0:
+                return [], True
+            vals.append((label, max(0.0, min(100.0, 100.0 - used)), d.get(rkey)))
+    return vals, False
+
+
+def _fetch_quota_bailian(timeout: float = 15.0, **kw) -> dict[str, Any] | None:
+    started = time.time()
+    if not pathlib.Path(BL_BIN).is_file():
+        return _base_obs("bailian", "bl_not_installed", "config", now=time.time(), obs_started_at=started, source="bl usage token-plan")
+    before = fp.identity("bailian")
+    sig_before = fp.watch_signature("bailian")
+    # 优先：console call 取真实绝对积分（默认 15s）；任何失败都回退 bl usage token-plan（仍保持 8s 上限）
+    usage = None
+    try:
+        cp = subprocess.run(
+            [BL_BIN, "console", "call", "--api", BAILIAN_CONSOLE_USAGE_API, "--data", "{}", "--output", "json", "--quiet"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if cp.returncode == 0:
+            usage = _find_bailian_usage(json.loads(cp.stdout))
+    except Exception:
+        usage = None
+    console_vals: list[tuple[str, float, Any]] = []
+    credits: dict[str, float] | None = None
+    if usage is not None:
+        console_vals, console_bad = _bailian_windows(usage)
+        if console_bad or not console_vals:
+            usage = None  # 无有效窗口 → 回退
+        else:
+            credits = _bailian_credits(usage)
+    p = None
+    if usage is None:
+        try:
+            p = subprocess.run([BL_BIN, "usage", "token-plan", "--output", "json"], capture_output=True, text=True, timeout=min(timeout, 8.0))
+        except subprocess.TimeoutExpired:
+            return _base_obs("bailian", "timeout", "transient", now=time.time(), obs_started_at=started, source="bl usage token-plan",
+                             account_fp=before.fp_full, evidence_sig=fp.sig_from_watch(sig_before), error="bl timeout", error_class="timeout", watch_sig=sig_before)
+        except Exception:
+            return _base_obs("bailian", "error", "transient", now=time.time(), obs_started_at=started, source="bl usage token-plan",
+                             account_fp=before.fp_full, evidence_sig=fp.sig_from_watch(sig_before), error="bl failed", error_class="network", watch_sig=sig_before)
+    observed = time.time()
+    after = fp.identity("bailian")
+    sig_after = fp.watch_signature("bailian")
+    if before.fp_full != after.fp_full or sig_before != sig_after:
+        return None  # 外部 CLI 窗口换号 → 完整重抓
+    verified = time.time()
+    esig = fp.sig_from_watch(sig_after)
+    common = dict(now=observed, obs_started_at=started, identity_verified_at=verified, source="bl usage token-plan",
+                  account_fp=after.fp_full, evidence_sig=esig, watch_sig=sig_after)
+    if p is not None:
+        if p.returncode != 0:
+            return _base_obs("bailian", "auth_required", "probe_denied", error="bl CLI non-zero exit", error_class="auth", **common)
+        try:
+            d = json.loads(p.stdout)
+        except Exception:
+            return _base_obs("bailian", "parse_error", "transient", error="invalid json", error_class="parse", **common)
+        if not d.get("hasQuotaData"):
+            return _base_obs("bailian", "no_quota_data", "config", **common)
+        vals, bad = _bailian_windows(d)
+        if bad:
+            return _base_obs("bailian", "parse_error", "transient", error="invalid percentage", error_class="parse", **common)
+    else:
+        vals = console_vals
+    if not vals:
+        return _base_obs("bailian", "empty_windows", "config", **common)
+    best = min(vals, key=lambda x: x[1])
+    monthly = next((x for x in vals if x[0] == "1m"), None)
+    return _base_obs("bailian", "ok", "ok", remaining_pct=round(best[1], 1),
+                     detail=" / ".join(f"{lbl}={rem:.1f}%" for lbl, rem, _ in vals), reset_local=_format_reset_local(best[2]),
+                     credits_total=credits["credits_total"] if credits else None,
+                     credits_used=credits["credits_used"] if credits else None,
+                     credits_remaining=credits["credits_remaining"] if credits else None,
+                     cycle_period="monthly" if monthly else None,
+                     cycle_reset_at=_to_epoch_sec(monthly[2]) if monthly else None,
+                     cycle_remaining_pct=round(monthly[1], 1) if monthly else None,
+                     **common)
+
+
+def _fetch_quota_codebuddy(timeout: float = 6.0, **kw) -> dict[str, Any] | None:
+    started = time.time()
+    cookie, bearer, ua, label = fp.resolve_workbuddy_billing()
+    wsig = fp.watch_signature("workbuddy_billing")
+    esig = fp.sig_from_watch(wsig)
+    if not cookie and not bearer:
+        now_snap = time.time()
+        snap_wb = _extract_workbuddy_from_snapshot(now_snap)
+        if snap_wb is not None:
+            pct = snap_wb["remaining_pct"]
+            return _base_obs("codebuddy", "ok", "ok", now=now_snap, obs_started_at=started,
+                             source="widget_snapshot", identity_source="widget_snapshot",
+                             evidence_sig=esig, remaining_pct=pct, detail=f"snapshot {pct:g}%",
+                             reset_local=snap_wb["reset_local"], cycle_period="monthly",
+                             cycle_reset_at=snap_wb["cycle_reset_at"], cycle_remaining_pct=pct, watch_sig=wsig,
+                             **snap_wb["credits"])
+        return _base_obs("codebuddy", "auth_required", "probe_denied", now=now_snap, obs_started_at=started,
+                         source="workbuddy.cn/billing/meter", identity_source=label, evidence_sig=esig, detail="无账单凭据", watch_sig=wsig)
+    account_fp = fp.fp_from_material("workbuddy_billing", (cookie or "") + "\x00" + (bearer or ""))
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "User-Agent": ua or "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"}
+    if cookie:
+        headers["Cookie"] = cookie
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request("https://www.workbuddy.cn/billing/meter/get-user-resource-summary", data=b"{}", headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.load(r)
+        observed = time.time()
+        if fp.identity("workbuddy_billing").fp_full != account_fp:
+            return None
+        verified = time.time()
+        common = dict(now=observed, obs_started_at=started, identity_verified_at=verified, source="workbuddy.cn/billing/meter",
+                      account_fp=account_fp, evidence_sig=esig, identity_source=label, watch_sig=wsig)
+        if body.get("code") != 0:
+            return _base_obs("codebuddy", "error", "transient", error=f"billing code {body.get('code')}", error_class="http", **common)
+        pkgs = (body.get("data") or {}).get("Packages") or []
+        total = remain = 0.0
+        for pk in pkgs:
+            if str(pk.get("CapacityUnit") or "").lower() != "credits":
+                continue
+            try:
+                total += float(pk.get("CycleTotalCapacity") or 0)
+                remain += float(pk.get("CycleRemainCapacity") or 0)
+            except (TypeError, ValueError):
+                continue
+        if total <= 0:
+            return _base_obs("codebuddy", "zero_total", "config", remaining_pct=0.0, detail="0/0 credits", **common)
+        pct = round(max(0.0, min(100.0, remain / total * 100.0)), 1)
+        return _base_obs("codebuddy", "ok", "ok", remaining_pct=pct, detail=f"{remain:g}/{total:g} credits", **common)
+    except urllib.error.HTTPError as e:
+        observed = time.time()
+        if fp.identity("workbuddy_billing").fp_full != account_fp:
+            return None
+        st = "session_expired" if e.code == 401 else f"http_{e.code}"
+        cls = "probe_denied" if e.code == 401 else "transient"
+        return _base_obs("codebuddy", st, cls, now=observed, obs_started_at=started, identity_verified_at=time.time(),
+                         source="workbuddy.cn/billing/meter", account_fp=account_fp, evidence_sig=esig, identity_source=label,
+                         error=f"HTTP {e.code}", error_class="auth" if e.code == 401 else "http", watch_sig=wsig)
+    except Exception:
+        observed = time.time()
+        if fp.identity("workbuddy_billing").fp_full != account_fp:
+            return None
+        return _base_obs("codebuddy", "error", "transient", now=observed, obs_started_at=started, identity_verified_at=time.time(),
+                         source="workbuddy.cn/billing/meter", account_fp=account_fp, evidence_sig=esig, identity_source=label,
+                         error="request failed", error_class="network", watch_sig=wsig)
+
+
+def _agy_build_group(prov: str, q: dict[str, Any], k5: str, kw: str, now: float, gen: str,
+                     account_fp: str | None, esig: str | None, *, source: str = "agy -p /usage",
+                     obs_started_at: float | None = None, identity_verified_at: float | None = None) -> dict[str, Any]:
+    b5, bw = q.get(k5) or {}, q.get(kw) or {}
+    nums = []
+    parts = []
+    weekly_pct: float | None = None
+    weekly_reset: float | None = None
+    common = dict(now=now, source=source, account_fp=account_fp, evidence_sig=esig, generation=gen,
+                  obs_started_at=obs_started_at, identity_verified_at=identity_verified_at)
+    for bucket, label in ((b5, "5h"), (bw, "7d")):
+        f = bucket.get("remaining_fraction")
+        if f is None:
+            continue
+        try:
+            frac = float(f)
+        except (TypeError, ValueError):
+            return _base_obs(prov, "parse_error", "transient", error="non-finite", error_class="parse", **common)
+        if not math.isfinite(frac) or frac < 0 or frac > 1:
+            return _base_obs(prov, "parse_error", "transient", error="fraction out of range", error_class="parse", **common)
+        v = frac * 100.0
+        nums.append((v, bucket.get("reset_time")))
+        parts.append(f"{label}={v:.1f}%")
+        if label == "7d":
+            weekly_pct = round(v, 1)
+            weekly_reset = _to_epoch_sec(bucket.get("reset_time"))
+    if not nums:
+        return _base_obs(prov, "no_bucket", "config", **common)
+    low = min(nums, key=lambda x: x[0])
+    return _base_obs(prov, "ok", "ok", remaining_pct=round(low[0], 1), detail=" / ".join(parts),
+                     reset_local=_format_reset_local(low[1]),
+                     cycle_period="weekly" if weekly_pct is not None else None,
+                     cycle_reset_at=weekly_reset if weekly_pct is not None else None,
+                     cycle_remaining_pct=weekly_pct,
+                     **common)
+
+
+def _agy_identity_snapshot() -> tuple[str | None, str | None, tuple | None]:
+    """返回 (account_fp, evidence_sig, 完整身份元组 acct/cdat/mdat)；S1 未过或不可读 → (None, None, None)。"""
+    s1, _ = fp.agy_probes_passed()
+    if not s1:
+        return (None, None, None)
+    attrs = fp.antigravity_attributes()
+    if attrs is None:
+        return (None, None, None)
+    full = (attrs["acct"], attrs["cdat"], attrs["mdat"])
+    account_fp = fp.fp_from_material("antigravity", attrs["acct"] + "\x00" + attrs["cdat"])
+    return (account_fp, fp.sig_from_watch(full), full)
+
+
+def _agy_usage_quota(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    legacy = payload.get("quota")
+    if isinstance(legacy, dict):
+        return legacy
+    if not isinstance(payload.get("status"), str) or payload["status"].upper() != "SUCCESS":
+        return None
+    command = payload.get("command")
+    if not isinstance(command, dict) or command.get("name") != "usage":
+        return None
+    data = command.get("data")
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return None
+    quota = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        group_name = group.get("name")
+        group_name = group_name.casefold() if isinstance(group_name, str) else ""
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            bucket_id = bucket.get("id")
+            if bucket_id in {"gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"}:
+                quota[bucket_id] = bucket
+                continue
+            window = bucket.get("window")
+            if window not in {"5h", "weekly"}:
+                continue
+            if "gemini" in group_name:
+                quota[f"gemini-{window}"] = bucket
+            elif "claude" in group_name or "gpt" in group_name:
+                quota[f"3p-{window}"] = bucket
+    return quota
+
+
+AGY_PROBE_TIMEOUT_SEC = 35.0
+
+
+def _fetch_quota_agy(timeout: float = AGY_PROBE_TIMEOUT_SEC, **kw) -> dict[str, dict[str, Any]] | None:
+    if os.environ.get("AO_POOL_AGY_PROBE") == "statusline":
+        return _fetch_quota_agy_statusline(timeout=timeout, **kw)
+    started = time.time()
+    gen = _gen12()
+    s1, s1b = fp.agy_probes_passed()
+    account_fp, esig, full_before = _agy_identity_snapshot()
+
+    def err_pair(st: str, cls: str, msg: str = "", ec: str | None = None) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        return {p: _base_obs(p, st, cls, now=now, obs_started_at=started, source="agy -p /usage", account_fp=account_fp,
+                             evidence_sig=esig, generation=gen, error=msg, error_class=ec) for p in AGY_PROVIDERS}
+
+    if not pathlib.Path(AGY_BIN).is_file():
+        return err_pair("agy_not_installed", "config")
+    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")
+    proc = None
+    try:
+        proc = subprocess.Popen([AGY_BIN, "-p", "/usage", "--output-format", "json"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/tmp", env=env)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            # 超时完成分支同样执行身份后验
+            _fa, _sa, full_after = _agy_identity_snapshot()
+            if full_before != full_after:
+                return None
+            return err_pair("timeout", "transient", "agy probe timeout", "timeout")
+        rc = proc.returncode
+        observed = time.time()
+        # 完整身份 + 软信号前后复核（acct+cdat+mdat）
+        _fp_after, _sig_after, full_after = _agy_identity_snapshot()
+        if full_before != full_after:
+            return None  # 双桶一起重抓
+        verified = time.time()
+        if rc != 0:
+            low = (err or "").lower()
+            if any(k in low for k in ("not logged in", "please log in", "login required", "unauthenticated")):
+                cls = "auth_exec" if (s1 and s1b) else "probe_denied"
+                return err_pair("auth_required", cls, "login required", "auth")
+            return err_pair("error", "transient", "agy probe failed", "network")
+        try:
+            payload = json.loads(out)
+        except Exception:
+            return err_pair("parse_error", "transient", "invalid json", "parse")
+        q = _agy_usage_quota(payload)
+        if not isinstance(q, dict):
+            return err_pair("parse_error", "transient", "missing quota", "parse")
+        return {
+            "agy-gemini": _agy_build_group("agy-gemini", q, "gemini-5h", "gemini-weekly", observed, gen, account_fp, esig,
+                                           obs_started_at=started, identity_verified_at=verified),
+            "agy-claude": _agy_build_group("agy-claude", q, "3p-5h", "3p-weekly", observed, gen, account_fp, esig,
+                                           obs_started_at=started, identity_verified_at=verified),
+        }
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait()
+            except Exception:
+                pass
+        _fa, _sa, full_after = _agy_identity_snapshot()
+        if full_before != full_after:
+            return None
+        return err_pair("error", "transient", "agy probe failed", "network")
+
+
+def _fetch_quota_agy_statusline(timeout: float = 14.0, **kw) -> dict[str, dict[str, Any]] | None:
+    """回滚探针（AO_POOL_AGY_PROBE=statusline）：保留来源、身份证据、认证分类与进程回收。"""
+    started = time.time()
+    gen = _gen12()
+    s1, s1b = fp.agy_probes_passed()
+    account_fp, esig, full_before = _agy_identity_snapshot()
+
+    def err_pair(st: str, cls: str, msg: str = "", ec: str | None = None) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        return {p: _base_obs(p, st, cls, now=now, obs_started_at=started, source="agy statusLine", account_fp=account_fp,
+                             evidence_sig=esig, generation=gen, error=msg, error_class=ec) for p in AGY_PROVIDERS}
+
+    if not pathlib.Path(AGY_BIN).is_file():
+        return err_pair("agy_not_installed", "config")
+    proc = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="ao-agy-quota-") as td:
+            out_file = pathlib.Path(td) / "quota.json"
+            script = pathlib.Path(td) / "capture.py"
+            script.write_text(
+                "#!/usr/bin/env python3\nimport sys, json, pathlib\nraw = sys.stdin.read()\n"
+                "if raw.strip():\n    try:\n        d = json.loads(raw)\n"
+                "        if isinstance(d.get('quota'), dict) and d['quota']:\n"
+                f"            pathlib.Path({str(out_file)!r}).write_text(json.dumps(d))\n"
+                "    except Exception:\n        pass\nprint('ok')\n", encoding="utf-8")
+            script.chmod(0o755)
+            settings = json.dumps({"statusLine": {"type": "command", "command": str(script)}})
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+            proc = subprocess.Popen([AGY_BIN, "--settings", settings], stdin=slave, stdout=slave, stderr=slave,
+                                    cwd="/tmp", close_fds=True, env=dict(os.environ, TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true"))
+            os.close(slave)
+            t0 = time.time()
+            buffer = b""
+            exited_naturally = False
+            try:
+                while time.time() - t0 < timeout:
+                    r, _, _ = select.select([master], [], [], 0.2)
+                    if r:
+                        try:
+                            chunk = os.read(master, 8192)
+                            buffer += chunk
+                            if b"\x1b[6n" in chunk:
+                                os.write(master, b"\x1b[1;1R")
+                        except OSError:
+                            break
+                    if out_file.is_file():
+                        break
+                    if proc.poll() is not None:
+                        exited_naturally = True  # 程序自然退出（非超时）
+                        break
+            finally:
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+                    proc.wait()
+            observed = time.time()
+            _fp_after, _sig_after, full_after = _agy_identity_snapshot()
+            if full_before != full_after:
+                return None
+            verified = time.time()
+            if not out_file.is_file():
+                text = buffer.decode("utf-8", errors="ignore").lower()
+                if any(k in text for k in ("not logged in", "please log in", "login required", "unauthenticated")):
+                    cls = "auth_exec" if (s1 and s1b) else "probe_denied"
+                    return err_pair("auth_required", cls, "login required", "auth")
+                if exited_naturally:
+                    return err_pair("error", "transient", "statusLine probe exited", "network")
+                return err_pair("timeout", "transient", "statusLine quota not emitted", "timeout")
+            payload = json.loads(out_file.read_text(encoding="utf-8"))
+            q = payload.get("quota") or {}
+            return {
+                "agy-gemini": _agy_build_group("agy-gemini", q, "gemini-5h", "gemini-weekly", observed, gen, account_fp, esig,
+                                               source="agy statusLine", obs_started_at=started, identity_verified_at=verified),
+                "agy-claude": _agy_build_group("agy-claude", q, "3p-5h", "3p-weekly", observed, gen, account_fp, esig,
+                                               source="agy statusLine", obs_started_at=started, identity_verified_at=verified),
+            }
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait()
+            except Exception:
+                pass
+        return err_pair("error", "transient", "statusLine probe failed", "network")
+
+
+def _observe_and_commit(prov: str, fetch_fn, **kw) -> bool:
+    for _attempt in range(2):
+        obs = fetch_fn(**kw)
+        if obs is None:
+            continue  # 归属复核失配 → 完整重抓一次
+        with _file_lock(_v2_lock_path()):
+            cache = _read_v2_cache_locked()
+            iid = FILE_SIG_IDENTITY.get(prov)
+            if iid and "_watch_sig" in obs and fp.watch_signature(iid) != obs["_watch_sig"]:
+                continue  # 锁内 stat 复核不同 → 重抓
+            merged = _merge_record(cache["providers"].get(prov), _strip_private(obs), time.time())
+            if merged is not None:
+                cache["providers"][prov] = merged
+                _write_v2_cache(cache)
+            return True
+    with _file_lock(_v2_lock_path()):
+        cache = _read_v2_cache_locked()
+        rec = cache["providers"].get(prov)
+        if rec:
+            rec["race_count"] = rec.get("race_count", 0) + 1
+            rec["last_race_at"] = time.time()
+            _write_v2_cache(cache)
+    return False
+
+
+def _observe_and_commit_agy(fetch_fn, **kw) -> bool:
+    for _attempt in range(2):
+        pair = fetch_fn(**kw)
+        if pair is None:
+            continue  # 完整身份复核失配 → 双桶一起重抓
+        with _file_lock(_v2_lock_path()):
+            cache = _read_v2_cache_locked()
+            now = time.time()
+            merged_g = _merge_record(cache["providers"].get("agy-gemini"), _strip_private(pair["agy-gemini"]), now)
+            merged_c = _merge_record(cache["providers"].get("agy-claude"), _strip_private(pair["agy-claude"]), now)
+            if merged_g is None or merged_c is None:
+                return True  # 任一桶被拒 → 整对原子丢弃，绝不只写一桶
+            new_gen = pair["agy-gemini"]["generation"]
+            if merged_g["generation"] != new_gen or merged_c["generation"] != new_gen:
+                return True  # 两桶必须同属新代；一侧保留旧代记录 → 整对拒绝不落盘
+            cache["providers"]["agy-gemini"] = merged_g
+            cache["providers"]["agy-claude"] = merged_c
+            _write_v2_cache(cache)
+        return True
+    with _file_lock(_v2_lock_path()):
+        cache = _read_v2_cache_locked()
+        changed = False
+        for prov in AGY_PROVIDERS:
+            rec = cache["providers"].get(prov)
+            if rec:
+                rec["race_count"] = rec.get("race_count", 0) + 1
+                rec["last_race_at"] = time.time()
+                changed = True
+        if changed:
+            _write_v2_cache(cache)
+    return False
+
+
+def _read_current(**kw) -> tuple[dict[str, str | None], str | None, dict[str, str | None]]:
+    """调用者取值前重读当前路由身份、MiniMax 执行身份与证据签名（C2.3）。"""
+    cur: dict[str, str | None] = {}
+    sig: dict[str, str | None] = {}
+    info = fp.codex_account_info()
+    cur["codex"] = info["fp"].fp_full
+    sig["codex"] = info["evidence_sig"]
+    s1, _s1b = fp.agy_probes_passed()
+    ag_fp = ag_sig = None
+    if s1:
+        attrs = fp.antigravity_attributes()
+        if attrs:
+            ag_fp = fp.fp_from_material("antigravity", attrs["acct"] + "\x00" + attrs["cdat"])
+            ag_sig = fp.sig_from_watch((attrs["acct"], attrs["cdat"], attrs["mdat"]))
+    cur["agy-gemini"] = cur["agy-claude"] = ag_fp
+    sig["agy-gemini"] = sig["agy-claude"] = ag_sig
+    for iid, prov in (("kimi", "kimi-code"), ("bailian", "bailian"), ("minimax", "minimax"), ("workbuddy_billing", "codebuddy")):
+        cur[prov] = fp.identity(iid).fp_full
+        sig[prov] = fp.sig_from_watch(fp.watch_signature("minimax_exec" if prov == "minimax" else iid))
+    cur_exec = fp.identity("minimax_exec").fp_full
+    return cur, cur_exec, sig
+
+
+def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refresh_agy: bool = False,
+                providers: list[str] | None = None, cache_only: bool = False) -> dict[str, dict[str, Any]]:
+    with _file_lock(_v2_lock_path()):
+        _read_v2_cache_locked()  # 确保 v2 存在（含 v1 种子）
+    if not cache_only:
+        cur0, _exec0, sig0 = _read_current()
+        now = time.time()
+        targets = providers or list(QUOTA_PROVIDERS)
+        fast_tasks = []
+        need_agy = False
+        for prov in targets:
+            rec = _read_v2_cache()["providers"].get(prov)
+            if prov in AGY_PROVIDERS:
+                if refresh_agy and _needs_refresh(prov, rec, cur0.get(prov), sig0.get(prov), now, force_refresh):
+                    need_agy = True
+            elif refresh_fast or force_refresh:
+                if _needs_refresh(prov, rec, cur0.get(prov), sig0.get(prov), now, force_refresh):
+                    fast_tasks.append(prov)
+        fetchers = {"minimax": _fetch_quota_minimax, "kimi-code": _fetch_quota_kimi, "codex": _fetch_quota_codex,
+                    "bailian": _fetch_quota_bailian, "codebuddy": _fetch_quota_codebuddy}
+        if fast_tasks or need_agy:
+            # agy 与 5 个快渠道同池真并发：慢探针不再阻塞快渠道落盘
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                futs = {ex.submit(_observe_and_commit, p, fetchers[p]): p for p in fast_tasks if p in fetchers}
+                if need_agy:
+                    futs[ex.submit(_observe_and_commit_agy, _fetch_quota_agy)] = "agy"
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+    # 合并写回之后重读身份取值（C2.3⑦）
+    cur, cur_exec, sig = _read_current()
+    cache = _read_v2_cache()
+    overrides = _load_overrides_v2()
+    now = time.time()
+    views: dict[str, dict[str, Any]] = {}
+    for prov in QUOTA_PROVIDERS:
+        ovr = overrides.get(prov)
+        monitor_now = None
+        if ovr and not ovr.get("bound") and prov in fp.PROVIDER_MONITOR:
+            monitor_now = fp.monitor_fingerprint(fp.PROVIDER_MONITOR[prov])
+        views[prov] = _effective_view(prov, cache["providers"].get(prov), cur=cur.get(prov),
+                                      cur_exec_minimax=cur_exec, cur_sig=sig.get(prov), ovr=ovr,
+                                      monitor_fp_now=monitor_now, now=now)
+    return views
+
+
+def _load_rotation_state(path: pathlib.Path = DEFAULT_ROTATION_PATH) -> dict[str, Any]:
+    if not path.is_file():
+        return {"version": 1, "roles": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("roles"), dict):
+            return raw
+    except Exception:
+        pass
+    return {"version": 1, "roles": {}}
+
+
+def _prune_role_events(
+    role_state: dict[str, Any], now: float, window_sec: float
+) -> list[dict[str, Any]]:
+    cutoff = now - max(60.0, window_sec)
+    events = role_state.get("events")
+    if not isinstance(events, list):
+        return []
+    return [
+        ev for ev in events
+        if isinstance(ev, dict) and float(ev.get("ts", 0) or 0) >= cutoff and ev.get("model")
+    ]
+
+
+def _fetch_active_ao_counts(timeout: float = 1.5) -> dict[str, int]:
+    """Count currently running (non-idle, non-terminated) AO worker sessions by model ID."""
+    counts: dict[str, int] = {}
+    try:
+        req = urllib.request.Request(f"{get_ao_api_base()}/api/v1/sessions?active=true&limit=100")
+        with _local_opener().open(req, timeout=timeout) as r:
+            sessions = json.load(r).get("sessions", [])
+        for s in sessions:
+            if not isinstance(s, dict) or s.get("isTerminated"):
+                continue
+            if s.get("kind") == "orchestrator":
+                continue
+            st = str(s.get("status") or "").lower()
+            if st not in ACTIVE_SESSION_STATUSES:
+                continue
+            m = s.get("model")
+            if isinstance(m, str) and m:
+                counts[m] = counts.get(m, 0) + 1
+    except Exception:
+        pass
+    return counts
+
+
+DEFAULT_PACING_CONFIG = {
+    "version": 1,
+    "enabled": True,
+    "surplus_boost_enabled": True,
+    "min_effective_pct_for_boost": 25.0,
+    "weekly": {
+        "cycle_days": 7.0, "urgent_hours_left": 48.0, "urgent_min_remaining_pct": 25.0,
+        "urgent_min_surplus_pct": 5.0, "urgent_surplus_pct": 25.0, "urgent_score_delta": 1.0,
+        "surplus_pct": 12.0, "surplus_score_delta": 0.5, "deficit_pct": -25.0, "deficit_score_delta": -0.5,
+    },
+    "monthly": {
+        "cycle_days": 30.0, "severe_deficit_pct": -25.0, "severe_deficit_score_delta": -1.5,
+        "deficit_pct": -12.0, "deficit_score_delta": -0.5, "end_days_left": 5.0,
+        "end_min_remaining_pct": 30.0, "end_score_delta": 0.5,
+    },
+    "kimi_monthly_guard": {
+        "enabled": True, "min_remaining_pct": 25.0, "severe_remaining_pct": 15.0,
+        "deficit_pct": -12.0, "severe_deficit_pct": -25.0,
+        "deficit_score_delta": -0.5, "severe_deficit_score_delta": -1.5,
+    },
+    "boost_rules": {
+        "codex": {"high": {"effort": "ultra", "fast": False},
+                  "urgent": {"model": "gpt-6.3-astra", "effort": "ultra", "fast": False}},
+        "agy-gemini": {"high": {"model": "gemini-4-hydrogen-xhigh"}, "urgent": {"model": "gemini-4-hydrogen-xhigh"}},
+        "minimax": {"high": {"effort": "max"}, "urgent": {"effort": "max"}},
+        "kimi-code": {"high": {"model": "kimi-code/k3.1-pro", "effort": "max"},
+                      "urgent": {"model": "kimi-code/k3.1-pro", "effort": "max"}},
+    },
+}
+
+
+def _pacing_path() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("AO_POOL_PACING_CONFIG") or "~/.ao/state/quota-pacing.json").expanduser()
+
+
+def _merge_pacing_values(target: dict, overrides: dict) -> None:
+    """Apply valid config leaves independently so a typo cannot break routing."""
+    for key, default in target.items():
+        value = overrides.get(key)
+        if isinstance(default, dict) and isinstance(value, dict):
+            _merge_pacing_values(default, value)
+        elif type(default) is bool and type(value) is bool:
+            target[key] = value
+        elif type(default) is float and type(value) in (int, float):
+            if -1e308 <= value <= 1e308 and (key != "cycle_days" or value > 0):
+                target[key] = float(value)
+
+
+def load_pacing_config() -> dict[str, Any]:
+    config = copy.deepcopy(DEFAULT_PACING_CONFIG)
+    data = _read_json_dict(_pacing_path()) or {}
+    if type(data.get("version", 1)) is int and data.get("version", 1) == 1:
+        _merge_pacing_values(config, {k: v for k, v in data.items() if k != "boost_rules"})
+        rules = data.get("boost_rules")
+        if isinstance(rules, dict):
+            for provider, tiers in rules.items():
+                if provider not in QUOTA_PROVIDERS or not isinstance(tiers, dict):
+                    continue
+                for tier in ("high", "urgent"):
+                    rule = tiers.get(tier)
+                    if not isinstance(rule, dict):
+                        continue
+                    merged = config["boost_rules"].setdefault(provider, {}).setdefault(tier, {})
+                    for key in ("model", "effort"):
+                        if isinstance(rule.get(key), str) and rule[key].strip():
+                            merged[key] = rule[key].strip()
+                    if provider == "codex" or "fast" in rule:
+                        merged["fast"] = False
+    if os.environ.get("AO_POOL_PACING") == "0":
+        config["enabled"] = False
+    if os.environ.get("AO_POOL_SURPLUS_BOOST") == "0":
+        config["surplus_boost_enabled"] = False
+    return config
+
+
+def cmd_pacing(args: argparse.Namespace) -> int:
+    if args.init:
+        path = _pacing_path()
+        with _file_lock(path.with_name(path.name + ".lock")):
+            if not args.force and os.path.lexists(path):
+                print(f"已存在，保留当前配置 {path}", file=sys.stderr)
+                return 1
+            fp._atomic_write_json(path, DEFAULT_PACING_CONFIG)
+        print(path)
+    else:
+        print(json.dumps(load_pacing_config(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def _neutral_pacing() -> dict[str, Any]:
+    return {
+        "state": "neutral",
+        "surplus_pct": None,
+        "days_left": None,
+        "score_delta": 0.0,
+        "boost_tier": None,
+        "label": "-",
+    }
+
+
+def compute_pacing(rec: dict[str, Any] | None, now: float | None = None) -> dict[str, Any]:
+    """根据长周期(weekly/monthly)剩余额度与剩余时间比例计算跨周期配速与加减分。"""
+    return _compute_pacing(rec, now, load_pacing_config())
+
+
+def _compute_pacing(rec: dict[str, Any] | None, now: float | None, config: dict) -> dict[str, Any]:
+    if not config["enabled"]:
+        return _neutral_pacing()
+    if not isinstance(rec, dict):
+        return _neutral_pacing()
+    rem_pct = rec.get("remaining_pct")
+    if rem_pct is None or isinstance(rem_pct, bool) or not isinstance(rem_pct, (int, float)) or not math.isfinite(rem_pct):
+        return _neutral_pacing()
+
+    ts_now = time.time() if now is None else float(now)
+
+    # 月额硬上限保护（如 Kimi 月度总池）：只要月额低余量或明显赤字，硬性禁止周额加权与升档
+    raw_m_rem = rec.get("monthly_remaining_pct")
+    guard = config["kimi_monthly_guard"]
+    if guard["enabled"] and type(raw_m_rem) in (int, float) and 0 <= raw_m_rem <= 100:
+        m_rem = float(raw_m_rem)
+        raw_m_reset = rec.get("monthly_reset_at")
+        m_surplus: float | None = None
+        m_days_left: float | None = None
+        if not isinstance(raw_m_reset, bool) and isinstance(raw_m_reset, (int, float)) and math.isfinite(raw_m_reset) and raw_m_reset > 0:
+            m_secs_left = max(0.0, float(raw_m_reset) - ts_now)
+            m_days_left = round(m_secs_left / 86400.0, 1)
+            m_time_left_pct = min(100.0, (m_secs_left / (config["monthly"]["cycle_days"] * 86400.0)) * 100.0)
+            m_surplus = round(m_rem - m_time_left_pct, 1)
+        if m_rem < guard["min_remaining_pct"] or (m_surplus is not None and m_surplus <= guard["deficit_pct"]):
+            is_severe = (m_rem < guard["severe_remaining_pct"]) or (m_surplus is not None and m_surplus <= guard["severe_deficit_pct"])
+            state = "deficit_severe" if is_severe else "deficit"
+            score_delta = guard["severe_deficit_score_delta"] if is_severe else guard["deficit_score_delta"]
+            label = (
+                f"{m_surplus:+.0f}%({m_days_left:.1f}d ↓保护)"
+                if (m_surplus is not None and m_days_left is not None)
+                else f"月余{m_rem:.0f}%(↓保护)"
+            )
+            return {
+                "state": state,
+                "surplus_pct": m_surplus,
+                "days_left": m_days_left,
+                "score_delta": score_delta,
+                "boost_tier": None,
+                "label": label,
+            }
+
+    period = rec.get("cycle_period")
+    reset_at = rec.get("cycle_reset_at")
+    if period not in ("weekly", "monthly") or reset_at is None:
+        return _neutral_pacing()
+    if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at) or reset_at <= 0:
+        return _neutral_pacing()
+
+    limits = config[period]
+    total_sec = limits["cycle_days"] * 86400.0
+    secs_left = max(0.0, float(reset_at) - ts_now)
+    days_left = round(secs_left / 86400.0, 1)
+    time_left_pct = min(100.0, (secs_left / total_sec) * 100.0)
+
+    raw_cycle_rem = rec.get("cycle_remaining_pct")
+    if not isinstance(raw_cycle_rem, bool) and isinstance(raw_cycle_rem, (int, float)) and math.isfinite(raw_cycle_rem):
+        cycle_rem = float(raw_cycle_rem)
+    else:
+        cycle_rem = float(rem_pct)
+    surplus_pct = round(cycle_rem - time_left_pct, 1)
+
+    state = "neutral"
+    score_delta = 0.0
+    boost_tier: str | None = None
+    if period == "weekly":
+        near_reset = (secs_left <= limits["urgent_hours_left"] * 3600.0
+                      and cycle_rem >= limits["urgent_min_remaining_pct"]
+                      and surplus_pct >= limits["urgent_min_surplus_pct"])
+        if near_reset or surplus_pct >= limits["urgent_surplus_pct"]:
+            state, score_delta, boost_tier = "surplus_urgent", limits["urgent_score_delta"], "urgent"
+        elif surplus_pct >= limits["surplus_pct"]:
+            state, score_delta, boost_tier = "surplus", limits["surplus_score_delta"], "high"
+        elif surplus_pct <= limits["deficit_pct"]:
+            state, score_delta = "deficit", limits["deficit_score_delta"]
+    elif surplus_pct <= limits["severe_deficit_pct"]:
+        state, score_delta = "deficit_severe", limits["severe_deficit_score_delta"]
+    elif surplus_pct <= limits["deficit_pct"]:
+        state, score_delta = "deficit", limits["deficit_score_delta"]
+    elif secs_left <= limits["end_days_left"] * 86400.0 and cycle_rem >= limits["end_min_remaining_pct"]:
+        state, score_delta = "surplus", limits["end_score_delta"]
+
+    if boost_tier is not None:
+        label = f"{surplus_pct:+.0f}%({days_left:.1f}d ↑升档)"
+    elif state in ("deficit", "deficit_severe"):
+        label = f"{surplus_pct:+.0f}%({days_left:.1f}d ↓保护)"
+    elif state == "surplus":
+        label = f"{surplus_pct:+.0f}%({days_left:.1f}d ↑)"
+    else:
+        label = f"{surplus_pct:+.0f}%({days_left:.1f}d)"
+
+    return {
+        "state": state,
+        "surplus_pct": surplus_pct,
+        "days_left": days_left,
+        "score_delta": score_delta,
+        "boost_tier": boost_tier,
+        "label": label,
+    }
+
+
+def _boost_preview_tag(prov: str, entry: dict[str, Any], boost_meta: dict[str, Any] | None) -> str | None:
+    if not boost_meta:
+        return None
+    target = boost_meta["to"]
+    model = target.get("model")
+    effort = target.get("effort")
+    if model and model != entry.get("model"):
+        if prov == "kimi-code" and effort:
+            return f"{model.rsplit('/', 1)[-1].removesuffix('-pro')}/{effort}"
+        return model.rsplit("-", 1)[-1] if prov in ("codex", "agy-gemini") else model
+    return effort
+
+
+def apply_surplus_boost(
+    entry: dict[str, Any],
+    view: dict[str, Any] | None,
+    role: str,
+    now: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """周额盈余时为 worker 候选升档思考级别/模型等级；绝不修改原 dict。"""
+    base = dict(entry)
+    if role != "worker":
+        return base, None
+    config = load_pacing_config()
+    if not config["surplus_boost_enabled"]:
+        return base, None
+    if not base.get("allow_surplus_boost", True):
+        return base, None
+    if not isinstance(view, dict):
+        return base, None
+    if view.get("routing_effect") in ("unknown", "blocked"):
+        return base, None
+    rem_pct = view.get("remaining_pct")
+    if isinstance(rem_pct, bool) or not isinstance(rem_pct, (int, float)) or not math.isfinite(rem_pct) or float(rem_pct) < config["min_effective_pct_for_boost"]:
+        return base, None
+
+    pacing = _compute_pacing(view, now, config)
+    tier = pacing.get("boost_tier")
+    if tier not in ("high", "urgent"):
+        return base, None
+
+    prov = quota_provider_for_entry(base)
+    rule = config["boost_rules"].get(prov, {}).get(tier)
+    if not rule:
+        return base, None
+    boosted = {**base, **rule}
+    keys = tuple(dict.fromkeys(("model", *rule)))
+
+    from_snap = {k: (bool(base.get(k, False)) if k == "fast" else base.get(k)) for k in keys}
+    to_snap = {k: (bool(boosted.get(k, False)) if k == "fast" else boosted.get(k)) for k in keys}
+    if from_snap == to_snap:
+        return base, None
+
+    boost_meta = {
+        "applied": True,
+        "tier": tier,
+        "state": pacing["state"],
+        "surplus_pct": pacing["surplus_pct"],
+        "days_left": pacing["days_left"],
+        "from": from_snap,
+        "to": to_snap,
+    }
+    return boosted, boost_meta
+
+
+def _select_candidate_unlocked(
+    pools: dict[str, list[dict[str, Any]]],
+    role: str,
+    excl_models: set[str],
+    excl_families: set[str],
+    cooldowns: dict[str, dict[str, Any]],
+    *,
+    quotas: dict[str, dict[str, Any]] | None = None,
+    use_quota: bool = True,
+    use_rotation: bool = True,
+    window_minutes: float = ROTATION_DEFAULT_WINDOW_MIN,
+    rotation_state: dict[str, Any] | None = None,
+    active_counts: dict[str, int] | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool, bool, dict[str, Any]]:
+    ts_now = time.time() if now is None else now
+    base = [
+        e for e in pools[role]
+        if e.get("enabled", True) and e["model"] not in cooldowns and float(e.get("weight", 1)) > 0
+    ]
+    if not base:
+        raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "role": role, "cooldowns": list(cooldowns.keys())}, ensure_ascii=False))
+
+    # 认证阻断门（位于 Gate 1 冷却之后、Gate 2 低余量之前）：作用于基础候选集，放宽不重新引入
+    auth_blocked: list[dict[str, Any]] = []
+    if use_quota and quotas:
+        unblocked = []
+        for e in base:
+            prov = quota_provider_for_entry(e)
+            view = quotas.get(prov)
+            if view and view.get("routing_effect") == "blocked":
+                auth_blocked.append({"model": e["model"], "provider": prov})
+            else:
+                unblocked.append(e)
+        if not unblocked:
+            raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "reason": "all_auth_blocked", "role": role, "blocked": auth_blocked}, ensure_ascii=False))
+        base = unblocked
+
+    candidates = [
+        e for e in base
+        if e["model"] not in excl_models and e.get("family", "") not in excl_families
+    ]
+    family_relaxed = False
+    model_relaxed = False
+    if not candidates and excl_families:
+        candidates = [e for e in base if e["model"] not in excl_models]
+        family_relaxed = True
+    if not candidates and excl_models:
+        candidates = list(base)
+        model_relaxed = True
+
+    rng = random.SystemRandom()
+    meta: dict[str, Any] = {
+        "quota_routing": False,
+        "rotation_routing": False,
+        "low_quota_skipped": [],
+        "auth_blocked": auth_blocked,
+        "auth_gate": "enabled" if (use_quota and quotas) else "disabled",
+        "stale_used": [],
+    }
+
+    def entry_pct(e: dict[str, Any]) -> float | None:
+        if not quotas:
+            return None
+        rec = quotas.get(quota_provider_for_entry(e))
+        if not rec:
+            return None
+        val = rec.get("remaining_pct")
+        return float(val) if val is not None else None
+
+    # Gate 1 (already filtered above): enabled + not in cooldown
+    # Gate 2: Low-quota guard — skip models with known remaining <= 5% when healthier ones exist
+    pool_after_guard = candidates
+    if use_quota and quotas:
+        healthy = [e for e in candidates if (entry_pct(e) is None or float(entry_pct(e)) > QUOTA_LOW_THRESHOLD_PCT)]
+        skipped = [
+            {"model": e["model"], "provider": quota_provider_for_entry(e), "remaining_pct": entry_pct(e)}
+            for e in candidates if e not in healthy
+        ]
+        pool_after_guard = healthy if healthy else candidates
+        meta["quota_routing"] = True
+        meta["low_quota_skipped"] = skipped if healthy else []
+        meta["low_quota_relaxed"] = (not healthy) and bool(skipped)
+        meta["stale_used"] = [
+            {"model": e["model"], "provider": quota_provider_for_entry(e)}
+            for e in pool_after_guard
+            if (quotas.get(quota_provider_for_entry(e)) or {}).get("quota_state") == "stale"
+        ]
+
+    if use_rotation:
+        rstate = (rotation_state or {}).get("roles", {}).get(role, {})
+        window_sec = max(60.0, float(window_minutes) * 60.0)
+        events = _prune_role_events(rstate, ts_now, window_sec)
+        used_counts: dict[str, int] = {}
+        for ev in events:
+            m = str(ev["model"])
+            used_counts[m] = used_counts.get(m, 0) + 1
+        last_model = str(rstate.get("last_model") or (events[-1]["model"] if events else ""))
+        act = active_counts or {}
+
+        rows: list[dict[str, Any]] = []
+        for e in pool_after_guard:
+            m = e["model"]
+            prov = quota_provider_for_entry(e)
+            w = float(e.get("weight", 1))
+            u = used_counts.get(m, 0)
+            a = act.get(m, 0)
+            qview = quotas.get(prov) if (use_quota and quotas) else None
+            pacing = compute_pacing(qview, now=ts_now) if qview else _neutral_pacing()
+            score = round(w + pacing["score_delta"] - u - a, 4)
+            pct = entry_pct(e) if use_quota else None
+            eff_pct = float(pct) if pct is not None else QUOTA_UNKNOWN_FALLBACK_PCT
+            rows.append({
+                "entry": e,
+                "model": m,
+                "provider": prov,
+                "weight": w,
+                "used_in_window": u,
+                "active_running": a,
+                "pacing": pacing,
+                "score": score,
+                "remaining_pct": pct,
+                "effective_pct": eff_pct,
+            })
+
+        # 1. Highest effective score = capability weight + pacing_delta - window usage - active running
+        best_score = max(r["score"] for r in rows)
+        top_scored = [r for r in rows if r["score"] == best_score]
+
+        # 2. Avoid immediate back-to-back repeat of last_model when another tied candidate exists
+        anti_repeat_applied = False
+        if len(top_scored) > 1 and last_model:
+            non_repeat = [r for r in top_scored if r["model"] != last_model]
+            if non_repeat:
+                top_scored = non_repeat
+                anti_repeat_applied = True
+
+        # 3. Within the same score, prefer richest remaining quota (<= 5% band treated as tie)
+        if use_quota and quotas and len(top_scored) > 1:
+            best_q = max(r["effective_pct"] for r in top_scored)
+            top_band = [r for r in top_scored if r["effective_pct"] >= best_q - QUOTA_TIE_BAND_PCT]
+        else:
+            top_band = top_scored
+
+        # 4. Within the same (score, quota band), prefer fewer window uses so fresh models rotate in first
+        if len(top_band) > 1:
+            min_used = min(r["used_in_window"] for r in top_band)
+            top_band = [r for r in top_band if r["used_in_window"] == min_used]
+
+        chosen_row = rng.choice(top_band)
+        chosen_base = chosen_row["entry"]
+        chosen_qview = quotas.get(chosen_row["provider"]) if (use_quota and quotas) else None
+        chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now) if (use_quota and chosen_qview) else (dict(chosen_base), None)
+        meta.update({
+            "rotation_routing": True,
+            "window_minutes": float(window_minutes),
+            "formula": "weight + pacing_delta - used_in_window - active_running",
+            "base_model": chosen_base["model"],
+            "chosen_provider": chosen_row["provider"],
+            "chosen_remaining_pct": chosen_row["remaining_pct"],
+            "chosen_effective_pct": chosen_row["effective_pct"],
+            "chosen_weight": chosen_row["weight"],
+            "chosen_used_in_window": chosen_row["used_in_window"],
+            "chosen_active_running": chosen_row["active_running"],
+            "chosen_pacing_delta": chosen_row["pacing"]["score_delta"],
+            "chosen_score": chosen_row["score"],
+            "pacing": chosen_row["pacing"],
+            "pacing_boost": boost_meta,
+            "anti_repeat_applied": anti_repeat_applied,
+            "last_model": last_model or None,
+            "tier_top_band": [
+                {
+                    "model": r["model"],
+                    "provider": r["provider"],
+                    "score": r["score"],
+                    "used": r["used_in_window"],
+                    "active": r["active_running"],
+                    "remaining_pct": r["remaining_pct"],
+                }
+                for r in top_band
+            ],
+        })
+        return chosen, pool_after_guard, family_relaxed, model_relaxed, meta
+
+    if not use_quota or not quotas:
+        weights = [float(e.get("weight", 1)) for e in pool_after_guard]
+        chosen = rng.choices(pool_after_guard, weights=weights, k=1)[0]
+        return chosen, pool_after_guard, family_relaxed, model_relaxed, meta
+
+    # Legacy (--no-rotate): weight tier draw + richest-quota top band
+    tiers: dict[float, list[dict[str, Any]]] = {}
+    for e in pool_after_guard:
+        w = float(e.get("weight", 1))
+        tiers.setdefault(w, []).append(e)
+    tier_keys = list(tiers.keys())
+    tier_weights = [sum(float(x.get("weight", 1)) for x in tiers[k]) for k in tier_keys]
+    chosen_tier_w = rng.choices(tier_keys, weights=tier_weights, k=1)[0]
+    tier_entries = tiers[chosen_tier_w]
+
+    scored = [
+        (e, entry_pct(e), float(entry_pct(e)) if entry_pct(e) is not None else QUOTA_UNKNOWN_FALLBACK_PCT)
+        for e in tier_entries
+    ]
+    best_score = max(s for _, _, s in scored)
+    top_band = [item for item in scored if item[2] >= best_score - QUOTA_TIE_BAND_PCT]
+    chosen_base, chosen_pct, chosen_score = rng.choice(top_band)
+    chosen_prov = quota_provider_for_entry(chosen_base)
+    chosen_qview = quotas.get(chosen_prov)
+    chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now)
+    meta["base_model"] = chosen_base["model"]
+    meta["chosen_weight_tier"] = chosen_tier_w
+    meta["chosen_provider"] = chosen_prov
+    meta["chosen_remaining_pct"] = chosen_pct
+    meta["chosen_effective_pct"] = chosen_score
+    meta["pacing"] = compute_pacing(chosen_qview, now=ts_now)
+    meta["pacing_boost"] = boost_meta
+    meta["tier_top_band"] = [
+        {"model": e["model"], "provider": quota_provider_for_entry(e), "remaining_pct": pct}
+        for e, pct, _ in top_band
+    ]
+    return chosen, pool_after_guard, family_relaxed, model_relaxed, meta
+
+
+def _all_auth_blocked_list(pools, role, cooldowns, quotas) -> list[dict[str, Any]] | None:
+    """基础候选（冷却过滤后）全部被认证阻断时返回 blocked 列表，否则 None。"""
+    base = [e for e in pools[role] if e.get("enabled", True) and e["model"] not in cooldowns and float(e.get("weight", 1)) > 0]
+    if not base:
+        return None
+    blocked = []
+    for e in base:
+        prov = quota_provider_for_entry(e)
+        v = quotas.get(prov)
+        if v and v.get("routing_effect") == "blocked":
+            blocked.append({"model": e["model"], "provider": prov})
+    return blocked if len(blocked) == len(base) else None
+
+
+def select_candidate(
+    pools: dict[str, list[dict[str, Any]]],
+    role: str,
+    excl_models: set[str],
+    excl_families: set[str],
+    cooldowns: dict[str, dict[str, Any]],
+    *,
+    quotas: dict[str, dict[str, Any]] | None = None,
+    use_quota: bool = True,
+    use_rotation: bool = True,
+    commit_rotation: bool = False,
+    window_minutes: float = ROTATION_DEFAULT_WINDOW_MIN,
+    rotation_state: dict[str, Any] | None = None,
+    active_counts: dict[str, int] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool, bool, dict[str, Any]]:
+    # 全阻断硬失败前移：在取并发计数（GET /sessions）与轮转锁之前判定，避免无关请求与副作用
+    if use_quota and quotas:
+        blocked = _all_auth_blocked_list(pools, role, cooldowns, quotas)
+        if blocked is not None:
+            raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "reason": "all_auth_blocked", "role": role, "blocked": blocked}, ensure_ascii=False))
+    if not use_rotation or rotation_state is not None:
+        act = active_counts if active_counts is not None else (_fetch_active_ao_counts() if use_rotation else {})
+        return _select_candidate_unlocked(
+            pools, role, excl_models, excl_families, cooldowns,
+            quotas=quotas, use_quota=use_quota, use_rotation=use_rotation,
+            window_minutes=window_minutes, rotation_state=rotation_state, active_counts=act,
+        )
+
+    DEFAULT_ROTATION_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(DEFAULT_ROTATION_LOCK_PATH, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            now = time.time()
+            state = _load_rotation_state()
+            act = active_counts if active_counts is not None else _fetch_active_ao_counts()
+            chosen, cand, fam_rel, mod_rel, meta = _select_candidate_unlocked(
+                pools, role, excl_models, excl_families, cooldowns,
+                quotas=quotas, use_quota=use_quota, use_rotation=True,
+                window_minutes=window_minutes, rotation_state=state, active_counts=act, now=now,
+            )
+            if commit_rotation:
+                roles_map = state.setdefault("roles", {})
+                rstate = roles_map.setdefault(role, {})
+                window_sec = max(60.0, float(window_minutes) * 60.0)
+                events = _prune_role_events(rstate, now, window_sec)
+                rot_model = str(meta.get("base_model") or chosen["model"])
+                events.append({
+                    "ts": round(now, 3),
+                    "model": rot_model,
+                    "provider": quota_provider_for_entry(chosen),
+                })
+                rstate["events"] = events[-200:]
+                rstate["last_model"] = rot_model
+                rstate["last_ts"] = round(now, 3)
+                write_json_atomic(DEFAULT_ROTATION_PATH, state)
+                meta["rotation_committed"] = True
+            else:
+                meta["rotation_committed"] = False
+            return chosen, cand, fam_rel, mod_rel, meta
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    pools_path = resolve_pools_path(args.pools)
+    pools = load_pools(pools_path)
+    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+    use_quota = not getattr(args, "no_quota", False)
+    quotas = load_quotas(refresh_fast=True, refresh_agy=False) if use_quota else {}
+    window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
+    rot_state = _load_rotation_state()
+    active_counts = _fetch_active_ao_counts()
+    now = time.time()
+    window_sec = max(60.0, window_min * 60.0)
+
+    roles = [args.role] if args.role else list(pools.keys())
+    out: dict[str, Any] = {"pools_file": str(pools_path), "window_minutes": window_min, "roles": {}}
+    for r in roles:
+        if r not in pools:
+            print(f"Error: unknown role '{fp.redact_error(r)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
+            return 2
+        rstate = rot_state.get("roles", {}).get(r, {})
+        events = _prune_role_events(rstate, now, window_sec)
+        used_counts: dict[str, int] = {}
+        for ev in events:
+            m = str(ev["model"])
+            used_counts[m] = used_counts.get(m, 0) + 1
+        items = []
+        for entry in pools[r]:
+            cd = cooldowns.get(entry["model"])
+            prov = quota_provider_for_entry(entry)
+            qrec = quotas.get(prov) if use_quota else None
+            qpct = qrec.get("remaining_pct") if qrec else None
+            w = float(entry.get("weight", 1))
+            used = used_counts.get(entry["model"], 0)
+            act = active_counts.get(entry["model"], 0)
+            pacing = compute_pacing(qrec, now=now) if (use_quota and qrec) else _neutral_pacing()
+            score = round(w + pacing["score_delta"] - used - act, 2)
+            items.append({
+                "channel": entry.get("channel"),
+                "provider": prov,
+                "model": entry["model"],
+                "effort": entry.get("effort", ""),
+                "fast": bool(entry.get("fast", False)),
+                "family": entry.get("family", ""),
+                "weight": entry.get("weight", 1),
+                "used_in_window": used,
+                "active_running": act,
+                "rotation_score": score,
+                "enabled": bool(entry.get("enabled", True)),
+                "quota_remaining_pct": qpct,
+                "quota_reset_local": qrec.get("reset_local", "-") if qrec else "-",
+                "cooldown_remaining_sec": int(cd["until"] - now) if cd else 0,
+                "cooldown_reason": fp.redact_error(cd.get("reason", "")) if cd else "",
+            })
+        out["roles"][r] = items
+
+    if args.json:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        print(f"Pools file: {pools_path} (rotation window: {window_min:g}m, score = w - used - active)")
+        for r, items in out["roles"].items():
+            print(f"\n[{r}]")
+            for it in items:
+                qpct = it["quota_remaining_pct"]
+                q_str = f"quota={qpct:5.1f}%" if qpct is not None else "quota=    -"
+                if not it["enabled"]:
+                    status = "disabled"
+                elif it["cooldown_remaining_sec"] > 0:
+                    status = f"cooldown({it['cooldown_remaining_sec']}s: {it['cooldown_reason']})"
+                elif qpct is not None and float(qpct) <= QUOTA_LOW_THRESHOLD_PCT:
+                    status = f"low-quota({qpct:g}%, auto-skip)"
+                else:
+                    status = "ready"
+                eff_val = f"{it['effort']}+fast" if (it["effort"] and it["fast"]) else (it["effort"] or ("fast" if it["fast"] else ""))
+                eff = f" effort={eff_val:<11}" if eff_val else " " * 19
+                u_str = f"used={it['used_in_window']}" + (f"+{it['active_running']}act" if it["active_running"] else "")
+                print(
+                    f"  - {it['model']:<28} channel={it['channel']:<14}{eff} family={it['family']:<9} "
+                    f"w={it['weight']} {u_str:<7} score={it['rotation_score']:>4g}  {q_str}  {status}"
+                )
+    return 0
+
+
+def cmd_pick(args: argparse.Namespace) -> int:
+    pools_path = resolve_pools_path(args.pools)
+    pools = load_pools(pools_path)
+    if args.role not in pools:
+        print(f"Error: unknown role '{fp.redact_error(args.role)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
+        return 2
+
+    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+    use_quota = not getattr(args, "no_quota", False)
+    use_rotation = not getattr(args, "no_rotate", False)
+    commit_rotation = use_rotation and (not getattr(args, "peek", False))
+    window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
+    quotas = load_quotas(refresh_fast=True, refresh_agy=False) if use_quota else {}
+    try:
+        chosen, candidates, family_relaxed, model_relaxed, qmeta = select_candidate(
+            pools,
+            args.role,
+            set(args.exclude_model or []),
+            set(args.exclude_family or []),
+            cooldowns,
+            quotas=quotas,
+            use_quota=use_quota,
+            use_rotation=use_rotation,
+            commit_rotation=commit_rotation,
+            window_minutes=window_min,
+        )
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    result = {
+        "role": args.role,
+        "channel": chosen.get("channel"),
+        "harness": chosen.get("harness"),
+        "model": chosen["model"],
+        "effort": chosen.get("effort"),
+        "fast": bool(chosen.get("fast", False)),
+        "family": chosen.get("family", ""),
+        "weight": chosen.get("weight", 1),
+        "quota": qmeta,
+        "family_exclusion_relaxed": family_relaxed,
+        "model_exclusion_relaxed": model_relaxed,
+        "candidate_count": len(candidates),
+        "candidates": [e["model"] for e in candidates],
+        "command_hint": build_command_hint(chosen, args.role),
+        "pools_file": str(pools_path),
+    }
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        qpct = qmeta.get("chosen_remaining_pct")
+        qdesc = f" quota={qpct:g}%" if qpct is not None else ""
+        sdesc = f" score={qmeta['chosen_score']:g}(used={qmeta.get('chosen_used_in_window', 0)})" if qmeta.get("rotation_routing") else ""
+        print(f"role={result['role']} channel={result['channel']} model={result['model']} family={result['family']} w={result['weight']}{sdesc}{qdesc}")
+        print(f"hint: {result['command_hint']}")
+    return 0
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    pools_path = resolve_pools_path(args.pools)
+    pools = load_pools(pools_path)
+    if args.role not in pools:
+        print(f"Error: unknown role '{fp.redact_error(args.role)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
+        return 2
+
+    project_id = args.project or os.environ.get("AO_PROJECT_ID", "")
+    if not project_id:
+        print("Error: --project is required (or set AO_PROJECT_ID)", file=sys.stderr)
+        return 2
+
+    prompt_text = args.prompt
+    if args.prompt_file:
+        prompt_text = pathlib.Path(args.prompt_file).read_text(encoding="utf-8")
+    if not prompt_text:
+        print("Error: --prompt or --prompt-file is required", file=sys.stderr)
+        return 2
+
+    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+    use_quota = not getattr(args, "no_quota", False)
+    use_rotation = not getattr(args, "no_rotate", False)
+    window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
+    quotas = load_quotas(refresh_fast=True, refresh_agy=False) if use_quota else {}
+    try:
+        chosen, _, family_relaxed, model_relaxed, qmeta = select_candidate(
+            pools,
+            args.role,
+            set(args.exclude_model or []),
+            set(args.exclude_family or []),
+            cooldowns,
+            quotas=quotas,
+            use_quota=use_quota,
+            use_rotation=use_rotation,
+            commit_rotation=use_rotation and (not args.dry_run),
+            window_minutes=window_min,
+        )
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    ch = chosen.get("channel")
+    harness = chosen.get("harness")
+    model = chosen["model"]
+    effort = chosen.get("effort")
+    fast = bool(chosen.get("fast", False))
+    parent_sid = resolve_parent_orchestrator(project_id, args.parent_session or os.environ.get("AO_SESSION_ID", ""))
+    client_req_id = args.client_request_id or f"ao-pool-{uuid.uuid4().hex[:16]}"
+    watchdog_enabled = (not getattr(args, "no_watchdog", False)) and ch in ("ao-kimi", "ao-codex", "ao-agy")
+
+    def maybe_attach_watchdog(worker_sid: str) -> dict[str, Any]:
+        if not watchdog_enabled:
+            return {"enabled": False, "reason": "disabled_or_unsupported_channel"}
+        return ensure_global_watchdog_running(
+            cold_start_minutes=args.cold_start_minutes,
+            stall_minutes=args.stall_minutes,
+            idle_grace_seconds=args.idle_grace_seconds,
+        )
+
+    if args.dry_run:
+        if ch == "ao-kimi":
+            session_settings: dict[str, Any] = {**KIMI_SESSION_SETTINGS, "kimiPermissionMode": KIMI_PERMISSION_MODE}
+            if effort:
+                session_settings["kimiThinking"] = str(effort)
+        elif ch == "ao-codex" and fast:
+            session_settings = {"mode": "chat", "approvalMode": "bypass-permissions", "fastMode": True}
+        else:
+            session_settings = {"approvalMode": "bypass-permissions"}
+        print(json.dumps({
+            "dry_run": True,
+            "role": args.role,
+            "projectId": project_id,
+            "channel": ch,
+            "harness": harness or ("codebuddy-cli" if ch == "codebuddy-cli" else None),
+            "model": model,
+            "effort": effort,
+            "fast": fast if ch == "ao-codex" else None,
+            "family": chosen.get("family", ""),
+            "quota": qmeta,
+            "displayName": args.name,
+            "parentSessionId": parent_sid or None,
+            "watchdog": {
+                "enabled": watchdog_enabled and bool(parent_sid),
+                "parent": parent_sid or None,
+                "coldStartMinutes": args.cold_start_minutes,
+                "stallMinutes": args.stall_minutes,
+                "idleGraceSeconds": args.idle_grace_seconds,
+            },
+            **session_settings,
+        }, indent=2, ensure_ascii=False))
+        return 0
+
+    if ch == "codebuddy-cli":
+        binary = chosen.get("binary", str(pathlib.Path("~/.local/bin/orchestrator-codebuddy").expanduser()))
+        repo_path = str(pathlib.Path.cwd())
+        try:
+            pinfo = subprocess.run([AO_BIN, "project", "get", project_id, "--json"], capture_output=True, text=True)
+            if pinfo.returncode == 0:
+                rp = json.loads(pinfo.stdout).get("project", {}).get("path")
+                if rp and pathlib.Path(rp).is_dir():
+                    repo_path = rp
+        except Exception:
+            pass
+        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in args.name).strip("-")[:32] or f"cb-{uuid.uuid4().hex[:6]}"
+        wt_name = args.branch or f"cb-{slug}-{uuid.uuid4().hex[:4]}"
+        cb_prompt = prompt_text
+        if parent_sid and "ao send" not in cb_prompt:
+            cb_prompt = (
+                f"{cb_prompt}\n\n"
+                f"【完工回报】完成后请提交 git commit，并执行："
+                f"`ao send --session {parent_sid} --message \"CodeBuddy({model}) 已完成（{args.name}），分支 {wt_name}，请查收\"` 唤醒主控。"
+            )
+        # NOTE: Do NOT use `codebuddy --bg` (it spawns an interactive TUI inside PTY broker that stalls
+        # at runId=(none) in non-interactive worktrees, and subprocess.run(capture_output=True) hangs on pipe EOF).
+        # Instead run verified non-interactive headless `-p` detached with stdin=DEVNULL and log redirection.
+        log_dir = pathlib.Path.home() / ".ao" / "state" / "codebuddy-logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{wt_name}.log"
+        cmd = [
+            binary,
+            "-p",
+            "--worktree", wt_name,
+            "--permission-mode", "bypassPermissions",
+            "--model", model,
+            "--output-format", "json",
+        ]
+        if effort:
+            cmd.extend(["--effort", str(effort)])
+        if args.base:
+            cmd.extend(["--worktree-branch", args.base])
+        cmd.append(cb_prompt)
+        try:
+            with open(log_path, "ab") as log_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=repo_path,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+        except OSError as e:
+            print(json.dumps({
+                "error": "CODEBUDDY_SPAWN_FAILED",
+                "detail": fp.redact_error(str(e)),
+                "chosen": chosen,
+            }, ensure_ascii=False), file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "role": args.role,
+            "channel": ch,
+            "harness": "codebuddy-cli",
+            "model": model,
+            "effort": effort,
+            "family": chosen.get("family", ""),
+            "quota": qmeta,
+            "approvalMode": "bypassPermissions",
+            "mode": "headless-detached",
+            "pid": proc.pid,
+            "worktreeName": wt_name,
+            "repoPath": repo_path,
+            "logPath": str(log_path),
+            "inspectHint": f"ps -p {proc.pid} && tail -n 50 {log_path}",
+            "family_exclusion_relaxed": family_relaxed,
+            "model_exclusion_relaxed": model_relaxed,
+        }, indent=2, ensure_ascii=False))
+        return 0
+
+    if ch == "ao-kimi":
+        payload: dict[str, Any] = {
+            "projectId": project_id,
+            "kind": "worker",
+            "harness": "kimi",
+            "model": model,
+            **KIMI_SESSION_SETTINGS,
+            "displayName": args.name,
+            "clientRequestId": client_req_id,
+        }
+        if parent_sid:
+            payload["parentSessionId"] = parent_sid
+        if args.base:
+            payload["baseBranch"] = args.base
+        if args.branch:
+            payload["branch"] = args.branch
+
+        try:
+            body = request_ao_json("POST", "sessions", payload, timeout=KIMI_CHAT_START_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(json.dumps({"error": f"HTTP {e.code}", "detail": "AO request failed", "chosen": chosen}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as e:
+            print(json.dumps({"error": fp.redact_error(str(e)), "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+        session_id = body.get("session", {}).get("id")
+        if not session_id:
+            print(json.dumps({"error": "AO 未返回会话 ID", "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        try:
+            applied_thinking = send_kimi_task(session_id, client_req_id, parent_sid, prompt_text, effort=effort)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(json.dumps({
+                "error": f"HTTP {e.code}", "detail": "AO request failed", "sessionId": session_id,
+                "clientRequestId": fp.redact_error(client_req_id),
+            }, ensure_ascii=False), file=sys.stderr)
+            return 1
+        except (OSError, ValueError, RuntimeError) as e:
+            print(json.dumps({
+                "error": fp.redact_error(str(e)), "sessionId": session_id, "clientRequestId": fp.redact_error(client_req_id),
+            }, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+        wd_info = maybe_attach_watchdog(session_id)
+        out = {
+            "role": args.role,
+            "channel": ch,
+            "harness": "kimi",
+            "model": model,
+            "effort": effort,
+            "kimiThinking": applied_thinking,
+            "family": chosen.get("family", ""),
+            "quota": qmeta,
+            **KIMI_SESSION_SETTINGS,
+            "kimiPermissionMode": KIMI_PERMISSION_MODE,
+            "initialTaskAccepted": True,
+            "watchdog": wd_info,
+            "family_exclusion_relaxed": family_relaxed,
+            "model_exclusion_relaxed": model_relaxed,
+            "response": {"session": {"id": fp.redact_error(str(body.get("session", {}).get("id", "")))}},
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if ch == "ao-codex" and fast:
+        payload = {
+            "projectId": project_id,
+            "kind": "worker",
+            "harness": "codex",
+            "model": model,
+            "mode": "chat",
+            "approvalMode": "bypass-permissions",
+            "displayName": args.name,
+            "clientRequestId": client_req_id,
+        }
+        if effort:
+            payload["effort"] = str(effort)
+        if parent_sid:
+            payload["parentSessionId"] = parent_sid
+        if args.base:
+            payload["baseBranch"] = args.base
+        if args.branch:
+            payload["branch"] = args.branch
+
+        try:
+            body = request_ao_json("POST", "sessions", payload, timeout=CODEX_CHAT_START_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(json.dumps({"error": f"HTTP {e.code}", "detail": "AO request failed", "chosen": chosen}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as e:
+            print(json.dumps({"error": fp.redact_error(str(e)), "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+        session_id = body.get("session", {}).get("id")
+        if not session_id:
+            print(json.dumps({"error": "AO 未返回会话 ID", "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        try:
+            turn_settings = send_codex_fast_task(session_id, client_req_id, parent_sid, prompt_text, effort=effort)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(json.dumps({
+                "error": f"HTTP {e.code}", "detail": "AO request failed", "sessionId": session_id,
+                "clientRequestId": fp.redact_error(client_req_id),
+            }, ensure_ascii=False), file=sys.stderr)
+            return 1
+        except (OSError, ValueError, RuntimeError) as e:
+            print(json.dumps({
+                "error": fp.redact_error(str(e)), "sessionId": session_id, "clientRequestId": fp.redact_error(client_req_id),
+            }, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+        wd_info = maybe_attach_watchdog(session_id)
+        out = {
+            "role": args.role,
+            "channel": ch,
+            "harness": "codex",
+            "model": model,
+            "effort": effort,
+            "fastMode": bool(turn_settings.get("fastMode")),
+            "family": chosen.get("family", ""),
+            "quota": qmeta,
+            "mode": "chat",
+            "approvalMode": "bypass-permissions",
+            "turnSettings": turn_settings,
+            "initialTaskAccepted": True,
+            "watchdog": wd_info,
+            "family_exclusion_relaxed": family_relaxed,
+            "model_exclusion_relaxed": model_relaxed,
+            "response": {"session": {"id": fp.redact_error(str(body.get("session", {}).get("id", "")))}},
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if ch in ("ao-agy", "ao-codex"):
+        cmd = [
+            AO_BIN, "spawn",
+            "--project", project_id,
+            "--kind", "worker",
+            "--harness", str(harness),
+            "--model", model,
+            "--mode", "chat",
+            "--name", args.name,
+            "--prompt", prompt_text,
+        ]
+        if ch == "ao-codex" and effort:
+            cmd.extend(["--effort", str(effort)])
+        if args.base:
+            cmd.extend(["--base", args.base])
+        if args.branch:
+            cmd.extend(["--branch", args.branch])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(json.dumps({
+                "error": "AO_SPAWN_FAILED",
+                "returncode": proc.returncode,
+                "stdout": fp.redact_error(proc.stdout),
+                "stderr": fp.redact_error(proc.stderr),
+                "chosen": chosen,
+            }, ensure_ascii=False), file=sys.stderr)
+            return proc.returncode
+        spawned_sid = extract_spawned_session_id(proc.stdout.strip(), project_id, args.name)
+        wd_info = maybe_attach_watchdog(spawned_sid)
+        print(json.dumps({
+            "role": args.role,
+            "channel": ch,
+            "harness": harness,
+            "model": model,
+            "effort": effort,
+            "family": chosen.get("family", ""),
+            "quota": qmeta,
+            "sessionId": spawned_sid or None,
+            "watchdog": wd_info,
+            "family_exclusion_relaxed": family_relaxed,
+            "model_exclusion_relaxed": model_relaxed,
+            "stdout": fp.redact_error(proc.stdout.strip()),
+        }, indent=2, ensure_ascii=False))
+        return 0
+
+    print(json.dumps({"error": f"UNSUPPORTED_CHANNEL: {ch}", "chosen": chosen}, ensure_ascii=False), file=sys.stderr)
+    return 1
+
+
+def parse_iso_ts(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def write_json_atomic(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def resolve_parent_orchestrator(project_id: str, explicit_parent: str) -> str:
+    if explicit_parent:
+        return explicit_parent
+    if not project_id:
+        return ""
+    try:
+        q = urllib.parse.urlencode({"project": project_id, "orchestratorOnly": "true", "active": "true"})
+        data = request_ao_json("GET", f"sessions?{q}", timeout=10)
+        sessions = data.get("sessions", []) if isinstance(data, dict) else []
+        for s in sessions:
+            if isinstance(s, dict) and s.get("id") and not s.get("isTerminated"):
+                return str(s["id"])
+    except Exception:
+        pass
+    return ""
+
+
+def extract_spawned_session_id(stdout: str, project_id: str, display_name: str) -> str:
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+            sid = parsed.get("session", {}).get("id") or parsed.get("id")
+            if isinstance(sid, str) and sid:
+                return sid
+        except Exception:
+            pass
+        m = re.search(r"\b([a-z0-9][a-z0-9-]*-\d+)\b", stdout)
+        if m:
+            return m.group(1)
+    try:
+        q = urllib.parse.urlencode({"project": project_id, "kind": "worker", "limit": "10"})
+        data = request_ao_json("GET", f"sessions?{q}", timeout=10)
+        for s in (data.get("sessions", []) if isinstance(data, dict) else []):
+            if isinstance(s, dict) and s.get("displayName") == display_name and s.get("id"):
+                return str(s["id"])
+    except Exception:
+        pass
+    return ""
+
+
+def parent_has_worker_report(parent_conv: dict[str, Any], worker_id: str, since_ts: float) -> bool:
+    marker = f"[from {worker_id}]"
+    cutoff = since_ts - 5.0
+    for msg in parent_conv.get("messages", []) or []:
+        if not isinstance(msg, dict):
+            continue
+        ts = parse_iso_ts(msg.get("createdAt"))
+        if ts is not None and ts < cutoff:
+            continue
+        text = str(msg.get("text") or "")
+        if text.lstrip().startswith("[watchdog]"):
+            continue
+        if marker in text or (worker_id in text and "<ao-worker-reports>" in text):
+            return True
+    for act in parent_conv.get("activities", []) or []:
+        if not isinstance(act, dict):
+            continue
+        ts = parse_iso_ts(act.get("createdAt"))
+        if ts is not None and ts < cutoff:
+            continue
+        detail = act.get("detail") if isinstance(act.get("detail"), dict) else {}
+        summary = str(act.get("summary") or "")
+        dtext = str(detail.get("text") or detail.get("providerInputText") or "")
+        if summary.lstrip().startswith("[watchdog]") or dtext.lstrip().startswith("[watchdog]"):
+            continue
+        if detail.get("senderSessionId") == worker_id:
+            return True
+        if marker in summary or marker in dtext:
+            return True
+        if worker_id in dtext and "<ao-worker-reports>" in dtext:
+            return True
+    return False
+
+
+def extract_worker_last_message_snippet(worker_conv: dict[str, Any] | None, max_chars: int = 320) -> str:
+    if not isinstance(worker_conv, dict):
+        return "(未能读取子会话输出)"
+    msgs = worker_conv.get("messages") or []
+    for msg in reversed(msgs):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        raw = str(msg.get("text") or "").strip()
+        if not raw:
+            continue
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        joined = " / ".join(lines[-6:]) if lines else raw
+        if len(joined) > max_chars:
+            joined = "…" + joined[-max_chars:]
+        return joined
+    acts = worker_conv.get("activities") or []
+    for act in reversed(acts):
+        if not isinstance(act, dict) or act.get("activityKind") == "system":
+            continue
+        summary = str(act.get("summary") or "").strip()
+        if summary:
+            return summary[:max_chars]
+    return "(子会话尚无可见文字输出)"
+
+
+def extract_session_turn_ts(sess: dict[str, Any], fallback: float) -> float:
+    return (
+        parse_iso_ts(sess.get("lastInteractionAt"))
+        or parse_iso_ts(sess.get("lastUserMessageAt"))
+        or parse_iso_ts(sess.get("createdAt"))
+        or fallback
+    )
+
+
+def extract_session_last_event_ts(sess: dict[str, Any], fallback: float) -> float:
+    act = sess.get("activity") if isinstance(sess.get("activity"), dict) else {}
+    return (
+        parse_iso_ts(sess.get("lastEventAt"))
+        or parse_iso_ts(act.get("lastActivityAt"))
+        or fallback
+    )
+
+
+RATE_LIMIT_ERROR_KEYWORDS = (
+    "provider.rate_limit",
+    "rate_limit",
+    "rate limit",
+    "429",
+    "用量上限",
+    "token plan",
+    "quota",
+    "insufficient",
+    "limit exceeded",
+    "usage limit",
+    "(2056)",
+)
+
+
+def extract_failed_turn(
+    worker_conv: dict[str, Any] | None, since_ts: float
+) -> dict[str, Any] | None:
+    if not isinstance(worker_conv, dict):
+        return None
+    turns = worker_conv.get("turns") or []
+    if not turns or not isinstance(turns[-1], dict):
+        return None
+    last = turns[-1]
+    state = str(last.get("state") or "").strip().lower()
+    if state not in ("failed", "error", "errored", "aborted"):
+        return None
+    t_ts = (
+        parse_iso_ts(last.get("completedAt"))
+        or parse_iso_ts(last.get("requestedAt"))
+        or parse_iso_ts(last.get("startedAt"))
+    )
+    if t_ts is not None and t_ts < since_ts - 5.0:
+        return None
+    err = str(last.get("errorMessage") or last.get("error") or "").strip()
+    err_low = err.lower()
+    is_rate_limit = any(kw in err_low for kw in RATE_LIMIT_ERROR_KEYWORDS)
+    return {
+        "turn_id": str(last.get("id") or ""),
+        "state": state,
+        "error": err[:360],
+        "is_rate_limit": is_rate_limit,
+        "completed_ts": t_ts,
+    }
+
+
+def classify_budget_breach(
+    metrics: dict[str, Any],
+    l1: dict[str, Any],
+    l2: dict[str, Any],
+) -> tuple[str | None, list[str]]:
+    def _hits(lim: dict[str, Any]) -> list[str]:
+        out: list[str] = []
+        if "turns" in lim and int(metrics.get("turns", 0) or 0) >= int(lim["turns"]):
+            out.append(f"turns={int(metrics['turns'])}(>={int(lim['turns'])})")
+        if "calls" in lim and int(metrics.get("calls", 0) or 0) >= int(lim["calls"]):
+            out.append(f"calls={int(metrics['calls'])}(>={int(lim['calls'])})")
+        if "input_tokens" in lim and int(metrics.get("input_tokens", 0) or 0) >= int(lim["input_tokens"]):
+            in_m = float(metrics["input_tokens"]) / 1e6
+            lim_m = float(lim["input_tokens"]) / 1e6
+            out.append(f"input={in_m:.0f}M(>={lim_m:.0f}M)")
+        if "usd" in lim and float(metrics.get("usd", 0.0) or 0.0) >= float(lim["usd"]):
+            out.append(f"usd=${float(metrics['usd']):.2f}(>=${float(lim['usd']):g})")
+        return out
+
+    h2 = _hits(l2)
+    if h2:
+        return "L2", h2
+    h1 = _hits(l1)
+    if h1:
+        return "L1", h1
+    return None, []
+
+
+def query_active_budget_metrics(
+    worker_ids: list[str],
+    project_ids: list[str],
+    db_path: pathlib.Path = AO_DB_PATH,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    worker_metrics: dict[str, dict[str, Any]] = {}
+    project_metrics: dict[str, dict[str, Any]] = {}
+    if not db_path.is_file() or (not worker_ids and not project_ids):
+        return worker_metrics, project_metrics
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    try:
+        cur = con.cursor()
+        if worker_ids:
+            ph = ",".join("?" for _ in worker_ids)
+            q_w = f"""
+                SELECT s.id,
+                       COUNT(e.id) AS calls,
+                       COALESCE(SUM(e.input_tokens), 0) AS in_tok,
+                       COALESCE(SUM(e.estimated_cost_nanos), 0) / 1e9 AS usd,
+                       (SELECT COUNT(*) FROM conversation_turns ct WHERE ct.handled_by_session_id = s.id) AS turns
+                FROM sessions s
+                LEFT JOIN usage_bindings ub ON ub.session_id = s.id
+                LEFT JOIN model_usage_events e ON e.binding_id = ub.id
+                WHERE s.id IN ({ph})
+                GROUP BY s.id
+            """
+            for wid, calls, in_tok, usd, turns in cur.execute(q_w, worker_ids):
+                worker_metrics[str(wid)] = {
+                    "calls": int(calls or 0),
+                    "input_tokens": int(in_tok or 0),
+                    "usd": round(float(usd or 0.0), 2),
+                    "turns": int(turns or 0),
+                }
+        if project_ids:
+            ph_p = ",".join("?" for _ in project_ids)
+            q_p = f"""
+                SELECT s.project_id,
+                       COUNT(e.id) AS calls,
+                       COALESCE(SUM(e.input_tokens), 0) AS in_tok,
+                       COALESCE(SUM(e.estimated_cost_nanos), 0) / 1e9 AS usd
+                FROM sessions s
+                JOIN usage_bindings ub ON ub.session_id = s.id
+                JOIN model_usage_events e ON e.binding_id = ub.id
+                WHERE s.project_id IN ({ph_p})
+                  AND e.created_at >= datetime('now', '-24 hours')
+                GROUP BY s.project_id
+            """
+            for pid, calls, in_tok, usd in cur.execute(q_p, project_ids):
+                project_metrics[str(pid)] = {
+                    "calls": int(calls or 0),
+                    "input_tokens": int(in_tok or 0),
+                    "usd": round(float(usd or 0.0), 2),
+                }
+    finally:
+        con.close()
+    return worker_metrics, project_metrics
+
+
+def is_waiting_input_session(
+    sess: dict[str, Any], worker_conv: dict[str, Any] | None = None
+) -> tuple[bool, str]:
+    status = str(sess.get("status") or "").strip().lower()
+    if status in WAITING_INPUT_STATUSES:
+        return True, f"status={status}"
+    display = str(sess.get("displayStatus") or "").strip()
+    display_low = display.lower()
+    if display_low == "awaiting review":
+        return False, ""
+    for kw in WAITING_DISPLAY_KEYWORDS:
+        if kw in display_low:
+            return True, f"displayStatus={display}"
+    if isinstance(worker_conv, dict):
+        ts = worker_conv.get("threadState")
+        if isinstance(ts, dict):
+            tst = str(ts.get("status") or "").strip().lower()
+            if tst in WAITING_INPUT_STATUSES or ts.get("waitingForInput"):
+                return True, f"threadState={tst or 'waitingForInput'}"
+        for key in ("pendingApprovals", "pendingQuestions", "pendingRequests", "interruptions"):
+            val = worker_conv.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return True, f"{key}({len(val)})"
+            if isinstance(val, dict) and len(val) > 0:
+                return True, key
+        acts = worker_conv.get("activities") or []
+        for act in acts[-3:]:
+            if not isinstance(act, dict):
+                continue
+            ast = str(act.get("status") or "").strip().lower()
+            aname = str(act.get("toolName") or act.get("name") or act.get("summary") or "")
+            if ast in ("pending", "blocked", "waiting", "waiting_approval") and (
+                "askuser" in aname.lower() or "permission" in aname.lower() or "approval" in aname.lower()
+            ):
+                return True, f"activity={aname[:60]}"
+    return False, ""
+
+
+def global_watchdog_status() -> dict[str, Any]:
+    rec: dict[str, Any] = {}
+    if GLOBAL_WATCHDOG_STATE_PATH.is_file():
+        try:
+            rec = json.loads(GLOBAL_WATCHDOG_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            rec = {}
+    pid = int(rec.get("pid", 0) or 0)
+    alive = pid_alive(pid)
+    launchd_loaded = False
+    if platform.system() == "Darwin":
+        try:
+            chk = subprocess.run(["launchctl", "list", LAUNCHD_LABEL], capture_output=True, text=True, timeout=5)
+            launchd_loaded = chk.returncode == 0
+        except Exception:
+            launchd_loaded = False
+    return {
+        "mode": "global-daemon",
+        "running": alive,
+        "pid": pid if alive else None,
+        "launchdInstalled": LAUNCHD_PLIST_PATH.is_file(),
+        "launchdLoaded": launchd_loaded,
+        "stateFile": str(GLOBAL_WATCHDOG_STATE_PATH),
+        "logFile": str(GLOBAL_WATCHDOG_LOG_PATH),
+        "startedAt": rec.get("startedAt"),
+        "lastCheckAt": rec.get("lastCheckAt"),
+        "activeProjects": rec.get("activeProjects", []),
+        "workingWorkers": rec.get("workingWorkers", []),
+        "trackedCount": rec.get("trackedCount", 0),
+        "alertedTotal": rec.get("alertedTotal", 0),
+    }
+
+
+def ensure_global_watchdog_running(
+    *,
+    cold_start_minutes: float = WATCHDOG_DEFAULT_COLD_START_MIN,
+    stall_minutes: float = WATCHDOG_DEFAULT_STALL_MIN,
+    idle_grace_seconds: float = WATCHDOG_DEFAULT_IDLE_GRACE_SEC,
+    waiting_grace_seconds: float = WATCHDOG_DEFAULT_WAITING_GRACE_SEC,
+    poll_seconds: float = WATCHDOG_GLOBAL_POLL_SEC,
+) -> dict[str, Any]:
+    st = global_watchdog_status()
+    if st["running"]:
+        return {"enabled": True, "mode": "global-daemon", "alreadyRunning": True, "pid": st["pid"], "logFile": st["logFile"]}
+
+    DEFAULT_WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        str(SCRIPT_REAL),
+        "_watch-global",
+        "--cold-start-minutes", str(cold_start_minutes),
+        "--stall-minutes", str(stall_minutes),
+        "--idle-grace-seconds", str(idle_grace_seconds),
+        "--waiting-grace-seconds", str(waiting_grace_seconds),
+        "--poll-seconds", str(poll_seconds),
+    ]
+    with open(GLOBAL_WATCHDOG_LOG_PATH, "a", encoding="utf-8") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=logf,
+            start_new_session=True,
+            close_fds=True,
+        )
+    return {
+        "enabled": True,
+        "mode": "global-daemon",
+        "alreadyRunning": False,
+        "pid": proc.pid,
+        "stateFile": str(GLOBAL_WATCHDOG_STATE_PATH),
+        "logFile": str(GLOBAL_WATCHDOG_LOG_PATH),
+    }
+
+
+def install_watchdog_launchd() -> dict[str, Any]:
+    if platform.system() != "Darwin":
+        return {"ok": False, "error": "launchd is only supported on macOS"}
+    DEFAULT_WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
+    LAUNCHD_PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    path_env = f"{pathlib.Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{sys.executable}</string>
+    <string>{SCRIPT_REAL}</string>
+    <string>_watch-global</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path_env}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>{GLOBAL_WATCHDOG_LOG_PATH}</string>
+  <key>StandardErrorPath</key>
+  <string>{GLOBAL_WATCHDOG_LOG_PATH}</string>
+</dict>
+</plist>
+"""
+    st = global_watchdog_status()
+    if (
+        LAUNCHD_PLIST_PATH.is_file()
+        and st.get("launchdLoaded")
+        and st.get("running")
+        and LAUNCHD_PLIST_PATH.read_text(encoding="utf-8", errors="ignore") == plist_xml
+    ):
+        return {
+            "ok": True,
+            "alreadyInstalled": True,
+            "label": LAUNCHD_LABEL,
+            "plist": str(LAUNCHD_PLIST_PATH),
+            "status": st,
+        }
+    # Stop any manually spawned daemon before launchd takes over
+    if st.get("running") and st.get("pid"):
+        try:
+            os.kill(int(st["pid"]), signal.SIGTERM)
+            time.sleep(0.5)
+        except Exception:
+            pass
+    LAUNCHD_PLIST_PATH.write_text(plist_xml, encoding="utf-8")
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"], capture_output=True, text=True)
+    proc = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(LAUNCHD_PLIST_PATH)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return {"ok": False, "plist": str(LAUNCHD_PLIST_PATH), "stderr": (proc.stderr or proc.stdout).strip()}
+    time.sleep(0.8)
+    return {"ok": True, "alreadyInstalled": False, "label": LAUNCHD_LABEL, "plist": str(LAUNCHD_PLIST_PATH), "status": global_watchdog_status()}
+
+
+def uninstall_watchdog_launchd() -> dict[str, Any]:
+    if platform.system() != "Darwin":
+        return {"ok": False, "error": "launchd is only supported on macOS"}
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"], capture_output=True, text=True)
+    if LAUNCHD_PLIST_PATH.is_file():
+        LAUNCHD_PLIST_PATH.unlink()
+    return {"ok": True, "label": LAUNCHD_LABEL, "removed": True}
+
+
+def cmd__watch_global(args: argparse.Namespace) -> int:
+    DEFAULT_WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_f = open(GLOBAL_WATCHDOG_LOCK_PATH, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_f.close()
+        return 0
+
+    daemon_start_ts = time.time()
+    stop_requested = False
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    def log(msg: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{ts}] global-watchdog pid={os.getpid()} {msg}", flush=True)
+
+    # Restore persisted alert dedup history (pruned to 7 days) so restarts never spam duplicates
+    alerted: dict[str, float] = {}
+    if GLOBAL_WATCHDOG_STATE_PATH.is_file():
+        try:
+            old = json.loads(GLOBAL_WATCHDOG_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(old.get("alerted"), dict):
+                cutoff = daemon_start_ts - 7 * 86400.0
+                alerted = {str(k): float(v) for k, v in old["alerted"].items() if float(v) >= cutoff}
+        except Exception:
+            alerted = {}
+
+    tracked: dict[str, dict[str, Any]] = {}
+    poll_sec = max(5.0, float(args.poll_seconds))
+    idle_grace = max(10.0, float(args.idle_grace_seconds))
+    waiting_grace = max(5.0, float(args.waiting_grace_seconds))
+    cold_start_sec = max(60.0, float(args.cold_start_minutes) * 60.0)
+    stall_sec = max(120.0, float(args.stall_minutes) * 60.0)
+    last_ao_err_ts = 0.0
+    last_budget_check_ts = 0.0
+
+    log(
+        f"started poll={poll_sec:g}s waiting_grace={waiting_grace:g}s "
+        f"idle_grace={idle_grace:g}s cold_start={args.cold_start_minutes:g}m stall={args.stall_minutes:g}m"
+    )
+
+    try:
+        while not stop_requested:
+            now = time.time()
+            active_projects: list[str] = []
+            working_workers: list[str] = []
+
+            try:
+                data = request_ao_json("GET", "sessions?active=true&limit=200", timeout=10)
+                sessions = data.get("sessions", []) if isinstance(data, dict) else []
+            except Exception as e:
+                if now - last_ao_err_ts >= 60.0:
+                    log(f"warn: AO unreachable ({e}); retrying every {poll_sec:g}s")
+                    last_ao_err_ts = now
+                sessions = None
+
+            if sessions is not None:
+                orchs_by_proj: dict[str, str] = {}
+                workers: list[dict[str, Any]] = []
+                live_worker_ids: set[str] = set()
+                for s in sessions:
+                    if not isinstance(s, dict) or s.get("isTerminated"):
+                        continue
+                    sid = str(s.get("id") or "")
+                    if not sid:
+                        continue
+                    if s.get("kind") == "orchestrator":
+                        pid_proj = str(s.get("projectId") or "")
+                        if pid_proj:
+                            orchs_by_proj[pid_proj] = sid
+                    elif s.get("kind") == "worker":
+                        workers.append(s)
+                        live_worker_ids.add(sid)
+
+                active_projects = sorted(orchs_by_proj.keys())
+                parent_conv_cache: dict[str, dict[str, Any] | None] = {}
+
+                def get_parent_conv(parent_id: str) -> dict[str, Any] | None:
+                    if parent_id not in parent_conv_cache:
+                        try:
+                            parent_conv_cache[parent_id] = request_ao_json(
+                                "GET", f"sessions/{urllib.parse.quote(parent_id, safe='')}/conversation", timeout=10
+                            )
+                        except Exception:
+                            parent_conv_cache[parent_id] = None
+                    return parent_conv_cache[parent_id]
+
+                for w in workers:
+                    wid = str(w["id"])
+                    proj_id = str(w.get("projectId") or "")
+                    parent_id = str(w.get("parentSessionId") or orchs_by_proj.get(proj_id) or "")
+                    if not parent_id or parent_id == wid:
+                        continue
+
+                    status = str(w.get("status") or "").strip().lower()
+                    display = str(w.get("displayStatus") or "").strip()
+                    dname = str(w.get("displayName") or wid)
+                    turn_ts = extract_session_turn_ts(w, now)
+                    last_evt_ts = extract_session_last_event_ts(w, turn_ts)
+                    is_waiting, wait_reason = is_waiting_input_session(w)
+                    is_stopped = status in STOPPED_SESSION_STATUSES
+
+                    entry = tracked.get(wid)
+                    if entry is None:
+                        # Baseline seed: do NOT alert about old already-idle sessions from before daemon startup
+                        historical_idle = (
+                            is_stopped
+                            and (not is_waiting)
+                            and (turn_ts < daemon_start_ts - 5.0)
+                            and (now - max(last_evt_ts, turn_ts) >= idle_grace)
+                        )
+                        entry = {
+                            "parent": parent_id,
+                            "project": proj_id,
+                            "turn_ts": turn_ts,
+                            "last_active_ts": max(last_evt_ts, turn_ts),
+                            "seen_working": (not historical_idle) and (not is_stopped or turn_ts >= daemon_start_ts - 5.0),
+                            "stopped_since": None if not is_stopped else (None if historical_idle else now),
+                            "waiting_since": now if is_waiting else None,
+                            "last_conv_peek": 0.0,
+                            "checked_failed_sig": None,
+                        }
+                        tracked[wid] = entry
+                    else:
+                        entry["parent"] = parent_id
+                        # Detect a new turn (e.g. parent sent follow-up message to an idle worker)
+                        if turn_ts > entry["turn_ts"] + 2.0:
+                            entry["turn_ts"] = turn_ts
+                            entry["last_active_ts"] = max(last_evt_ts, turn_ts)
+                            entry["seen_working"] = True
+                            entry["stopped_since"] = None
+                            entry["waiting_since"] = None
+                            entry["last_conv_peek"] = 0.0
+                            entry["checked_failed_sig"] = None
+                        else:
+                            if last_evt_ts > entry["last_active_ts"]:
+                                entry["last_active_ts"] = last_evt_ts
+
+                    if status == "working" and not is_waiting:
+                        working_workers.append(wid)
+                        entry["seen_working"] = True
+                        entry["stopped_since"] = None
+                        entry["waiting_since"] = None
+                        entry["checked_failed_sig"] = None
+
+                        # Periodic conversation peek when working has been quiet >= 45s (catches hidden approval/AskUserQuestion)
+                        w_conv = None
+                        if now - entry["last_active_ts"] >= 45.0 and now - entry["last_conv_peek"] >= 45.0:
+                            entry["last_conv_peek"] = now
+                            try:
+                                w_conv = request_ao_json(
+                                    "GET", f"sessions/{urllib.parse.quote(wid, safe='')}/conversation", timeout=10
+                                )
+                                asst_n, act_n, conv_ts = worker_progress_stats(w_conv)
+                                if conv_ts is not None and conv_ts > entry["last_active_ts"]:
+                                    entry["last_active_ts"] = conv_ts
+                                is_waiting, wait_reason = is_waiting_input_session(w, w_conv)
+                            except Exception:
+                                w_conv = None
+
+                        if not is_waiting:
+                            # Cold-start or stall checks
+                            age_turn = now - entry["turn_ts"]
+                            silent_for = now - entry["last_active_ts"]
+                            if age_turn >= cold_start_sec and f"{wid}:{int(entry['turn_ts'])}:cold_start" not in alerted:
+                                try:
+                                    w_conv = w_conv or request_ao_json(
+                                        "GET", f"sessions/{urllib.parse.quote(wid, safe='')}/conversation", timeout=10
+                                    )
+                                    asst_n, act_n, _ = worker_progress_stats(w_conv)
+                                    if asst_n == 0 and act_n == 0:
+                                        p_conv = get_parent_conv(parent_id)
+                                        if not (p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"])):
+                                            msg = (
+                                                f"[watchdog] 子会话 {wid}（{dname}）启动已满 {args.cold_start_minutes:g} 分钟但尚无任何输出/活动，"
+                                                f"疑似 0-turn 冷启动卡死（Watchdog 保持只读未打断）。\n"
+                                                f"请立即核查；若确认卡死，请执行 `ao session kill {wid}` 归档关闭该异常会话，再重新 `ao-pool spawn` 接力。"
+                                            )
+                                            ok, detail = send_watchdog_alert(parent_id, msg)
+                                            log(f"alert cold_start worker={wid} parent={parent_id} ok={ok} {detail[:80]}")
+                                            alerted[f"{wid}:{int(entry['turn_ts'])}:cold_start"] = now
+                                except Exception:
+                                    pass
+                            elif silent_for >= stall_sec and f"{wid}:{int(entry['turn_ts'])}:stall" not in alerted:
+                                p_conv = get_parent_conv(parent_id)
+                                if not (p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"])):
+                                    msg = (
+                                        f"[watchdog] 子会话 {wid}（{dname}）仍显示 working，但已连续 {int(silent_for // 60)} 分钟无新事件推进（Watchdog 保持只读未打断）。\n"
+                                        f"请巡检确认是在长算还是僵死：若确认僵死，请执行 `ao session kill {wid}` 关闭该会话后再重派。"
+                                    )
+                                    ok, detail = send_watchdog_alert(parent_id, msg)
+                                    log(f"alert stall worker={wid} parent={parent_id} ok={ok} {detail[:80]}")
+                                    alerted[f"{wid}:{int(entry['turn_ts'])}:stall"] = now
+
+                    if is_waiting:
+                        if entry["waiting_since"] is None:
+                            entry["waiting_since"] = now
+                        wait_elapsed = now - entry["waiting_since"]
+                        key = f"{wid}:{int(entry['turn_ts'])}:waiting_input"
+                        if wait_elapsed >= waiting_grace and key not in alerted:
+                            p_conv = get_parent_conv(parent_id)
+                            if p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"]):
+                                alerted[key] = now
+                            else:
+                                try:
+                                    w_conv = request_ao_json(
+                                        "GET", f"sessions/{urllib.parse.quote(wid, safe='')}/conversation", timeout=10
+                                    )
+                                except Exception:
+                                    w_conv = None
+                                snippet = extract_worker_last_message_snippet(w_conv)
+                                msg = (
+                                    f"[watchdog] 子会话 {wid}（{dname}）正在等待输入/确认（{wait_reason}，已等 {int(wait_elapsed)} 秒），未主动回报。\n"
+                                    f"它最后说的是：「{snippet}」\n"
+                                    f"请看下你能直接 `ao send --session {wid}` 代答继续，还是需要转问用户。"
+                                )
+                                ok, detail = send_watchdog_alert(parent_id, msg)
+                                log(f"alert waiting_input worker={wid} parent={parent_id} reason={wait_reason} ok={ok} {detail[:80]}")
+                                alerted[key] = now
+                        continue
+
+                    if is_stopped and entry["seen_working"]:
+                        if entry["stopped_since"] is None:
+                            entry["stopped_since"] = now
+                        stop_elapsed = now - entry["stopped_since"]
+                        idle_key = f"{wid}:{int(entry['turn_ts'])}:idle_no_report"
+
+                        # Fast path: detect explicit turn failure (e.g. 429 rate_limit / Token Plan limit / ACP error) immediately without waiting 60s
+                        fail_check_sig = (entry["turn_ts"], last_evt_ts)
+                        if entry.get("checked_failed_sig") != fail_check_sig:
+                            entry["checked_failed_sig"] = fail_check_sig
+                            try:
+                                w_conv = request_ao_json(
+                                    "GET", f"sessions/{urllib.parse.quote(wid, safe='')}/conversation", timeout=10
+                                )
+                            except Exception:
+                                w_conv = None
+                                entry["checked_failed_sig"] = None
+                            failed = extract_failed_turn(w_conv, entry["turn_ts"])
+                            if failed is not None:
+                                fkey = f"{wid}:{failed['turn_id'] or int(entry['turn_ts'])}:turn_failed"
+                                if fkey not in alerted:
+                                    p_conv = get_parent_conv(parent_id)
+                                    if p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"]):
+                                        alerted[fkey] = now
+                                        alerted[idle_key] = now
+                                        entry["seen_working"] = False
+                                    else:
+                                        model_name = str(w.get("model") or "unknown")
+                                        err_text = failed["error"] or extract_worker_last_message_snippet(w_conv)
+                                        if failed["is_rate_limit"]:
+                                            msg = (
+                                                f"[watchdog] 子会话 {wid}（{dname}，模型 `{model_name}`）本轮因额度用尽/限流失败中止（立即告警）：\n"
+                                                f"报错：「{err_text}」\n"
+                                                f"请立即执行 `ao-pool cooldown --model {model_name} --minutes 60 --reason rate_limit` 冷却该模型，"
+                                                f"执行 `ao session kill {wid}` 归档关闭该失败会话（worktree 与历史保留），再用 `ao-pool spawn` 换池内健康模型接力。"
+                                            )
+                                        else:
+                                            msg = (
+                                                f"[watchdog] 子会话 {wid}（{dname}，模型 `{model_name}`）本轮执行失败中止（state={failed['state']}）：\n"
+                                                f"报错：「{err_text}」\n"
+                                                f"请立即排查原因：若无需原会话重试，请执行 `ao session kill {wid}` 关闭该失败会话（worktree 与历史保留）后再重派接力。"
+                                            )
+                                        ok, detail = send_watchdog_alert(parent_id, msg)
+                                        log(
+                                            f"alert turn_failed worker={wid} parent={parent_id} model={model_name} "
+                                            f"rate_limit={failed['is_rate_limit']} ok={ok} {detail[:80]}"
+                                        )
+                                        alerted[fkey] = now
+                                        alerted[idle_key] = now
+                                        entry["seen_working"] = False
+                                continue
+
+                        if stop_elapsed >= idle_grace and idle_key not in alerted:
+                            p_conv = get_parent_conv(parent_id)
+                            if p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"]):
+                                entry["seen_working"] = False
+                                alerted[idle_key] = now
+                            else:
+                                try:
+                                    w_conv = request_ao_json(
+                                        "GET", f"sessions/{urllib.parse.quote(wid, safe='')}/conversation", timeout=10
+                                    )
+                                except Exception:
+                                    w_conv = None
+                                failed = extract_failed_turn(w_conv, entry["turn_ts"])
+                                if failed is not None:
+                                    model_name = str(w.get("model") or "unknown")
+                                    err_text = failed["error"] or extract_worker_last_message_snippet(w_conv)
+                                    msg = (
+                                        f"[watchdog] 子会话 {wid}（{dname}，模型 `{model_name}`）本轮执行失败中止（state={failed['state']}）：\n"
+                                        f"报错：「{err_text}」\n"
+                                        f"请立即排查原因（限流先 `ao-pool cooldown --model {model_name}`）；若不再复用该会话，请执行 `ao session kill {wid}` 关闭后再重派接力。"
+                                    )
+                                    ok, detail = send_watchdog_alert(parent_id, msg)
+                                    log(
+                                        f"alert turn_failed_fallback worker={wid} parent={parent_id} model={model_name} "
+                                        f"rate_limit={failed['is_rate_limit']} ok={ok} {detail[:80]}"
+                                    )
+                                else:
+                                    snippet = extract_worker_last_message_snippet(w_conv)
+                                    msg = (
+                                        f"[watchdog] 子会话 {wid}（{dname}）已停在 {display or status} 超过 {int(stop_elapsed)} 秒，但你还没收到回报（可能干完忘发 ao send，或是在等你回复）。\n"
+                                        f"它最后说的是：「{snippet}」\n"
+                                        f"请确认：干完了就验收并按需 `ao session kill {wid}` 归档退役；如果它在问问题，可直接 `ao send --session {wid}` 回复或转问用户。"
+                                    )
+                                    ok, detail = send_watchdog_alert(parent_id, msg)
+                                    log(f"alert idle_no_report worker={wid} parent={parent_id} ok={ok} {detail[:80]}")
+                                alerted[idle_key] = now
+                                entry["seen_working"] = False
+
+                # Periodic read-only ao.db budget/turn check (every 60s, active working workers & their projects only)
+                if working_workers and (now - last_budget_check_ts >= WATCHDOG_BUDGET_POLL_SEC):
+                    last_budget_check_ts = now
+                    active_worker_projs = sorted({
+                        str(tracked[wid]["project"])
+                        for wid in working_workers
+                        if wid in tracked and tracked[wid].get("project")
+                    })
+                    try:
+                        w_budget, p_budget = query_active_budget_metrics(working_workers, active_worker_projs)
+                    except Exception as e:
+                        log(f"warn: budget query failed ({e})")
+                        w_budget, p_budget = {}, {}
+
+                    for wid in working_workers:
+                        m = w_budget.get(wid)
+                        if not m:
+                            continue
+                        lvl, reasons = classify_budget_breach(m, WATCHDOG_WORKER_BUDGET_L1, WATCHDOG_WORKER_BUDGET_L2)
+                        if not lvl:
+                            continue
+                        bkey = f"budget:worker:{wid}:{lvl}"
+                        if bkey in alerted:
+                            continue
+                        parent_id = str((tracked.get(wid) or {}).get("parent") or "")
+                        if not parent_id:
+                            continue
+                        hint = (
+                            f"已触发高危预算红线，请立即执行 `ao session kill {wid}` 关闭止血（worktree 与历史保留），必要时先请用户确认后再开干净新会话接力。"
+                            if lvl == "L2"
+                            else f"单会话上下文已偏大，请本轮收口后执行 `ao session kill {wid}` 归档退役，换干净新会话继续，严禁老 Worker 无限续命。"
+                        )
+                        msg = (
+                            f"[watchdog] 预算/轮次{lvl}告警：子会话 {wid} 累计超标（{', '.join(reasons)}，Watchdog 保持只读未打断）。\n"
+                            f"{hint}"
+                        )
+                        ok, detail = send_watchdog_alert(parent_id, msg)
+                        log(f"alert budget_worker lvl={lvl} worker={wid} parent={parent_id} reasons={','.join(reasons)} ok={ok} {detail[:80]}")
+                        alerted[bkey] = now
+                        if lvl == "L2":
+                            alerted[f"budget:worker:{wid}:L1"] = now
+
+                    today_tag = time.strftime("%Y-%m-%d")
+                    for pid_proj, pm in p_budget.items():
+                        lvl, reasons = classify_budget_breach(pm, WATCHDOG_PROJECT_24H_L1, WATCHDOG_PROJECT_24H_L2)
+                        if not lvl:
+                            continue
+                        pkey = f"budget:project:{pid_proj}:{today_tag}:{lvl}"
+                        if pkey in alerted:
+                            continue
+                        orch_id = orchs_by_proj.get(pid_proj, "")
+                        if not orch_id:
+                            continue
+                        hint = (
+                            "已触及 24h 高危预算线，请立刻排查在跑子会话是否陷入死循环或偏离主线；对异常/失控子会话立即执行 `ao session kill <wid>` 止血，并向用户汇报确认是否继续投入。"
+                            if lvl == "L2"
+                            else "24h 消耗已超预警线，请核对当前波次是否收敛在主线目标内，及时 `ao session kill <wid>` 关闭无用或超长空转会话。"
+                        )
+                        msg = (
+                            f"[watchdog] 项目24h消耗{lvl}告警：项目 {pid_proj} 近 24 小时累计超标（{', '.join(reasons)}）。\n"
+                            f"{hint}"
+                        )
+                        ok, detail = send_watchdog_alert(orch_id, msg)
+                        log(f"alert budget_project lvl={lvl} project={pid_proj} parent={orch_id} reasons={','.join(reasons)} ok={ok} {detail[:80]}")
+                        alerted[pkey] = now
+                        if lvl == "L2":
+                            alerted[f"budget:project:{pid_proj}:{today_tag}:L1"] = now
+
+                # Prune terminated/vanished workers from memory and old alerts (> 7 days)
+                for stale_id in list(tracked.keys()):
+                    if stale_id not in live_worker_ids:
+                        tracked.pop(stale_id, None)
+                cutoff = now - 7 * 86400.0
+                alerted = {k: v for k, v in alerted.items() if v >= cutoff}
+
+            write_json_atomic(GLOBAL_WATCHDOG_STATE_PATH, {
+                "mode": "global-daemon",
+                "pid": os.getpid(),
+                "startedAt": daemon_start_ts,
+                "lastCheckAt": now,
+                "activeProjects": active_projects,
+                "workingWorkers": working_workers,
+                "trackedCount": len(tracked),
+                "alertedTotal": len(alerted),
+                "alerted": alerted,
+            })
+
+            slept = 0.0
+            while slept < poll_sec and not stop_requested:
+                time.sleep(min(1.0, poll_sec - slept))
+                slept += min(1.0, poll_sec - slept)
+
+        log("exit: stopped by signal")
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            lock_f.close()
+        except Exception:
+            pass
+
+
+def worker_progress_stats(worker_conv: dict[str, Any]) -> tuple[int, int, float | None]:
+    asst_count = 0
+    act_count = 0
+    latest_ts: float | None = None
+    for msg in worker_conv.get("messages", []) or []:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            asst_count += 1
+            ts = parse_iso_ts(msg.get("createdAt"))
+            if ts is not None and (latest_ts is None or ts > latest_ts):
+                latest_ts = ts
+    for act in worker_conv.get("activities", []) or []:
+        if not isinstance(act, dict):
+            continue
+        if act.get("activityKind") != "system":
+            act_count += 1
+        ts = parse_iso_ts(act.get("createdAt"))
+        if ts is not None and (latest_ts is None or ts > latest_ts):
+            latest_ts = ts
+    return asst_count, act_count, latest_ts
+
+
+def evaluate_watchdog_tick(
+    *,
+    now: float,
+    spawn_ts: float,
+    last_active_ts: float,
+    stopped_since_ts: float | None,
+    cold_start_alerted: bool,
+    stall_alerted: bool,
+    parent_reported: bool,
+    worker_missing: bool,
+    worker_status: str,
+    worker_terminated: bool,
+    assistant_count: int,
+    activity_count: int,
+    cold_start_minutes: float,
+    stall_minutes: float,
+    idle_grace_seconds: float,
+    max_hours: float,
+) -> tuple[str, float | None]:
+    """Pure state transition for a single watchdog tick. Never interrupts/kills workers."""
+    if parent_reported:
+        return "exit_reported", stopped_since_ts
+    if worker_missing:
+        return "exit_missing", stopped_since_ts
+    if now - spawn_ts >= max_hours * 3600.0:
+        return "exit_max_lifetime", stopped_since_ts
+
+    is_stopped = worker_terminated or (worker_status.lower() in STOPPED_SESSION_STATUSES)
+    if is_stopped:
+        new_stopped = stopped_since_ts if stopped_since_ts is not None else now
+        if now - new_stopped >= idle_grace_seconds:
+            return "alert_idle_no_report", new_stopped
+        return "continue", new_stopped
+
+    # Worker is actively running -> reset stopped timer and evaluate liveness only.
+    if not cold_start_alerted and assistant_count == 0 and activity_count == 0:
+        if now - spawn_ts >= cold_start_minutes * 60.0:
+            return "alert_cold_start", None
+    if not stall_alerted and (assistant_count > 0 or activity_count > 0):
+        if now - last_active_ts >= stall_minutes * 60.0:
+            return "alert_stall", None
+    return "continue", None
+
+
+def send_watchdog_alert(parent_id: str, message: str) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [AO_BIN, "send", "--session", parent_id, "--message", message],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            return True, proc.stdout.strip()
+        return False, (proc.stderr or proc.stdout).strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def spawn_detached_watchdog(
+    worker_id: str,
+    parent_id: str,
+    *,
+    cold_start_minutes: float = WATCHDOG_DEFAULT_COLD_START_MIN,
+    stall_minutes: float = WATCHDOG_DEFAULT_STALL_MIN,
+    idle_grace_seconds: float = WATCHDOG_DEFAULT_IDLE_GRACE_SEC,
+    poll_seconds: float = WATCHDOG_DEFAULT_POLL_SEC,
+    max_hours: float = WATCHDOG_DEFAULT_MAX_HOURS,
+) -> dict[str, Any]:
+    if not worker_id or not parent_id:
+        return {"enabled": False, "reason": "missing_worker_or_parent"}
+    if worker_id == parent_id:
+        return {"enabled": False, "reason": "worker_equals_parent"}
+
+    DEFAULT_WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
+    state_path = DEFAULT_WATCHDOG_DIR / f"{worker_id}.json"
+    log_path = DEFAULT_WATCHDOG_DIR / f"{worker_id}.log"
+
+    # Terminate stale/existing watchdog for the same worker to avoid duplicates.
+    if state_path.is_file():
+        try:
+            old = json.loads(state_path.read_text(encoding="utf-8"))
+            old_pid = int(old.get("pid", 0))
+            if pid_alive(old_pid):
+                os.kill(old_pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+    cmd = [
+        sys.executable,
+        str(SCRIPT_REAL),
+        "_watch",
+        "--worker", worker_id,
+        "--parent", parent_id,
+        "--cold-start-minutes", str(cold_start_minutes),
+        "--stall-minutes", str(stall_minutes),
+        "--idle-grace-seconds", str(idle_grace_seconds),
+        "--poll-seconds", str(poll_seconds),
+        "--max-hours", str(max_hours),
+    ]
+    with open(log_path, "a", encoding="utf-8") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=logf,
+            start_new_session=True,
+            close_fds=True,
+        )
+    return {
+        "enabled": True,
+        "pid": proc.pid,
+        "worker": worker_id,
+        "parent": parent_id,
+        "coldStartMinutes": cold_start_minutes,
+        "stallMinutes": stall_minutes,
+        "idleGraceSeconds": idle_grace_seconds,
+        "stateFile": str(state_path),
+        "logFile": str(log_path),
+    }
+
+
+def cmd__watch(args: argparse.Namespace) -> int:
+    worker_id = args.worker
+    parent_id = args.parent
+    state_path = DEFAULT_WATCHDOG_DIR / f"{worker_id}.json"
+    spawn_ts = time.time()
+    last_active_ts = spawn_ts
+    stopped_since_ts: float | None = None
+    cold_start_alerted = False
+    stall_alerted = False
+    alerts_sent: list[str] = []
+    stop_requested = False
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    def log(msg: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{ts}] watchdog worker={worker_id} parent={parent_id} {msg}", flush=True)
+
+    def save_state(status: str, last_worker_status: str = "", last_event_iso: str = "") -> None:
+        write_json_atomic(state_path, {
+            "worker": worker_id,
+            "parent": parent_id,
+            "pid": os.getpid(),
+            "state": status,
+            "startedAt": spawn_ts,
+            "lastCheckAt": time.time(),
+            "lastActiveAt": last_active_ts,
+            "lastWorkerStatus": last_worker_status,
+            "lastEventAt": last_event_iso,
+            "coldStartMinutes": args.cold_start_minutes,
+            "stallMinutes": args.stall_minutes,
+            "idleGraceSeconds": args.idle_grace_seconds,
+            "alertsSent": alerts_sent,
+        })
+
+    log(
+        f"started pid={os.getpid()} cold_start={args.cold_start_minutes}m "
+        f"stall={args.stall_minutes}m idle_grace={args.idle_grace_seconds}s"
+    )
+    save_state("watching")
+
+    try:
+        while not stop_requested:
+            now = time.time()
+            parent_reported = False
+            worker_missing = False
+            worker_status = ""
+            worker_terminated = False
+            last_event_iso = ""
+            assistant_count = 0
+            activity_count = 0
+
+            try:
+                p_conv = request_ao_json(
+                    "GET", f"sessions/{urllib.parse.quote(parent_id, safe='')}/conversation", timeout=15
+                )
+                parent_reported = parent_has_worker_report(p_conv, worker_id, spawn_ts)
+            except Exception as e:
+                log(f"warn: parent poll failed: {e}")
+
+            if not parent_reported:
+                try:
+                    w_resp = request_ao_json(
+                        "GET", f"sessions/{urllib.parse.quote(worker_id, safe='')}", timeout=15
+                    )
+                    w_sess = w_resp.get("session", {}) if isinstance(w_resp, dict) else {}
+                    worker_status = str(w_sess.get("status") or "")
+                    worker_terminated = bool(w_sess.get("isTerminated"))
+                    last_event_iso = str(w_sess.get("lastEventAt") or "")
+                    evt_ts = parse_iso_ts(last_event_iso)
+                    if evt_ts is not None and evt_ts > last_active_ts:
+                        last_active_ts = evt_ts
+
+                    w_conv = request_ao_json(
+                        "GET", f"sessions/{urllib.parse.quote(worker_id, safe='')}/conversation", timeout=15
+                    )
+                    assistant_count, activity_count, conv_ts = worker_progress_stats(w_conv)
+                    if conv_ts is not None and conv_ts > last_active_ts:
+                        last_active_ts = conv_ts
+                except urllib.error.HTTPError as e:
+                    if e.code == 404:
+                        worker_missing = True
+                    else:
+                        log(f"warn: worker poll HTTP {e.code}")
+                except Exception as e:
+                    log(f"warn: worker poll failed: {e}")
+
+            action, stopped_since_ts = evaluate_watchdog_tick(
+                now=now,
+                spawn_ts=spawn_ts,
+                last_active_ts=last_active_ts,
+                stopped_since_ts=stopped_since_ts,
+                cold_start_alerted=cold_start_alerted,
+                stall_alerted=stall_alerted,
+                parent_reported=parent_reported,
+                worker_missing=worker_missing,
+                worker_status=worker_status,
+                worker_terminated=worker_terminated,
+                assistant_count=assistant_count,
+                activity_count=activity_count,
+                cold_start_minutes=args.cold_start_minutes,
+                stall_minutes=args.stall_minutes,
+                idle_grace_seconds=args.idle_grace_seconds,
+                max_hours=args.max_hours,
+            )
+
+            if action == "exit_reported":
+                log("exit: parent already received worker report")
+                return 0
+            if action == "exit_missing":
+                log("exit: worker session no longer exists")
+                return 0
+            if action == "exit_max_lifetime":
+                log("exit: reached max watchdog lifetime")
+                return 0
+            if action == "alert_cold_start":
+                msg = (
+                    f"[watchdog] 子会话 {worker_id} 启动已满 {args.cold_start_minutes:g} 分钟且尚无任何 assistant 输出/活动，"
+                    f"疑似 0-turn 冷启动卡死（Watchdog 保持只读未打断）。\n"
+                    f"请立即核查；若确认卡死，请执行 `ao session kill {worker_id}` 归档关闭该异常会话，再重新 `ao-pool spawn` 接力。"
+                )
+                ok, detail = send_watchdog_alert(parent_id, msg)
+                log(f"alert_cold_start ok={ok} detail={detail}")
+                cold_start_alerted = True
+                alerts_sent.append("cold_start")
+            elif action == "alert_stall":
+                msg = (
+                    f"[watchdog] 子会话 {worker_id} 仍为 {worker_status or 'working'}，"
+                    f"但已连续 {args.stall_minutes:g} 分钟无新事件推进（lastEventAt={last_event_iso or 'unknown'}，Watchdog 保持只读未打断）。\n"
+                    f"请巡检确认是在长算还是僵死：若确认僵死，请执行 `ao session kill {worker_id}` 关闭该会话后再重派。"
+                )
+                ok, detail = send_watchdog_alert(parent_id, msg)
+                log(f"alert_stall ok={ok} detail={detail}")
+                stall_alerted = True
+                alerts_sent.append("stall")
+            elif action == "alert_idle_no_report":
+                # Final re-check to avoid racing with an arriving ao send.
+                try:
+                    p_conv2 = request_ao_json(
+                        "GET", f"sessions/{urllib.parse.quote(parent_id, safe='')}/conversation", timeout=10
+                    )
+                    if parent_has_worker_report(p_conv2, worker_id, spawn_ts):
+                        log("exit: parent received report during final grace check")
+                        return 0
+                except Exception:
+                    pass
+                try:
+                    w_conv2 = request_ao_json(
+                        "GET", f"sessions/{urllib.parse.quote(worker_id, safe='')}/conversation", timeout=10
+                    )
+                except Exception:
+                    w_conv2 = None
+                snippet = extract_worker_last_message_snippet(w_conv2)
+                msg = (
+                    f"[watchdog] 子会话 {worker_id} 已停止（status={worker_status or 'stopped'}）"
+                    f"超过 {int(args.idle_grace_seconds)} 秒但主控未收到回报。\n"
+                    f"它最后说的是：「{snippet}」\n"
+                    f"请确认：干完了就验收并按需 `ao session kill {worker_id}` 归档退役；如果它在问问题，可直接 `ao send --session {worker_id}` 回复或转问用户。"
+                )
+                ok, detail = send_watchdog_alert(parent_id, msg)
+                log(f"alert_idle_no_report ok={ok} detail={detail}")
+                alerts_sent.append("idle_no_report")
+                return 0
+
+            save_state("watching", worker_status, last_event_iso)
+            # Sleep in small chunks so SIGTERM exits promptly.
+            slept = 0.0
+            while slept < args.poll_seconds and not stop_requested:
+                step = min(1.0, args.poll_seconds - slept)
+                time.sleep(step)
+                slept += step
+        log("exit: stopped by signal")
+        return 0
+    finally:
+        try:
+            if state_path.is_file():
+                cur = json.loads(state_path.read_text(encoding="utf-8"))
+                if int(cur.get("pid", 0)) == os.getpid():
+                    state_path.unlink()
+        except Exception:
+            pass
+
+
+def cmd_watchdog(args: argparse.Namespace) -> int:
+    subcmd = args.wd_cmd
+    DEFAULT_WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
+    if subcmd == "daemon":
+        action = getattr(args, "daemon_action", "status")
+        if action == "status":
+            st = global_watchdog_status()
+            if getattr(args, "json", False):
+                print(json.dumps(st, indent=2, ensure_ascii=False))
+            else:
+                state_txt = f"RUNNING pid={st['pid']}" if st["running"] else "STOPPED"
+                ld_txt = "loaded" if st["launchdLoaded"] else ("installed" if st["launchdInstalled"] else "not-installed")
+                age = int(time.time() - float(st["lastCheckAt"])) if st.get("lastCheckAt") else -1
+                print(f"Global Watchdog: {state_txt} | launchd={ld_txt} | last_check={age}s ago")
+                print(f"  projects({len(st['activeProjects'])}): {', '.join(st['activeProjects']) or '-'}")
+                print(f"  working({len(st['workingWorkers'])}): {', '.join(st['workingWorkers']) or '-'}")
+                print(f"  tracked={st['trackedCount']} alerted_history={st['alertedTotal']} log={st['logFile']}")
+            return 0
+        if action == "start":
+            info = ensure_global_watchdog_running(
+                cold_start_minutes=args.cold_start_minutes,
+                stall_minutes=args.stall_minutes,
+                idle_grace_seconds=args.idle_grace_seconds,
+                waiting_grace_seconds=args.waiting_grace_seconds,
+                poll_seconds=args.poll_seconds,
+            )
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+            return 0
+        if action == "stop":
+            st = global_watchdog_status()
+            stopped_pid = None
+            if st["running"] and st["pid"]:
+                try:
+                    os.kill(int(st["pid"]), signal.SIGTERM)
+                    stopped_pid = st["pid"]
+                except Exception:
+                    pass
+            print(json.dumps({"stopped": bool(stopped_pid), "pid": stopped_pid, "launchdLoaded": st["launchdLoaded"]}, ensure_ascii=False))
+            return 0
+        if action == "install-launchd":
+            res = install_watchdog_launchd()
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        if action == "uninstall-launchd":
+            res = uninstall_watchdog_launchd()
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        print(f"Error: unknown daemon action: {action}", file=sys.stderr)
+        return 2
+
+    if subcmd == "ls":
+        gstat = global_watchdog_status()
+        rows: list[dict[str, Any]] = []
+        for fp in sorted(DEFAULT_WATCHDOG_DIR.glob("*.json")):
+            if fp.name == "_global.json":
+                continue
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8"))
+                pid = int(rec.get("pid", 0))
+                if not pid_alive(pid):
+                    fp.unlink(missing_ok=True)
+                    continue
+                rows.append(rec)
+            except Exception:
+                continue
+        if args.json:
+            print(json.dumps({"global": gstat, "watchdogs": rows}, indent=2, ensure_ascii=False))
+        else:
+            gstate = f"RUNNING pid={gstat['pid']} launchd={'yes' if gstat['launchdLoaded'] else 'no'}" if gstat["running"] else "STOPPED"
+            print(f"[global-daemon] {gstate} | projects={len(gstat['activeProjects'])} working={len(gstat['workingWorkers'])} tracked={gstat['trackedCount']}")
+            if rows:
+                print("[per-worker legacy]")
+                for r in rows:
+                    age = int(time.time() - float(r.get("startedAt", time.time())))
+                    print(
+                        f"  - worker={r.get('worker')} parent={r.get('parent')} pid={r.get('pid')} "
+                        f"worker_status={r.get('lastWorkerStatus') or '-'} age={age}s alerts={r.get('alertsSent', [])}"
+                    )
+        return 0
+
+    if subcmd == "stop":
+        targets = (
+            [fp for fp in DEFAULT_WATCHDOG_DIR.glob("*.json") if fp.name != "_global.json"]
+            if args.all
+            else [DEFAULT_WATCHDOG_DIR / f"{args.worker}.json"]
+        )
+        stopped: list[str] = []
+        for fp in targets:
+            if not fp.is_file():
+                continue
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8"))
+                pid = int(rec.get("pid", 0))
+                if pid_alive(pid):
+                    os.kill(pid, signal.SIGTERM)
+                fp.unlink(missing_ok=True)
+                stopped.append(str(rec.get("worker") or fp.stem))
+            except Exception:
+                pass
+        print(json.dumps({"stopped": stopped}, ensure_ascii=False))
+        return 0
+
+    if subcmd == "start":
+        parent = resolve_parent_orchestrator(args.project or "", args.parent or os.environ.get("AO_SESSION_ID", ""))
+        if not parent:
+            print("Error: --parent is required (or pass --project / set AO_SESSION_ID)", file=sys.stderr)
+            return 2
+        info = spawn_detached_watchdog(
+            args.worker,
+            parent,
+            cold_start_minutes=args.cold_start_minutes,
+            stall_minutes=args.stall_minutes,
+            idle_grace_seconds=args.idle_grace_seconds,
+        )
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Error: unknown watchdog subcommand: {subcmd}", file=sys.stderr)
+    return 2
+
+
+def cmd_cooldown(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.minutes) or args.minutes <= 0:
+        print("Error: --minutes must be a finite number > 0", file=sys.stderr)
+        return 2
+    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+    until = time.time() + args.minutes * 60
+    reason = fp.redact_error(args.reason)  # 写入与公开出口统一安全投影（清洗 ≥16hex 与 Cookie 形态）
+    cooldowns[args.model] = {"until": until, "reason": reason, "minutes": args.minutes}
+    save_cooldowns(DEFAULT_COOLDOWN_PATH, cooldowns)
+    print(json.dumps({"model": args.model, "cooldown_minutes": args.minutes, "reason": reason, "state_file": str(DEFAULT_COOLDOWN_PATH)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_clear_cooldown(args: argparse.Namespace) -> int:
+    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+    if args.all:
+        cooldowns = {}
+    elif args.model:
+        cooldowns.pop(args.model, None)
+    else:
+        print("Error: specify --model <id> or --all", file=sys.stderr)
+        return 2
+    save_cooldowns(DEFAULT_COOLDOWN_PATH, cooldowns)
+    print(json.dumps({"cleared": "all" if args.all else args.model, "remaining": list(cooldowns.keys())}, ensure_ascii=False))
+    return 0
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "quota_cmd", None)
+    if subcmd == "set":
+        pct = float(args.percent)
+        if not math.isfinite(pct) or pct < 0 or pct > 100:
+            print("Error: percent must be between 0 and 100", file=sys.stderr)
+            return 2
+        if args.provider not in QUOTA_PROVIDERS:
+            print(f"Error: unknown provider '{fp.redact_error(args.provider)}'", file=sys.stderr)
+            return 2
+        hours = float(args.hours)
+        cur, _exec, _sig = _read_current()  # 身份读取在锁外
+        cur_fp = cur.get(args.provider)
+        now = time.time()
+        if cur_fp:
+            bound = True
+            until = now + hours * 3600.0 if hours > 0 else 0.0
+            monitor_fp = None
+        else:
+            bound = False
+            if not (0 < hours <= 24):
+                print("Error: 未绑定身份时 --hours 必须在 (0, 24]", file=sys.stderr)
+                return 2
+            until = now + hours * 3600.0
+            monitor_fp = fp.monitor_fingerprint(fp.PROVIDER_MONITOR[args.provider]) if args.provider in fp.PROVIDER_MONITOR else None
+        entry = {"remaining_pct": round(pct, 1), "set_at": now, "until": until,
+                 "account_fp": cur_fp, "monitor_fp": monitor_fp, "bound": bound, "state": "active", "reason": None}
+
+        def mutate(overrides):
+            overrides[args.provider] = entry  # 仅写目标渠道
+            return (0, {"provider": args.provider, "remaining_pct": round(pct, 1), "hours": hours, "bound": bound,
+                        "account_fp8": cur_fp[:8] if cur_fp else None, "file": str(DEFAULT_QUOTA_OVERRIDES_V2_PATH)})
+
+        rc, out = _overrides_transaction(mutate)
+        print(json.dumps(out, ensure_ascii=False))
+        return rc
+    if subcmd == "clear":
+        if not args.all and not args.provider:
+            print("Error: specify provider or --all", file=sys.stderr)
+            return 2
+        if not args.all and args.provider not in QUOTA_PROVIDERS:
+            print("error: unknown provider", file=sys.stderr)  # 固定文案，绝不回显未识别实参
+            return 2
+
+        def mutate(overrides):
+            if args.all:
+                overrides.clear()
+            else:
+                overrides.pop(args.provider, None)
+            return (0, {"cleared": "all" if args.all else args.provider, "remaining_overrides": list(overrides.keys())})
+
+        rc, out = _overrides_transaction(mutate)
+        print(json.dumps(out, ensure_ascii=False))
+        return rc
+    if subcmd == "fingerprint":
+        cache = _read_v2_cache_readonly()  # 只读诊断：不建/不改缓存
+        rows = []
+        for prov in QUOTA_PROVIDERS:
+            iid = fp.PROVIDER_IDENTITY[prov]
+            f = fp.identity(iid, salt_mode="read_only")
+            rec = cache["providers"].get(prov)
+            cached_fp = rec.get("account_fp") if rec else None
+            cur_fp = f.fp_full
+            rows.append({
+                "provider": prov,
+                "current_fp8": cur_fp[:8] if cur_fp else None,
+                "cached_fp8": cached_fp[:8] if cached_fp else None,
+                "fp_match": (cur_fp == cached_fp) if (cur_fp and cached_fp) else None,
+                "fp_status": f.status,
+                "identity_source": rec.get("identity_source") if rec else f.source,
+            })
+        print(json.dumps({"salt_mode": "read_only", "providers": rows}, indent=2, ensure_ascii=False))
+        return 0
+    if subcmd == "override":
+        action = getattr(args, "override_cmd", None)
+        prov = getattr(args, "provider", None)
+        if action == "suspend":
+            raw_reason = getattr(args, "reason", None) or "manual"
+            reason = raw_reason if raw_reason in OVERRIDE_REASON_ENUM else "manual"  # 受控枚举，杜绝自由文本携密
+
+            def mutate(overrides):
+                if prov not in overrides:
+                    return (1, {"error": "no override for provider"})
+                overrides[prov]["state"] = "suspended"
+                overrides[prov]["reason"] = reason
+                return (0, {"provider": prov, "state": "suspended", "reason": reason})
+
+            rc, out = _overrides_transaction(mutate)
+            print(json.dumps(out, ensure_ascii=False), file=sys.stderr if rc else sys.stdout)
+            return rc
+        if action == "confirm":
+            # 先取待确认条目版本快照（锁外），再读当前身份；锁内 CAS 比较该版本，
+            # 快照之后任何并发 set 替换都会被拒写
+            snap = _load_overrides_v2().get(prov)
+            snap_ver = (snap.get("set_at"), snap.get("remaining_pct"), snap.get("account_fp"), snap.get("until")) if snap else None
+            cur, _exec, _sig = _read_current()  # 身份网络调用留在文件锁外
+            cur_fp = cur.get(prov)
+            now = time.time()
+            monitor_fp = fp.monitor_fingerprint(fp.PROVIDER_MONITOR[prov]) if (not cur_fp and prov in fp.PROVIDER_MONITOR) else None
+
+            def mutate(overrides):
+                if prov not in overrides:
+                    return (1, {"error": "no override for provider"})
+                entry = overrides[prov]
+                cur_ver = (entry.get("set_at"), entry.get("remaining_pct"), entry.get("account_fp"), entry.get("until"))
+                if snap_ver is None or cur_ver != snap_ver:
+                    return (1, {"error": "override changed concurrently, re-run confirm"})  # 放弃旧确认
+                if cur_fp:
+                    entry.update({"bound": True, "account_fp": cur_fp, "monitor_fp": None, "state": "active", "reason": None, "set_at": now})
+                else:
+                    until = float(entry.get("until", 0) or 0)
+                    remaining_h = (until - now) / 3600.0 if until else 0.0
+                    if not (0 < remaining_h <= 24):
+                        return (2, {"error": "当前身份不可证，未绑定校准有效期必须在 (0,24] 小时，请重新 quota set"})
+                    entry.update({"bound": False, "account_fp": None, "monitor_fp": monitor_fp, "state": "active", "reason": None, "set_at": now})
+                return (0, {"provider": prov, "state": "active", "bound": entry["bound"],
+                            "account_fp8": cur_fp[:8] if cur_fp else None})
+
+            rc, out = _overrides_transaction(mutate)
+            print(json.dumps(out, ensure_ascii=False), file=sys.stderr if rc else sys.stdout)
+            return rc
+        print("Error: override requires suspend|confirm", file=sys.stderr)
+        return 2
+
+    providers = getattr(args, "provider_filter", None)
+    if providers:
+        for p in providers:
+            if p not in QUOTA_PROVIDERS:
+                print(f"Error: unknown provider '{fp.redact_error(p)}'", file=sys.stderr)
+                return 2
+    quotas = load_quotas(
+        force_refresh=bool(getattr(args, "refresh", False)),
+        refresh_fast=True,
+        refresh_agy=not bool(getattr(args, "no_agy", False)),
+        providers=providers,
+    )
+    ordered = sorted(
+        quotas.values(),
+        key=lambda x: (x.get("remaining_pct") is not None, float(x.get("remaining_pct") or -1.0)),
+        reverse=True,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps({"providers": ordered, "cache_file": str(DEFAULT_QUOTA_CACHE_V2_PATH), "low_threshold_pct": QUOTA_LOW_THRESHOLD_PCT, "tie_band_pct": QUOTA_TIE_BAND_PCT}, indent=2, ensure_ascii=False))
+        return 0
+
+    now = time.time()
+    print(f"{'PROVIDER':<13} {'ROUTE%':>8}  {'RESET(+08)':<12} {'STATUS':<15} {'AGE':>6}  STATE")
+    print("-" * 86)
+    for rec in ordered:
+        prov = str(rec.get("provider", "-"))
+        pct = rec.get("remaining_pct")
+        pct_s = f"{pct:6.1f}%" if pct is not None else "     -"
+        reset = str(rec.get("reset_local") or "-")
+        st = str(rec.get("status") or "-")
+        age = int(max(0, now - float(rec.get("fetched_at", now) or now)))
+        qstate = str(rec.get("quota_state") or "-")
+        print(f"{prov:<13} {pct_s:>8}  {reset:<12} {st:<15} {age:>5}s  {qstate}")
+    s1, _ = fp.agy_probes_passed()
+    if (not s1) and any(
+        rec.get("provider") in AGY_PROVIDERS and rec.get("quota_state") == "unverified"
+        for rec in ordered
+    ):
+        if not fp.probes_path().is_file():
+            print("\n提示: agy 身份探针未初始化，运行 ao-quota-bridge probe-agy 自动检测")
+        else:
+            print("\n提示: agy 身份探针未通过，运行 ao-quota-bridge probe-agy --force 重新检测")
+    return 0
+
+
+def dashboard_quotas():
+    """Dashboard reads the daemon only. Never initialize account caches or probe providers."""
+    raw = _read_json_dict(_daemon_snapshot_v2_path()) or {}
+    ids = {"kimi":"kimi-code", "alibabatokenplan":"bailian", "workbuddy":"codebuddy"}
+    out = {}
+    for row in raw.get("channels", []):
+        if not isinstance(row, dict) or row.get("status") not in ("ok", "stale"):
+            continue
+        values = [g["remaining_pct"] for g in row.get("gauges", []) if isinstance(g,dict)
+                  and type(g.get("remaining_pct")) in (int,float) and 0 <= g["remaining_pct"] <= 100]
+        if not values:
+            continue
+        key = row.get("id")
+        out[ids.get(key,key)] = {"remaining_pct": min(values),
+                                 "quota_state": "measured" if row["status"] == "ok" else "stale",
+                                 "routing_effect": "normal"}
+    return out
+
+
+def cmd_rotation(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "rot_cmd", None)
+    if subcmd == "reset":
+        DEFAULT_ROTATION_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(DEFAULT_ROTATION_LOCK_PATH, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                state = _load_rotation_state()
+                target_role = getattr(args, "role", None)
+                if target_role:
+                    state.setdefault("roles", {}).pop(target_role, None)
+                else:
+                    state = {"version": 1, "roles": {}}
+                write_json_atomic(DEFAULT_ROTATION_PATH, state)
+                print(json.dumps({"reset": target_role or "all", "file": str(DEFAULT_ROTATION_PATH)}, ensure_ascii=False))
+                return 0
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+    pools_path = resolve_pools_path(getattr(args, "pools", None))
+    pools = load_pools(pools_path)
+    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+    use_quota = not getattr(args, "no_quota", False)
+    cache_only = bool(getattr(args, "cache_only", False))
+    if getattr(args, "dashboard", False):
+        quotas = dashboard_quotas()
+    else:
+        quotas = load_quotas(refresh_fast=True, refresh_agy=False, cache_only=cache_only) if use_quota else {}
+    window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
+    steps = max(1, min(30, int(getattr(args, "steps", 8) or 8)))
+    raw_state = _load_rotation_state()
+    active_counts = _fetch_active_ao_counts()
+    now = time.time()
+    window_sec = max(60.0, window_min * 60.0)
+
+    roles = [args.role] if getattr(args, "role", None) else list(pools.keys())
+    out: dict[str, Any] = {
+        "formula": "score = weight + pacing_delta - used_in_window - active_running",
+        "window_minutes": window_min,
+        "state_file": str(DEFAULT_ROTATION_PATH),
+        "roles": {},
+    }
+
+    for r in roles:
+        if r not in pools:
+            print(f"Error: unknown role '{fp.redact_error(r)}'", file=sys.stderr)
+            return 2
+        sim_state = json.loads(json.dumps(raw_state))
+        rstate = sim_state.setdefault("roles", {}).setdefault(r, {})
+        rstate["events"] = _prune_role_events(rstate, now, window_sec)
+
+        # Snapshot current scores
+        used_now: dict[str, int] = {}
+        for ev in rstate["events"]:
+            m = str(ev["model"])
+            used_now[m] = used_now.get(m, 0) + 1
+        snap = []
+        for e in pools[r]:
+            if not e.get("enabled", True):
+                continue
+            m = e["model"]
+            prov = quota_provider_for_entry(e)
+            qview = quotas.get(prov) or {}
+            qpct = qview.get("remaining_pct") if use_quota else None
+            cd = m in cooldowns
+            blocked = use_quota and qview.get("routing_effect") == "blocked"
+            low_q = (qpct is not None and float(qpct) <= QUOTA_LOW_THRESHOLD_PCT)
+            w = float(e.get("weight", 1))
+            u = used_now.get(m, 0)
+            a = active_counts.get(m, 0)
+            pacing = compute_pacing(qview, now=now) if (use_quota and qview) else _neutral_pacing()
+            _, boost_meta = apply_surplus_boost(e, qview, r, now=now) if (use_quota and qview) else (dict(e), None)
+            boost_preview = _boost_preview_tag(prov, e, boost_meta)
+            raw_effort = e.get("effort")
+            effort_val = raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
+            raw_channel = e.get("channel")
+            channel_val = raw_channel.strip() if isinstance(raw_channel, str) and raw_channel.strip() else None
+            snap.append({
+                "model": m,
+                "provider": prov,
+                "channel": channel_val,
+                "effort": effort_val,
+                "fast": bool(e.get("fast", False)),
+                "weight": w,
+                "used": u,
+                "active": a,
+                "score": round(w + pacing["score_delta"] - u - a, 2),
+                "quota_pct": qpct,
+                "quota_state": qview.get("quota_state") if use_quota else None,
+                "routing_effect": qview.get("routing_effect") if use_quota else None,
+                "eligible": (not cd) and (not blocked) and (not low_q),
+                "skip_reason": "cooldown" if cd else ("auth_blocked" if blocked else ("low_quota" if low_q else None)),
+                "pacing": {
+                    "state": pacing["state"],
+                    "surplus_pct": pacing["surplus_pct"],
+                    "days_left": pacing["days_left"],
+                    "score_delta": pacing["score_delta"],
+                    "boost_preview": boost_preview,
+                },
+                "_pace_label": pacing["label"],
+            })
+
+        # Simulate next N picks without mutating disk state
+        preview: list[dict[str, Any]] = []
+        for step_i in range(1, steps + 1):
+            try:
+                chosen, _, _, _, meta = _select_candidate_unlocked(
+                    pools, r, set(), set(), cooldowns,
+                    quotas=quotas, use_quota=use_quota, use_rotation=True,
+                    window_minutes=window_min, rotation_state=sim_state,
+                    active_counts=active_counts, now=now,
+                )
+            except RuntimeError:
+                break
+            preview.append({
+                "step": step_i,
+                "model": chosen["model"],
+                "provider": quota_provider_for_entry(chosen),
+                "score": meta.get("chosen_score"),
+                "used_before": meta.get("chosen_used_in_window"),
+                "quota_pct": meta.get("chosen_remaining_pct"),
+                "quota_state": (quotas.get(quota_provider_for_entry(chosen)) or {}).get("quota_state"),
+                "routing_effect": (quotas.get(quota_provider_for_entry(chosen)) or {}).get("routing_effect"),
+                "tie_band_size": len(meta.get("tier_top_band") or []),
+            })
+            rot_model = str(meta.get("base_model") or chosen["model"])
+            rstate["events"].append({
+                "ts": round(now, 3),
+                "model": rot_model,
+                "provider": quota_provider_for_entry(chosen),
+            })
+            rstate["last_model"] = rot_model
+
+        out["roles"][r] = {"current": [{k: v for k, v in item.items() if k != "_pace_label"} for item in snap], "next_picks": preview, "_snap_with_labels": snap}
+
+    if getattr(args, "json", False):
+        clean_out = {
+            **out,
+            "roles": {
+                r: {"current": d["current"], "next_picks": d["next_picks"]}
+                for r, d in out["roles"].items()
+            },
+        }
+        print(json.dumps(clean_out, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Rotation formula: score = weight + pacing_delta - used({window_min:g}m) - active_running  (tie: anti-repeat -> richest quota -> fewest used)")
+    for r, data in out["roles"].items():
+        print(f"\n[{r}]")
+        for it in data["_snap_with_labels"]:
+            q_s = f"{it['quota_pct']:5.1f}%" if it["quota_pct"] is not None else "    -"
+            flag = f"SKIP({it['skip_reason']})" if not it["eligible"] else "ready"
+            p_lbl = it.get("_pace_label") or "-"
+            print(
+                f"  - {it['model']:<28} w={it['weight']:<3g} used={it['used']:<2} act={it['active']:<2} "
+                f"score={it['score']:>5g}  quota={q_s}  pace={p_lbl:<20} {flag}"
+            )
+        seq = " -> ".join(f"{p['step']}.{p['model']}(s={p['score']:g})" for p in data["next_picks"])
+        print(f"  Next {len(data['next_picks'])}: {seq or '(none)'}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="ao-pool", description="Orchestrator 多渠道模型池路由（能力-窗口使用轮转 + 实时余量优先）、一键标准 AO 会话派发与限额冷却")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_pacing = sub.add_parser("pacing", help="查看配速配置或创建默认模板")
+    choice = p_pacing.add_mutually_exclusive_group()
+    choice.add_argument("--show", action="store_true", help="输出生效配置")
+    choice.add_argument("--init", action="store_true", help="创建默认配置")
+    p_pacing.add_argument("--force", action="store_true", help="配合 --init 覆盖已有配置")
+    p_pacing.set_defaults(func=cmd_pacing)
+
+    p_quota = sub.add_parser("quota", help="查看/刷新各渠道实时剩余额度（MiniMax/Kimi/Codex/agy/百炼/WorkBuddy）或手动校准")
+    p_quota.add_argument("--refresh", action="store_true", help="强制绕过缓存实时刷新全部渠道")
+    p_quota.add_argument("--provider", dest="provider_filter", action="append", help="仅刷新/查看指定渠道（可重复；agy 两桶同代）")
+    p_quota.add_argument("--no-agy", action="store_true", help="跳过 agy 刷新，仅刷新高速 HTTP/CLI 渠道")
+    p_quota.add_argument("--json", action="store_true", help="JSON 输出")
+    q_sub = p_quota.add_subparsers(dest="quota_cmd")
+    p_qset = q_sub.add_parser("set", help="手动校准渠道剩余百分比（绑定当前路由身份）")
+    p_qset.add_argument("provider", help="渠道名（如 codebuddy、bailian）")
+    p_qset.add_argument("percent", type=float, help="剩余百分比（0~100）")
+    p_qset.add_argument("--hours", type=float, default=24.0, help="有效小时数（绑定身份可 0 不过期；未绑定必须 (0,24]）")
+    p_qset.set_defaults(func=cmd_quota)
+    p_qclr = q_sub.add_parser("clear", help="清除手动校准值")
+    p_qclr.add_argument("provider", nargs="?", help="渠道名")
+    p_qclr.add_argument("--all", action="store_true", help="清除全部手动校准")
+    p_qclr.set_defaults(func=cmd_quota)
+    p_qfp = q_sub.add_parser("fingerprint", help="只读查看各渠道当前/缓存身份指纹（read_only，不建盐、不抓取）")
+    p_qfp.add_argument("--json", action="store_true", help="JSON 输出")
+    p_qfp.set_defaults(func=cmd_quota)
+    p_qov = q_sub.add_parser("override", help="手动校准的持久暂停与重新绑定确认")
+    ov_sub = p_qov.add_subparsers(dest="override_cmd", required=True)
+    p_ovs = ov_sub.add_parser("suspend", help="暂停指定渠道校准（落盘 state=suspended）")
+    p_ovs.add_argument("--provider", required=True, help="渠道名")
+    p_ovs.add_argument("--reason", help="暂停原因（如 session_signal）")
+    p_ovs.set_defaults(func=cmd_quota)
+    p_ovc = ov_sub.add_parser("confirm", help="以当前身份/信号重新绑定激活校准")
+    p_ovc.add_argument("provider", help="渠道名")
+    p_ovc.set_defaults(func=cmd_quota)
+    p_quota.set_defaults(func=cmd_quota)
+
+    p_rot = sub.add_parser("rotation", help="查看窗口轮转得分（能力 - 窗口使用 - 在跑并发）与后续轮转预览，或重置窗口计数")
+    p_rot.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
+    p_rot.add_argument("--role", help="仅查看指定角色池")
+    p_rot.add_argument("--steps", type=int, default=8, help="预览接下来 N 次派发顺序（默认 8）")
+    p_rot.add_argument("--window-min", type=float, default=ROTATION_DEFAULT_WINDOW_MIN, help="滑动统计窗口分钟数（默认 60）")
+    p_rot.add_argument("--no-quota", action="store_true", help="不读取实时余量")
+    p_rot.add_argument("--dashboard", action="store_true", help="Read daemon quota snapshot only")
+    p_rot.add_argument("--cache-only", action="store_true", help="不触发任何配额抓取，仅用缓存取值（仍统计本地 AO 在跑会话）")
+    p_rot.add_argument("--json", action="store_true", help="JSON 输出")
+    r_sub = p_rot.add_subparsers(dest="rot_cmd")
+    p_rreset = r_sub.add_parser("reset", help="重置滑动窗口使用计数")
+    p_rreset.add_argument("--role", help="仅重置指定角色池（省略则重置全部）")
+    p_rreset.set_defaults(func=cmd_rotation)
+    p_rot.set_defaults(func=cmd_rotation)
+
+    p_list = sub.add_parser("list", help="列出模型池、窗口轮转分、实时余量与冷却状态")
+    p_list.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
+    p_list.add_argument("--role", help="仅查看指定角色池")
+    p_list.add_argument("--window-min", type=float, default=ROTATION_DEFAULT_WINDOW_MIN, help="滑动统计窗口分钟数（默认 60）")
+    p_list.add_argument("--no-quota", action="store_true", help="不读取实时余量")
+    p_list.add_argument("--json", action="store_true", help="JSON 输出")
+    p_list.set_defaults(func=cmd_list)
+
+    p_pick = sub.add_parser("pick", help="按「能力 - 窗口使用 - 并发」轮转 + 同分余量最富裕优先抽取可用模型")
+    p_pick.add_argument("--role", required=True, help="角色池名：worker | reviewer | planner")
+    p_pick.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
+    p_pick.add_argument("--exclude-model", action="append", help="排除指定模型 ID（可重复）")
+    p_pick.add_argument("--exclude-family", action="append", help="排除指定模型家族（可重复，用于异源审查）")
+    p_pick.add_argument("--window-min", type=float, default=ROTATION_DEFAULT_WINDOW_MIN, help="滑动统计窗口分钟数（默认 60）")
+    p_pick.add_argument("--peek", action="store_true", help="仅预览本次命中结果，不计入窗口使用次数")
+    p_pick.add_argument("--no-rotate", action="store_true", help="禁用窗口轮转，退回静态权重分层")
+    p_pick.add_argument("--no-quota", action="store_true", help="禁用余量感知")
+    p_pick.add_argument("--json", action="store_true", help="JSON 输出")
+    p_pick.set_defaults(func=cmd_pick)
+
+    p_spawn = sub.add_parser("spawn", help="按角色池轮转抽签（能力-窗口使用 + 同分余量优先）并创建 AO 会话")
+    p_spawn.add_argument("--role", required=True, help="角色池名：worker | reviewer | planner")
+    p_spawn.add_argument("--project", help="AO 项目 ID（默认读取 AO_PROJECT_ID）")
+    p_spawn.add_argument("--name", required=True, help="AO 侧边栏显示的会话名")
+    p_spawn.add_argument("--prompt", help="初始任务 prompt")
+    p_spawn.add_argument("--prompt-file", help="从文件读取初始任务 prompt")
+    p_spawn.add_argument("--base", help="起始分支（可选）")
+    p_spawn.add_argument("--branch", help="新工作树分支名（可选）")
+    p_spawn.add_argument("--parent-session", help="主控会话 ID（默认读取 AO_SESSION_ID）")
+    p_spawn.add_argument("--client-request-id", help="幂等请求 ID（可选）")
+    p_spawn.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
+    p_spawn.add_argument("--exclude-model", action="append", help="排除指定模型 ID（可重复）")
+    p_spawn.add_argument("--exclude-family", action="append", help="排除指定模型家族（可重复，用于异源审查）")
+    p_spawn.add_argument("--window-min", type=float, default=ROTATION_DEFAULT_WINDOW_MIN, help="滑动统计窗口分钟数（默认 60）")
+    p_spawn.add_argument("--no-rotate", action="store_true", help="禁用窗口轮转，退回静态权重分层")
+    p_spawn.add_argument("--no-quota", action="store_true", help="禁用余量感知")
+    p_spawn.add_argument("--no-watchdog", action="store_true", help="禁用自动挂载外部活性 Watchdog")
+    p_spawn.add_argument("--cold-start-minutes", type=float, default=WATCHDOG_DEFAULT_COLD_START_MIN, help="Watchdog 冷启动 0-turn 判定阈值（默认 5 分钟）")
+    p_spawn.add_argument("--stall-minutes", type=float, default=WATCHDOG_DEFAULT_STALL_MIN, help="Watchdog 中途静默无事件阈值（默认 20 分钟；有新事件推进绝不打断）")
+    p_spawn.add_argument("--idle-grace-seconds", type=float, default=WATCHDOG_DEFAULT_IDLE_GRACE_SEC, help="Watchdog 停机未回报缓冲秒数（默认 90 秒）")
+    p_spawn.add_argument("--dry-run", action="store_true", help="仅模拟抽签与参数组装，不实际创建会话且不消耗窗口计数")
+    p_spawn.set_defaults(func=cmd_spawn)
+
+    p_wd = sub.add_parser("watchdog", help="管理只读活性 Watchdog（daemon / ls / stop / start）")
+    wd_sub = p_wd.add_subparsers(dest="wd_cmd", required=True)
+    p_wd_d = wd_sub.add_parser("daemon", help="管理全局单实例 Watchdog 守护与 macOS launchd 保活")
+    p_wd_d.add_argument("daemon_action", choices=["status", "start", "stop", "install-launchd", "uninstall-launchd"], nargs="?", default="status")
+    p_wd_d.add_argument("--cold-start-minutes", type=float, default=WATCHDOG_DEFAULT_COLD_START_MIN)
+    p_wd_d.add_argument("--stall-minutes", type=float, default=WATCHDOG_DEFAULT_STALL_MIN)
+    p_wd_d.add_argument("--idle-grace-seconds", type=float, default=WATCHDOG_DEFAULT_IDLE_GRACE_SEC)
+    p_wd_d.add_argument("--waiting-grace-seconds", type=float, default=WATCHDOG_DEFAULT_WAITING_GRACE_SEC)
+    p_wd_d.add_argument("--poll-seconds", type=float, default=WATCHDOG_GLOBAL_POLL_SEC)
+    p_wd_d.add_argument("--json", action="store_true", help="JSON 输出")
+    p_wd_d.set_defaults(func=cmd_watchdog)
+
+    p_wd_ls = wd_sub.add_parser("ls", help="查看全局与单任务 Watchdog 状态")
+    p_wd_ls.add_argument("--json", action="store_true", help="JSON 输出")
+    p_wd_ls.set_defaults(func=cmd_watchdog)
+
+    p_wd_stop = wd_sub.add_parser("stop", help="停止指定或全部单任务 Watchdog")
+    p_wd_stop.add_argument("worker", nargs="?", help="目标 worker 会话 ID")
+    p_wd_stop.add_argument("--all", action="store_true", help="停止全部单任务 Watchdog")
+    p_wd_stop.set_defaults(func=cmd_watchdog)
+
+    p_wd_start = wd_sub.add_parser("start", help="为已有 worker 会话手动挂载只读 Watchdog")
+    p_wd_start.add_argument("--worker", required=True, help="目标 worker 会话 ID")
+    p_wd_start.add_argument("--parent", help="主控会话 ID（默认读取 AO_SESSION_ID 或按 --project 自动发现）")
+    p_wd_start.add_argument("--project", help="AO 项目 ID（用于自动发现活跃主控）")
+    p_wd_start.add_argument("--cold-start-minutes", type=float, default=WATCHDOG_DEFAULT_COLD_START_MIN)
+    p_wd_start.add_argument("--stall-minutes", type=float, default=WATCHDOG_DEFAULT_STALL_MIN)
+    p_wd_start.add_argument("--idle-grace-seconds", type=float, default=WATCHDOG_DEFAULT_IDLE_GRACE_SEC)
+    p_wd_start.set_defaults(func=cmd_watchdog)
+
+    p_watch = sub.add_parser("_watch", help=argparse.SUPPRESS)
+    p_watch.add_argument("--worker", required=True)
+    p_watch.add_argument("--parent", required=True)
+    p_watch.add_argument("--cold-start-minutes", type=float, default=WATCHDOG_DEFAULT_COLD_START_MIN)
+    p_watch.add_argument("--stall-minutes", type=float, default=WATCHDOG_DEFAULT_STALL_MIN)
+    p_watch.add_argument("--idle-grace-seconds", type=float, default=WATCHDOG_DEFAULT_IDLE_GRACE_SEC)
+    p_watch.add_argument("--poll-seconds", type=float, default=WATCHDOG_DEFAULT_POLL_SEC)
+    p_watch.add_argument("--max-hours", type=float, default=WATCHDOG_DEFAULT_MAX_HOURS)
+    p_watch.set_defaults(func=cmd__watch)
+
+    p_wglob = sub.add_parser("_watch-global", help=argparse.SUPPRESS)
+    p_wglob.add_argument("--cold-start-minutes", type=float, default=WATCHDOG_DEFAULT_COLD_START_MIN)
+    p_wglob.add_argument("--stall-minutes", type=float, default=WATCHDOG_DEFAULT_STALL_MIN)
+    p_wglob.add_argument("--idle-grace-seconds", type=float, default=WATCHDOG_DEFAULT_IDLE_GRACE_SEC)
+    p_wglob.add_argument("--waiting-grace-seconds", type=float, default=WATCHDOG_DEFAULT_WAITING_GRACE_SEC)
+    p_wglob.add_argument("--poll-seconds", type=float, default=WATCHDOG_GLOBAL_POLL_SEC)
+    p_wglob.set_defaults(func=cmd__watch_global)
+
+    p_cd = sub.add_parser("cooldown", help="将限流/额度耗尽的模型标记为临时冷却")
+    p_cd.add_argument("--model", required=True, help="模型 ID")
+    p_cd.add_argument("--minutes", type=float, default=30.0, help="冷却分钟数（默认 30）")
+    p_cd.add_argument("--reason", default="rate_limit", help="冷却原因")
+    p_cd.set_defaults(func=cmd_cooldown)
+
+    p_clr = sub.add_parser("clear-cooldown", help="清除模型冷却状态")
+    p_clr.add_argument("--model", help="要清除的模型 ID")
+    p_clr.add_argument("--all", action="store_true", help="清除全部冷却")
+    p_clr.set_defaults(func=cmd_clear_cooldown)
+
+    args = parser.parse_args()
+    if args.cmd == "pacing" and args.force and not args.init:
+        p_pacing.error("--force requires --init")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,67 @@
+# ao-bridge 可选路由插件
+
+供使用 Agent Orchestrator（AO）和多角色模型池的用户查看本机路由预览。核心余量采集独立运行。
+
+**主仪表盘状态卡片**用于一眼查看高频信息。各 AI 渠道 Provider 提供余量卡。
+安装并运行 ao-bridge 后，**AO 路由**卡直接出现在 AIQuotaHUD 首页网格，显示首选模型、
+Watchdog 状态和 Codex 对齐状态。点击进入「AO 路由 · 升降档 & 三角色模型池」详情，
+查看 Worker、Planner、Reviewer 的候选与配速。终端仪表盘 ai-quota-tui 同时自动显示路由区块。
+未安装或服务未运行时，两端自动隐藏对应卡片和区块，普通用户无需安装插件。
+
+**工具箱子页**用于按需操作，包括 2FA 验证码、WorkBuddy 登录和用户自定义的
+`web_url`、`web_bundle`、`command` 工具。路由卡直接在首页查看，无需进入工具箱。
+
+## 安装与配置
+
+需要 macOS 14+、Python 3.11+、本机 AO 和已安装的核心组件。Watchdog 需由用户在 AO
+侧独立管理。插件只提供预览，不启动 AO、不派发任务、不切换账号，也不替换系统的 ao-pool。
+
+在本目录运行以下命令。首次安装会从 [示例](MODEL-POOLS.example.json) 初始化
+`~/.config/ai-quota-hud/MODEL-POOLS.json`。已存在的配置不会被覆盖。
+
+```bash
+./install.sh --dry-run
+./install.sh --no-launchd
+# 将示例模型替换为本机使用的实际模型
+open -e "$HOME/.config/ai-quota-hud/MODEL-POOLS.json"
+~/.local/bin/ao-quota-bridge serve
+```
+
+前台运行按 Ctrl-C 停止。模型池根键 pools 下分别配置 worker、planner、reviewer 数组。
+每项 model 为模型标识，channel 为执行通道，harness 为本地适配器，family 为模型家族，
+weight 为正数基础权重，enabled 控制参与，effort 和 fast 可选。前台运行可用
+`AI_QUOTA_POOLS` 指向另一份同结构文件。请勿放入服务地址、账号或凭证。
+路由结合本地余量、冷却、近期使用次数及活跃任务计算，预览可能与实际派单不同。
+
+停止前台进程后，可用以下命令注册开机启动、停止、恢复或卸载。
+
+```bash
+./install.sh
+launchctl bootout "gui/$(id -u)/tech.luban.ao-quota-bridge"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/tech.luban.ao-quota-bridge.plist"
+./install.sh --uninstall
+```
+
+卸载保留模型池配置。已停止服务并只需移除文件时加 `--no-launchd`。
+核心安装器的 `--all` 不含本插件，另有 `--with-ao-bridge` 可选。
+
+## 本地 HTTP 契约与排障
+
+```bash
+curl --noproxy '*' --fail http://127.0.0.1:17786/health
+curl --noproxy '*' --fail http://127.0.0.1:17786/v1/snapshot
+```
+
+仅监听 IPv4 回环。GET /health 返回 200 和 `{"ok":true}`，仅表示服务可达。
+GET /v1/snapshot 返回 200、application/json、Cache-Control: no-store。约每 10 秒更新。
+rotation 是 worker 视图，rotation_roles 按角色索引。每个视图含 state、candidates、
+preview（最多三次预览）、window_minutes 和 omitted_count。候选含 model、provider、
+quota_pct（0–100 或 null）、quota_state、eligible、score 和 pacing。
+watchdog.state 可为 healthy、stale、stopped 或 unknown。codex.alignment 可为
+aligned、drift、unverified 或 unknown。未知路径返回 404，非本机 Host 返回 403。
+上游不可用时部分字段缺省，rotation.state 为 unavailable 代表暂无路由数据。
+
+- 看不到卡片时检查端口占用、LaunchAgent 和上述两个地址。遇到已有其他安装时，脚本会拒绝覆盖，先确认其归属。
+- 空候选时用 `python3 -m json.tool ~/.config/ai-quota-hud/MODEL-POOLS.json` 校验配置，检查 enabled 和本机 AO 状态。额度缺失时检查核心 daemon 快照。
+- 服务读取本机模型池、路由状态和 daemon 快照，向本机 AO 查询活动任务与 Codex 对齐状态。输出限定为状态字段。本机其他进程可能访问路由信息，不要对外代理端口。
+- scripts/ 内模型池管理命令有独立权限和副作用，服务仅调用 rotation --dashboard 与 watchdog daemon status。不要把脚本作为远程执行入口。独立测试需 pytest、jsonschema，在本目录运行 `python3 -m pytest -q`。

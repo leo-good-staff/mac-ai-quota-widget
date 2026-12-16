@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Executable launcher for ai-quota-daemon with Python >= 3.11 auto re-exec."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def _is_ge_311(exe: str) -> bool:
+    try:
+        cp = subprocess.run(
+            [exe, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"],
+            capture_output=True,
+            timeout=3,
+        )
+        return cp.returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_python_311() -> None:
+    if sys.version_info >= (3, 11) or os.environ.get("AI_QUOTA_DAEMON_REEXEC") == "1":
+        return
+    home = Path.home()
+    candidates: list[str] = []
+    for name in ("python3.12", "python3.11", "python3"):
+        hit = shutil.which(name)
+        if hit:
+            candidates.append(hit)
+    for extra in (
+        home / ".local" / "bin" / "python3.12",
+        home / ".local" / "bin" / "python3.11",
+        *sorted(home.glob(".codex/runtimes/*/bin/python3")),
+        Path("/opt/homebrew/bin/python3.12"),
+        Path("/opt/homebrew/bin/python3.11"),
+        Path("/opt/homebrew/bin/python3"),
+        Path("/usr/local/bin/python3.12"),
+        Path("/usr/local/bin/python3.11"),
+        Path("/usr/local/bin/python3"),
+    ):
+        candidates.append(str(extra))
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if Path(cand).is_file() and os.access(cand, os.X_OK) and _is_ge_311(cand):
+            os.environ["AI_QUOTA_DAEMON_REEXEC"] = "1"
+            os.execv(cand, [cand, str(Path(__file__).resolve()), *sys.argv[1:]])
+    sys.stderr.write("ai-quota-daemon requires Python 3.11 or newer\n")
+    raise SystemExit(1)
+
+
+def main() -> int:
+    _ensure_python_311()
+    pkg_root = str(Path(__file__).resolve().parent)
+    if pkg_root not in sys.path:
+        sys.path.insert(0, pkg_root)
+    from ai_quota_daemon.cli import main as cli_main
+
+    return cli_main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
