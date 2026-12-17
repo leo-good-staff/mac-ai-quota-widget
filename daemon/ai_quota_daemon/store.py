@@ -142,18 +142,20 @@ def _is_gauge_unexpired(gauge: GaugeWindow, now_ts: float) -> bool:
     return reset_ts > now_ts
 
 
-def _coerce_existing(existing: SnapshotV2 | dict[str, Any] | None) -> dict[str, ChannelQuota]:
+def _coerce_existing(
+    existing: SnapshotV2 | dict[str, Any] | None,
+) -> tuple[dict[str, ChannelQuota], list[dict[str, Any]]]:
     if existing is None:
-        return {}
+        return {}, []
     if isinstance(existing, SnapshotV2):
-        return {ch.id: ch for ch in existing.channels}
+        return {ch.id: ch for ch in existing.channels}, [dict(item) for item in existing.provider_registry]
     if isinstance(existing, dict):
         try:
             snap = SnapshotV2.from_dict(existing)
-            return {ch.id: ch for ch in snap.channels}
+            return {ch.id: ch for ch in snap.channels}, [dict(item) for item in snap.provider_registry]
         except (ValueError, TypeError, KeyError):
-            return {}
-    return {}
+            return {}, []
+    return {}, []
 
 
 def merge_channel_results(
@@ -163,6 +165,7 @@ def merge_channel_results(
     *,
     auto_refresh_enabled: bool = True,
     screen_locked: bool = False,
+    provider_registry: list[dict[str, Any]] | None = None,
 ) -> SnapshotV2:
     """Merge new provider results into existing snapshot with strict anti-degradation."""
     if isinstance(now, datetime):
@@ -173,11 +176,18 @@ def merge_channel_results(
         now_ts = time.time()
     now_iso = utc_iso(now_ts)
 
-    prev_map = _coerce_existing(existing_snapshot)
+    prev_map, prev_registry = _coerce_existing(existing_snapshot)
     new_map = {res.id: res for res in new_results}
+    ordered_ids: list[str] = list(CHANNEL_ORDER)
+    seen_ids = set(ordered_ids)
+    for cid in (*prev_map.keys(), *new_map.keys()):
+        if cid not in seen_ids:
+            ordered_ids.append(cid)
+            seen_ids.add(cid)
+
     merged_channels: list[ChannelQuota] = []
 
-    for cid in CHANNEL_ORDER:
+    for cid in ordered_ids:
         prev = prev_map.get(cid)
         res = new_map.get(cid)
 
@@ -186,7 +196,19 @@ def merge_channel_results(
             continue
 
         if res.status == "not_configured" and not res.detected:
-            merged_channels.append(ChannelQuota.not_configured(cid))
+            merged_channels.append(
+                ChannelQuota(
+                    id=res.id,
+                    provider=res.provider,
+                    name=res.name,
+                    detected=False,
+                    status="not_configured",
+                    error_code=None,
+                    updated_at=None,
+                    gauges=[],
+                    credits=None,
+                )
+            )
             continue
 
         prev_has_valid = prev is not None and (_has_valid_gauges(prev.gauges) or prev.credits is not None)
@@ -252,10 +274,16 @@ def merge_channel_results(
             )
         )
 
+    effective_registry = (
+        [dict(item) for item in provider_registry]
+        if provider_registry is not None
+        else prev_registry
+    )
     return SnapshotV2(
         generated_at=now_iso,
         auto_refresh={"enabled": bool(auto_refresh_enabled), "screen_locked": bool(screen_locked)},
         channels=merged_channels,
+        provider_registry=effective_registry,
     )
 
 

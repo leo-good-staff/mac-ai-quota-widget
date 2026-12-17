@@ -14,6 +14,7 @@ from ai_quota_daemon import runner as runner_mod
 from ai_quota_daemon.base import ChannelResult, ProviderPlugin
 from ai_quota_daemon.cli import main as cli_main
 from ai_quota_daemon.config import (
+    DEFAULT_PROVIDER_LANES,
     DEFAULT_PROVIDER_RETRIES,
     DEFAULT_PROVIDER_TIMEOUTS,
     DaemonConfigError,
@@ -21,14 +22,15 @@ from ai_quota_daemon.config import (
     config_path,
     default_config,
     load_daemon_config,
+    normalize_provider,
     read_config_document,
     reset_daemon_config,
     save_daemon_config,
     update_daemon_config,
 )
-from ai_quota_daemon.providers import antigravity as antigravity_mod
+from ai_quota_daemon.providers import antigravity as antigravity_mod, builtin_plugins
 from ai_quota_daemon.runner import PluginRunStats, run_daemon, run_refresh
-from ai_quota_daemon.schema import GaugeWindow
+from ai_quota_daemon.schema import GaugeWindow, SnapshotV2
 
 
 class _DummyProvider(ProviderPlugin):
@@ -116,7 +118,11 @@ def test_out_of_range_values_rejected_on_write(tmp_path: Path) -> None:
     with pytest.raises(DaemonConfigError):
         update_daemon_config(tmp_path, provider_retries={"kimi": 1.5})
     with pytest.raises(DaemonConfigError):
-        update_daemon_config(tmp_path, provider_timeouts={"nope": 10.0})
+        update_daemon_config(tmp_path, provider_timeouts={"bad id!": 10.0})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_timeouts={"../etc": 10.0})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_lanes={"codex": "turbo"})
     assert not config_path(tmp_path).exists()
 
 
@@ -517,6 +523,25 @@ def test_cli_config_get_set_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert doc["provider_timeouts"]["antigravity"] == 45.0
     assert doc["provider_retries"]["antigravity"] == 1
     assert doc["provider_retries"]["kimi"] == 0
+    assert doc["provider_lanes"]["antigravity"] == "slow"
+    assert doc["provider_lanes"]["codex"] == "fast"
+
+    assert cli_main(["config", "set", "--lane", "bailian=slow", "--lane", "agy=fast"]) == 0
+    capsys.readouterr()
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["provider_lanes"]["alibabatokenplan"] == "slow"
+    assert doc["provider_lanes"]["antigravity"] == "fast"
+
+    assert cli_main(["config", "get"]) == 0
+    text = capsys.readouterr().out
+    assert "provider_lanes:" in text
+    assert "alibabatokenplan: slow" in text
+
+    assert cli_main(["config", "reset"]) == 0
+    capsys.readouterr()
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["provider_lanes"]["alibabatokenplan"] == "fast"
+    assert doc["provider_lanes"]["antigravity"] == "slow"
 
 
 def test_cli_config_rejects_invalid_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -527,6 +552,8 @@ def test_cli_config_rejects_invalid_input(tmp_path: Path, monkeypatch: pytest.Mo
     assert cli_main(["config", "set", "--timeout", "codex=1000"]) == 2
     capsys.readouterr()
     assert cli_main(["config", "set", "--retry", "codex=9"]) == 2
+    capsys.readouterr()
+    assert cli_main(["config", "set", "--lane", "codex=turbo"]) == 2
     capsys.readouterr()
     assert cli_main(["config", "set", "--timeout", "bogus"]) == 2
     capsys.readouterr()
@@ -563,3 +590,170 @@ def test_config_lock_is_exclusive(tmp_path: Path) -> None:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic plugin discovery & provider_lanes hot-reload
+# ---------------------------------------------------------------------------
+
+
+def test_builtin_plugin_metadata_and_legacy_snapshot_compat() -> None:
+    plugins = builtin_plugins()
+    by_id = {p.provider_id: p for p in plugins}
+    assert by_id["codex"].display_name == "Codex"
+    assert by_id["antigravity"].display_name == "Antigravity"
+    assert by_id["antigravity"].default_retries == 1
+    assert by_id["antigravity"].default_lane == "slow"
+    assert by_id["kimi"].display_name == "Kimi"
+    assert by_id["alibabatokenplan"].display_name == "百炼"
+    assert by_id["minimax"].display_name == "MiniMax"
+    assert by_id["workbuddy"].display_name == "WorkBuddy"
+    assert DEFAULT_PROVIDER_LANES["antigravity"] == "slow"
+    assert DEFAULT_PROVIDER_LANES["codex"] == "fast"
+
+    entry = by_id["antigravity"].to_registry_entry(detected=True)
+    assert entry == {
+        "id": "antigravity",
+        "display_name": "Antigravity",
+        "channel_ids": ["agy-gemini", "agy-claude"],
+        "default_lane": "slow",
+        "default_timeout": 45.0,
+        "default_retries": 1,
+        "detected": True,
+    }
+
+    # Legacy snapshots lacking provider_registry deserialize cleanly with []
+    legacy = SnapshotV2.from_dict(
+        {
+            "schema_version": 2,
+            "generated_at": "2026-12-17T00:00:00Z",
+            "auto_refresh": {"enabled": True, "screen_locked": False},
+            "channels": [],
+        }
+    )
+    assert legacy.provider_registry == []
+
+
+def test_dynamic_seventh_plugin_registry_and_config(tmp_path: Path) -> None:
+    class _CursorPlugin(ProviderPlugin):
+        provider_id = "cursor"
+        channel_ids = ("cursor",)
+        slow = False
+        default_timeout = 22.0
+        default_retries = 2
+
+        def detect(self, home: Path) -> bool:
+            return True
+
+        def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+            return [
+                ChannelResult.ok(
+                    "cursor",
+                    [GaugeWindow("月", 43200, 77.0, "2026-12-30T00:00:00Z")],
+                    provider=self.provider_id,
+                    name=str(self.display_name),
+                )
+            ]
+
+    cursor = _CursorPlugin()
+    assert cursor.display_name == "Cursor"
+    assert cursor.default_lane == "fast"
+
+    assert normalize_provider("cursor") == "cursor"
+    assert normalize_provider("new-plugin_1") == "new-plugin_1"
+    with pytest.raises(DaemonConfigError):
+        normalize_provider("")
+    with pytest.raises(DaemonConfigError):
+        normalize_provider("_invalid")
+
+    plugins = [*builtin_plugins(), cursor]
+    cfg = default_config(plugins=plugins)
+    assert cfg.timeout_for("cursor") == 22.0
+    assert cfg.retries_for("cursor") == 2
+    assert cfg.lane_for("cursor") == "fast"
+
+    updated = update_daemon_config(
+        tmp_path,
+        provider_timeouts={"cursor": 35.0},
+        provider_retries={"cursor": 1},
+        provider_lanes={"cursor": "slow"},
+        plugins=plugins,
+    )
+    assert updated.timeout_for("cursor") == 35.0
+    assert updated.retries_for("cursor") == 1
+    assert updated.lane_for("cursor") == "slow"
+
+    reloaded = load_daemon_config(tmp_path, plugins=plugins)
+    assert reloaded.timeout_for("cursor") == 35.0
+    assert reloaded.lane_for("cursor") == "slow"
+
+    # run_refresh writes cursor into both channels and provider_registry
+    snap = run_refresh(
+        tmp_path,
+        plugins=[_DummyProvider("codex", ("codex",)), cursor],
+        lock_checker=lambda: False,
+    )
+    reg_ids = [item["id"] for item in snap.provider_registry]
+    assert reg_ids == ["codex", "cursor"]
+    cursor_reg = next(item for item in snap.provider_registry if item["id"] == "cursor")
+    assert cursor_reg == {
+        "id": "cursor",
+        "display_name": "Cursor",
+        "channel_ids": ["cursor"],
+        "default_lane": "fast",
+        "default_timeout": 22.0,
+        "default_retries": 2,
+        "detected": True,
+    }
+    assert any(ch.id == "cursor" and ch.status == "ok" for ch in snap.channels)
+
+
+def test_provider_lanes_hot_reload_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_daemon_config(
+        tmp_path,
+        fast_interval_sec=60.0,
+        slow_interval_sec=3600.0,
+        provider_lanes={"codex": "fast", "antigravity": "slow"},
+    )
+    clock = _Clock()
+    monkeypatch.setattr(runner_mod, "time", clock)
+    stopper = _Stopper(clock, max_waits=25)
+
+    class _LaneFlipProvider(_DummyProvider):
+        def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+            res = super().fetch(home, timeout)
+            if self.provider_id == "codex" and self.calls == 1:
+                clock.now += 5.0
+                update_daemon_config(
+                    tmp_path,
+                    provider_lanes={"codex": "slow", "antigravity": "fast"},
+                )
+            return res
+
+    codex = _LaneFlipProvider("codex", ("codex",), slow=False)
+    agy = _LaneFlipProvider("antigravity", ("agy-gemini", "agy-claude"), slow=True)
+
+    assert (
+        run_daemon(
+            tmp_path,
+            plugins=[codex, agy],
+            rng=random.Random(5),
+            lock_checker=lambda: False,
+            stop_event=stopper,  # type: ignore[arg-type]
+        )
+        == 0
+    )
+
+    log_text = (tmp_path / ".config" / "ai-quota-hud" / "daemon.log").read_text(encoding="utf-8")
+    assert "hot reload: provider lanes updated (slow=[codex])" in log_text
+    # Pass 1 polled both; after flip, fast lane (60s) polls agy again while codex stays on slow (3600s)
+    assert agy.calls >= 2
+    assert codex.calls == 1
+
+    # Also verify provider_registry in the saved snapshot stays complete even on a fast-only tick
+    snap_data = json.loads(
+        (tmp_path / ".config" / "ai-quota-hud" / "quota-snapshot.json").read_text(encoding="utf-8")
+    )
+    assert [item["id"] for item in snap_data["provider_registry"]] == ["codex", "antigravity"]

@@ -149,8 +149,10 @@ def _build_channel_from_buckets(
 class AntigravityProvider(ProviderPlugin):
     provider_id = "antigravity"
     channel_ids = ("agy-gemini", "agy-claude")
+    display_name = "Antigravity"
     slow = True
     default_timeout = 45.0
+    default_retries = 1
 
     @staticmethod
     def _reap(proc: subprocess.Popen[str]) -> None:

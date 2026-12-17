@@ -51,7 +51,10 @@ def test_render_shows_all_values(hud_home: Path) -> None:
     for name in ("Codex", "Antigravity", "Kimi", "百炼", "MiniMax", "WorkBuddy"):
         assert name in out
     assert "快通道周期" in out
-    assert "慢通道" in out
+    assert "慢通道周期" in out
+    assert "当前: Antigravity" in out
+    assert "通道" in out
+    assert "[l/空格]" in out
     assert "4 分钟（240s）" in out
     assert "45s" in out
     assert "1 次" in out
@@ -275,3 +278,109 @@ def test_controller_settings_reload_and_corrupt_protection(hud_home: Path, tmp_p
     ctrl.handle_key("s")  # reopen reloads from disk and clears the error
     assert ctrl.settings_error is None
     assert ctrl.settings.fast_interval_sec == 300.0
+
+
+def test_dynamic_seventh_provider_and_lane_toggle(hud_home: Path, tmp_path: Path) -> None:
+    snap_path = tmp_path / "snap.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "generated_at": "2026-12-17T12:00:00Z",
+                "auto_refresh": {"enabled": True, "screen_locked": False},
+                "provider_registry": [
+                    {
+                        "id": "codex",
+                        "display_name": "Codex",
+                        "channel_ids": ["codex"],
+                        "default_lane": "fast",
+                        "default_timeout": 15,
+                        "default_retries": 0,
+                        "detected": True,
+                    },
+                    {
+                        "id": "antigravity",
+                        "display_name": "Antigravity",
+                        "channel_ids": ["agy-gemini", "agy-claude"],
+                        "default_lane": "slow",
+                        "default_timeout": 45,
+                        "default_retries": 1,
+                        "detected": True,
+                    },
+                    {
+                        "id": "cursor",
+                        "display_name": "Cursor",
+                        "channel_ids": ["cursor"],
+                        "default_lane": "fast",
+                        "default_timeout": 22,
+                        "default_retries": 2,
+                        "detected": True,
+                    },
+                ],
+                "channels": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctrl = tui.TUIController(snap_path, "http://127.0.0.1:1", 2.0, False)
+    ctrl.handle_key("s")
+    assert [m.id for m in ctrl.settings_providers] == ["codex", "antigravity", "cursor"]
+    assert ctrl.settings.timeouts["cursor"] == 22.0
+    assert ctrl.settings.retries["cursor"] == 2
+    assert ctrl.settings.lanes["cursor"] == "fast"
+
+    rows = tui.settings_rows(ctrl.settings_providers)
+    cursor_row = next(i for i, r in enumerate(rows) if r.kind == "timeout" and r.provider == "cursor")
+    ctrl.settings_row = cursor_row
+
+    # Press 'l' to toggle cursor from fast -> slow
+    assert ctrl.handle_key("l") is True
+    assert ctrl.settings.lanes["cursor"] == "slow"
+    assert ctrl.settings_status == tui.SETTINGS_SAVED_HINT
+
+    rendered = render_to_str(ctrl.snapshot_renderable(108))
+    assert "Cursor 超时" in rendered
+    assert "22s" in rendered
+    assert "Antigravity · Cursor" in rendered
+
+    doc = json.loads(tui.daemon_config_path().read_text(encoding="utf-8"))
+    assert doc["provider_lanes"]["cursor"] == "slow"
+    assert doc["provider_timeouts"]["cursor"] == 22.0
+    assert doc["provider_retries"]["cursor"] == 2
+
+    # Press space to toggle cursor back slow -> fast
+    assert ctrl.handle_key(" ") is True
+    assert ctrl.settings.lanes["cursor"] == "fast"
+    doc2 = json.loads(tui.daemon_config_path().read_text(encoding="utf-8"))
+    assert doc2["provider_lanes"]["cursor"] == "fast"
+
+    # Toggle to slow, then reset with 'r'
+    ctrl.handle_key("l")
+    assert ctrl.settings.lanes["cursor"] == "slow"
+    ctrl.handle_key("r")
+    assert ctrl.settings.lanes["cursor"] == "fast"
+    assert ctrl.settings.lanes["antigravity"] == "slow"
+
+
+def test_invalid_provider_lane_rejected_and_tolerated(hud_home: Path) -> None:
+    settings = tui.DaemonSettings()
+    settings.lanes["codex"] = "turbo"
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(settings)
+
+    path = tui.daemon_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "provider_lanes": {"codex": "turbo", "bailian": "slow", "agy": "fast"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = tui.load_daemon_settings()
+    assert loaded.lanes["codex"] == "fast"
+    assert loaded.lanes["alibabatokenplan"] == "slow"
+    assert loaded.lanes["antigravity"] == "fast"

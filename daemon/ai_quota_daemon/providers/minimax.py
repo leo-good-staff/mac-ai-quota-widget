@@ -19,8 +19,10 @@ MINIMAX_REMAINS_URL = "https://www.minimaxi.com/v1/api/openplatform/coding_plan/
 class MiniMaxProvider(ProviderPlugin):
     provider_id = "minimax"
     channel_ids = ("minimax",)
+    display_name = "MiniMax"
     slow = False
-    default_timeout = 10.0
+    default_timeout = 15.0
+    default_retries = 0
 
     def detect(self, home: Path) -> bool:
         key, _label = resolve_minimax_key(home)

@@ -14,4 +14,25 @@ __all__ = [
     "KimiProvider",
     "MiniMaxProvider",
     "WorkBuddyProvider",
+    "builtin_plugins",
 ]
+
+
+def builtin_plugins() -> tuple[
+    CodexProvider
+    | AntigravityProvider
+    | KimiProvider
+    | BailianProvider
+    | MiniMaxProvider
+    | WorkBuddyProvider,
+    ...,
+]:
+    """Return built-in provider instances in canonical display order."""
+    return (
+        CodexProvider(),
+        AntigravityProvider(),
+        KimiProvider(),
+        BailianProvider(),
+        MiniMaxProvider(),
+        WorkBuddyProvider(),
+    )

@@ -1,44 +1,37 @@
 import Foundation
 import Darwin
 
-enum DaemonProvider: String, CaseIterable, Identifiable {
-    case codex
-    case antigravity
-    case kimi
-    case alibabatokenplan
-    case minimax
-    case workbuddy
+enum DaemonProvider {
+    static let aliases: [String: String] = [
+        "codex": "codex",
+        "antigravity": "antigravity",
+        "agy": "antigravity",
+        "agy-gemini": "antigravity",
+        "agy-claude": "antigravity",
+        "kimi": "kimi",
+        "kimi-code": "kimi",
+        "alibabatokenplan": "alibabatokenplan",
+        "bailian": "alibabatokenplan",
+        "minimax": "minimax",
+        "workbuddy": "workbuddy",
+        "codebuddy": "workbuddy"
+    ]
 
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .codex: return "Codex"
-        case .antigravity: return "Antigravity"
-        case .kimi: return "Kimi"
-        case .alibabatokenplan: return "百炼"
-        case .minimax: return "MiniMax"
-        case .workbuddy: return "WorkBuddy"
+    static func isValidID(_ raw: String) -> Bool {
+        let chars = Array(raw)
+        guard !chars.isEmpty, chars.count <= 48 else { return false }
+        guard let first = chars.first, first.isASCII && (first.isLowercase || first.isNumber) else {
+            return false
+        }
+        return chars.allSatisfy { ch in
+            ch.isASCII && (ch.isLowercase || ch.isNumber || ch == "_" || ch == "-")
         }
     }
 
-    static let aliases: [String: DaemonProvider] = [
-        "codex": .codex,
-        "antigravity": .antigravity,
-        "agy": .antigravity,
-        "agy-gemini": .antigravity,
-        "agy-claude": .antigravity,
-        "kimi": .kimi,
-        "kimi-code": .kimi,
-        "alibabatokenplan": .alibabatokenplan,
-        "bailian": .alibabatokenplan,
-        "minimax": .minimax,
-        "workbuddy": .workbuddy,
-        "codebuddy": .workbuddy
-    ]
-
-    static func canonical(_ raw: String) -> DaemonProvider? {
-        aliases[raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    static func canonical(_ raw: String) -> String? {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let aliased = aliases[cleaned] { return aliased }
+        return isValidID(cleaned) ? cleaned : nil
     }
 }
 
@@ -65,22 +58,57 @@ struct DaemonSettings: Equatable {
     static let slowIntervalRange: ClosedRange<Double> = 60...7200
     static let timeoutRange: ClosedRange<Double> = 5...180
     static let retryRange: ClosedRange<Int> = 0...3
+    static let validLanes: Set<String> = ["fast", "slow"]
 
-    static let defaultTimeouts: [DaemonProvider: Double] = [
-        .codex: 15, .antigravity: 45, .kimi: 15, .alibabatokenplan: 30, .minimax: 15, .workbuddy: 15
-    ]
-    static let defaultRetries: [DaemonProvider: Int] = [
-        .codex: 0, .antigravity: 1, .kimi: 0, .alibabatokenplan: 0, .minimax: 0, .workbuddy: 0
-    ]
+    static let defaultTimeouts: [String: Double] = Dictionary(
+        uniqueKeysWithValues: DaemonProviderMeta.builtInDefaults.map { ($0.id, $0.defaultTimeout) }
+    )
+    static let defaultRetries: [String: Int] = Dictionary(
+        uniqueKeysWithValues: DaemonProviderMeta.builtInDefaults.map { ($0.id, $0.defaultRetries) }
+    )
+    static let defaultLanes: [String: String] = Dictionary(
+        uniqueKeysWithValues: DaemonProviderMeta.builtInDefaults.map { ($0.id, $0.defaultLane) }
+    )
 
     var fastIntervalSec: Double = DaemonSettings.defaultFastIntervalSec
     var slowIntervalSec: Double = DaemonSettings.defaultSlowIntervalSec
-    var timeouts: [DaemonProvider: Double] = DaemonSettings.defaultTimeouts
-    var retries: [DaemonProvider: Int] = DaemonSettings.defaultRetries
+    var timeouts: [String: Double] = DaemonSettings.defaultTimeouts
+    var retries: [String: Int] = DaemonSettings.defaultRetries
+    var providerLanes: [String: String] = DaemonSettings.defaultLanes
 
-    static var defaults: DaemonSettings { DaemonSettings() }
+    static var defaults: DaemonSettings { defaults() }
 
-    func validated() throws -> DaemonSettings {
+    static func defaults(for registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) -> DaemonSettings {
+        let base = registry.isEmpty ? DaemonProviderMeta.builtInDefaults : registry
+        var timeouts: [String: Double] = [:]
+        var retries: [String: Int] = [:]
+        var lanes: [String: String] = [:]
+        for meta in base {
+            timeouts[meta.id] = meta.defaultTimeout
+            retries[meta.id] = meta.defaultRetries
+            lanes[meta.id] = DaemonSettings.validLanes.contains(meta.defaultLane) ? meta.defaultLane : "fast"
+        }
+        return DaemonSettings(
+            fastIntervalSec: defaultFastIntervalSec,
+            slowIntervalSec: defaultSlowIntervalSec,
+            timeouts: timeouts,
+            retries: retries,
+            providerLanes: lanes
+        )
+    }
+
+    func lane(for id: String, defaultLane: String = "fast") -> String {
+        let key = DaemonProvider.canonical(id) ?? id.lowercased()
+        if let configured = providerLanes[key], DaemonSettings.validLanes.contains(configured) {
+            return configured
+        }
+        if let builtIn = DaemonSettings.defaultLanes[key], DaemonSettings.validLanes.contains(builtIn) {
+            return builtIn
+        }
+        return defaultLane == "slow" ? "slow" : "fast"
+    }
+
+    func validated(for registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) throws -> DaemonSettings {
         var result = self
         guard result.fastIntervalSec.isFinite,
               DaemonSettings.fastIntervalRange.contains(result.fastIntervalSec) else {
@@ -90,18 +118,62 @@ struct DaemonSettings: Equatable {
               DaemonSettings.slowIntervalRange.contains(result.slowIntervalSec) else {
             throw DaemonConfigError.invalid("慢通道周期须在 60 到 7200 秒之间。")
         }
-        for provider in DaemonProvider.allCases {
-            let timeout = result.timeouts[provider] ?? DaemonSettings.defaultTimeouts[provider]!
+
+        let active = registry.isEmpty ? DaemonProviderMeta.builtInDefaults : registry
+        let names = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0.displayName) })
+
+        var normalizedTimeouts: [String: Double] = [:]
+        for (rawKey, timeout) in result.timeouts {
+            guard let key = DaemonProvider.canonical(rawKey) else {
+                throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
+            }
+            let label = names[key] ?? key.capitalized
             guard timeout.isFinite, DaemonSettings.timeoutRange.contains(timeout) else {
-                throw DaemonConfigError.invalid("\(provider.displayName) 超时须在 5 到 180 秒之间。")
+                throw DaemonConfigError.invalid("\(label) 超时须在 5 到 180 秒之间。")
             }
-            result.timeouts[provider] = timeout
-            let retry = result.retries[provider] ?? DaemonSettings.defaultRetries[provider]!
-            guard DaemonSettings.retryRange.contains(retry) else {
-                throw DaemonConfigError.invalid("\(provider.displayName) 重试次数须在 0 到 3 次之间。")
-            }
-            result.retries[provider] = retry
+            normalizedTimeouts[key] = timeout
         }
+
+        var normalizedRetries: [String: Int] = [:]
+        for (rawKey, retry) in result.retries {
+            guard let key = DaemonProvider.canonical(rawKey) else {
+                throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
+            }
+            let label = names[key] ?? key.capitalized
+            guard DaemonSettings.retryRange.contains(retry) else {
+                throw DaemonConfigError.invalid("\(label) 重试次数须在 0 到 3 次之间。")
+            }
+            normalizedRetries[key] = retry
+        }
+
+        var normalizedLanes: [String: String] = [:]
+        for (rawKey, rawLane) in result.providerLanes {
+            guard let key = DaemonProvider.canonical(rawKey) else {
+                throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
+            }
+            let lane = rawLane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let label = names[key] ?? key.capitalized
+            guard DaemonSettings.validLanes.contains(lane) else {
+                throw DaemonConfigError.invalid("\(label) 通道类型须为 fast 或 slow。")
+            }
+            normalizedLanes[key] = lane
+        }
+
+        for meta in active {
+            if normalizedTimeouts[meta.id] == nil {
+                normalizedTimeouts[meta.id] = meta.defaultTimeout
+            }
+            if normalizedRetries[meta.id] == nil {
+                normalizedRetries[meta.id] = meta.defaultRetries
+            }
+            if normalizedLanes[meta.id] == nil {
+                normalizedLanes[meta.id] = DaemonSettings.validLanes.contains(meta.defaultLane) ? meta.defaultLane : "fast"
+            }
+        }
+
+        result.timeouts = normalizedTimeouts
+        result.retries = normalizedRetries
+        result.providerLanes = normalizedLanes
         return result
     }
 }
@@ -115,10 +187,16 @@ struct DaemonSettings: Equatable {
 final class DaemonConfigStore {
     static let fileName = "daemon-config.json"
     static let lockFileName = "daemon-config.json.lock"
+    static let snapshotFileName = "quota-snapshot.json"
 
     static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/ai-quota-hud/\(fileName)")
+    }
+
+    static var defaultSnapshotURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/ai-quota-hud/\(snapshotFileName)")
     }
 
     let fileURL: URL
@@ -131,14 +209,61 @@ final class DaemonConfigStore {
         fileURL.deletingLastPathComponent().appendingPathComponent(DaemonConfigStore.lockFileName)
     }
 
-    func load() throws -> DaemonSettings {
+    static func readRegistry(from snapshotURL: URL?) -> [DaemonProviderMeta]? {
+        guard let snapshotURL,
+              let data = try? Data(contentsOf: snapshotURL),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any] else {
+            return nil
+        }
+        let parsed = DaemonProviderMeta.parseList(from: root)
+        return parsed.isEmpty ? nil : parsed
+    }
+
+    static func loadRegistry(from snapshotURL: URL?) -> [DaemonProviderMeta] {
+        readRegistry(from: snapshotURL) ?? DaemonProviderMeta.builtInDefaults
+    }
+
+    static func effectiveProviders(
+        registry: [DaemonProviderMeta],
+        settings: DaemonSettings
+    ) -> [DaemonProviderMeta] {
+        var result = registry.isEmpty ? DaemonProviderMeta.builtInDefaults : registry
+        var seen = Set(result.map(\.id))
+        let extraKeys = Set(settings.timeouts.keys)
+            .union(settings.retries.keys)
+            .union(settings.providerLanes.keys)
+            .filter { !seen.contains($0) && DaemonProvider.isValidID($0) }
+            .sorted()
+        for key in extraKeys {
+            seen.insert(key)
+            let defaultLane = settings.providerLanes[key] == "slow" ? "slow" : "fast"
+            let defaultTimeout = settings.timeouts[key] ?? 15
+            let defaultRetries = settings.retries[key] ?? 0
+            result.append(DaemonProviderMeta(
+                id: key,
+                displayName: key.capitalized,
+                channelIDs: [key],
+                defaultLane: defaultLane,
+                defaultTimeout: defaultTimeout,
+                defaultRetries: defaultRetries,
+                detected: false
+            ))
+        }
+        return result
+    }
+
+    func load(registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) throws -> DaemonSettings {
         let document = try readDocument()
-        return Self.settings(from: document)
+        return Self.settings(from: document, registry: registry)
     }
 
     @discardableResult
-    func save(_ settings: DaemonSettings) throws -> DaemonSettings {
-        let validated = try settings.validated()
+    func save(
+        _ settings: DaemonSettings,
+        registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults
+    ) throws -> DaemonSettings {
+        let validated = try settings.validated(for: registry)
         try withLock {
             var document = try readDocument()
             document["version"] = DaemonSettings.schemaVersion
@@ -146,11 +271,15 @@ final class DaemonConfigStore {
             document["slow_interval_sec"] = validated.slowIntervalSec
             document["provider_timeouts"] = Self.merged(
                 document["provider_timeouts"],
-                canonical: validated.timeouts.reduce(into: [String: Any]()) { $0[$1.key.rawValue] = $1.value }
+                canonical: validated.timeouts.reduce(into: [String: Any]()) { $0[$1.key] = $1.value }
             )
             document["provider_retries"] = Self.merged(
                 document["provider_retries"],
-                canonical: validated.retries.reduce(into: [String: Any]()) { $0[$1.key.rawValue] = $1.value }
+                canonical: validated.retries.reduce(into: [String: Any]()) { $0[$1.key] = $1.value }
+            )
+            document["provider_lanes"] = Self.merged(
+                document["provider_lanes"],
+                canonical: validated.providerLanes.reduce(into: [String: Any]()) { $0[$1.key] = $1.value }
             )
             let data = try JSONSerialization.data(
                 withJSONObject: document,
@@ -162,8 +291,8 @@ final class DaemonConfigStore {
     }
 
     @discardableResult
-    func reset() throws -> DaemonSettings {
-        try save(DaemonSettings.defaults)
+    func reset(registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) throws -> DaemonSettings {
+        try save(DaemonSettings.defaults(for: registry), registry: registry)
     }
 
     // MARK: - Internals
@@ -184,8 +313,11 @@ final class DaemonConfigStore {
         return document
     }
 
-    private static func settings(from document: [String: Any]) -> DaemonSettings {
-        var settings = DaemonSettings.defaults
+    private static func settings(
+        from document: [String: Any],
+        registry: [DaemonProviderMeta]
+    ) -> DaemonSettings {
+        var settings = DaemonSettings.defaults(for: registry)
         if let value = number(document["fast_interval_sec"]),
            DaemonSettings.fastIntervalRange.contains(value) {
             settings.fastIntervalSec = value
@@ -208,6 +340,15 @@ final class DaemonConfigStore {
                       let count = number(value), count == count.rounded(),
                       DaemonSettings.retryRange.contains(Int(count)) else { continue }
                 settings.retries[provider] = Int(count)
+            }
+        }
+        if let raw = document["provider_lanes"] as? [String: Any] {
+            for (key, value) in raw {
+                guard let provider = DaemonProvider.canonical(key),
+                      let rawLane = value as? String else { continue }
+                let lane = rawLane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard DaemonSettings.validLanes.contains(lane) else { continue }
+                settings.providerLanes[provider] = lane
             }
         }
         return settings

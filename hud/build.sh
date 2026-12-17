@@ -47,7 +47,7 @@ run_tests() (
     "$BUILD_DIR/UnifiedRuntimeTests"
     echo "== building and running daemon config tests =="
     swiftc -O -target "$TARGET_TRIPLE" \
-        -o "$BUILD_DIR/DaemonConfigTests" "${DAEMON_CONFIG_SOURCES[@]}" Tests/DaemonConfigTests.swift
+        -o "$BUILD_DIR/DaemonConfigTests" Sources/Models.swift "${DAEMON_CONFIG_SOURCES[@]}" Tests/DaemonConfigTests.swift
     "$BUILD_DIR/DaemonConfigTests"
 )
 

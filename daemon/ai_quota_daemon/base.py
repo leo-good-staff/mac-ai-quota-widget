@@ -5,8 +5,29 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .schema import CHANNEL_META, CreditsInfo, GaugeWindow, sort_and_dedupe_gauges, utc_iso
+
+
+def _resolve_channel_meta(
+    channel_id: str,
+    provider: str | None = None,
+    name: str | None = None,
+) -> tuple[str, str]:
+    default_provider, default_name = CHANNEL_META.get(
+        channel_id, (channel_id, channel_id.title())
+    )
+    return (provider or default_provider, name or default_name)
+
+
+class _DefaultDisplayName:
+    """Non-data descriptor yielding provider_id.title() unless overridden."""
+
+    def __get__(self, instance: Any, owner: Any = None) -> str:
+        target = instance if instance is not None else owner
+        pid = getattr(target, "provider_id", "")
+        return str(pid).title() if pid else ""
 
 
 @dataclass
@@ -36,12 +57,14 @@ class ChannelResult:
         credits: CreditsInfo | None = None,
         updated_at: str | None = None,
         detail: str | None = None,
+        provider: str | None = None,
+        name: str | None = None,
     ) -> "ChannelResult":
-        provider, name = CHANNEL_META[channel_id]
+        resolved_provider, resolved_name = _resolve_channel_meta(channel_id, provider, name)
         return cls(
             id=channel_id,
-            provider=provider,
-            name=name,
+            provider=resolved_provider,
+            name=resolved_name,
             detected=True,
             status="ok",
             error_code=None,
@@ -60,12 +83,14 @@ class ChannelResult:
         *,
         detected: bool = True,
         detail: str | None = None,
+        provider: str | None = None,
+        name: str | None = None,
     ) -> "ChannelResult":
-        provider, name = CHANNEL_META[channel_id]
+        resolved_provider, resolved_name = _resolve_channel_meta(channel_id, provider, name)
         return cls(
             id=channel_id,
-            provider=provider,
-            name=name,
+            provider=resolved_provider,
+            name=resolved_name,
             detected=detected,
             status=status,
             error_code=error_code,
@@ -76,12 +101,18 @@ class ChannelResult:
         )
 
     @classmethod
-    def not_configured(cls, channel_id: str) -> "ChannelResult":
-        provider, name = CHANNEL_META[channel_id]
+    def not_configured(
+        cls,
+        channel_id: str,
+        *,
+        provider: str | None = None,
+        name: str | None = None,
+    ) -> "ChannelResult":
+        resolved_provider, resolved_name = _resolve_channel_meta(channel_id, provider, name)
         return cls(
             id=channel_id,
-            provider=provider,
-            name=name,
+            provider=resolved_provider,
+            name=resolved_name,
             detected=False,
             status="not_configured",
             error_code=None,
@@ -96,8 +127,25 @@ class ProviderPlugin(ABC):
 
     provider_id: str
     channel_ids: tuple[str, ...]
+    display_name: Any = _DefaultDisplayName()
     slow: bool = False
-    default_timeout: float = 10.0
+    default_timeout: float = 15.0
+    default_retries: int = 0
+
+    @property
+    def default_lane(self) -> str:
+        return "slow" if self.slow else "fast"
+
+    def to_registry_entry(self, detected: bool) -> dict[str, Any]:
+        return {
+            "id": self.provider_id,
+            "display_name": str(self.display_name),
+            "channel_ids": list(self.channel_ids),
+            "default_lane": self.default_lane,
+            "default_timeout": float(self.default_timeout),
+            "default_retries": int(self.default_retries),
+            "detected": bool(detected),
+        }
 
     @abstractmethod
     def detect(self, home: Path) -> bool:

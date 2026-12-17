@@ -210,8 +210,8 @@ class ChannelQuota:
     credits: CreditsInfo | None = None
 
     def __post_init__(self) -> None:
-        if self.id not in CHANNEL_META:
-            raise ValueError(f"unknown channel id: {self.id!r}")
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError(f"invalid channel id: {self.id!r}")
         if not isinstance(self.detected, bool):
             raise ValueError("detected must be bool")
         if self.status not in VALID_STATUSES:
@@ -260,7 +260,7 @@ class ChannelQuota:
 
     @classmethod
     def not_configured(cls, channel_id: str) -> "ChannelQuota":
-        provider, name = CHANNEL_META[channel_id]
+        provider, name = CHANNEL_META.get(channel_id, (channel_id, channel_id.title()))
         return cls(
             id=channel_id,
             provider=provider,
@@ -280,6 +280,7 @@ class SnapshotV2:
     auto_refresh: dict[str, bool]
     channels: list[ChannelQuota]
     schema_version: int = SCHEMA_VERSION
+    provider_registry: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -294,15 +295,25 @@ class SnapshotV2:
 
         by_id = {ch.id: ch for ch in self.channels}
         ordered: list[ChannelQuota] = []
+        seen: set[str] = set()
         for cid in CHANNEL_ORDER:
             ordered.append(by_id.get(cid) or ChannelQuota.not_configured(cid))
+            seen.add(cid)
+        for ch in self.channels:
+            if ch.id not in seen:
+                ordered.append(ch)
+                seen.add(ch.id)
         self.channels = ordered
+        self.provider_registry = [
+            dict(entry) for entry in (self.provider_registry or []) if isinstance(entry, dict)
+        ]
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "generated_at": self.generated_at,
             "auto_refresh": dict(self.auto_refresh),
+            "provider_registry": [dict(entry) for entry in self.provider_registry],
             "channels": [ch.to_dict() for ch in self.channels],
         }
 
@@ -316,9 +327,16 @@ class SnapshotV2:
         if not isinstance(raw_channels, list):
             raise ValueError("channels must be a list")
         channels = [ChannelQuota.from_dict(ch) for ch in raw_channels]
+        raw_registry = data.get("provider_registry")
+        registry = (
+            [dict(item) for item in raw_registry if isinstance(item, dict)]
+            if isinstance(raw_registry, list)
+            else []
+        )
         return cls(
             schema_version=SCHEMA_VERSION,
             generated_at=str(data.get("generated_at") or utc_iso()),
             auto_refresh=dict(data.get("auto_refresh") or {}),
             channels=channels,
+            provider_registry=registry,
         )

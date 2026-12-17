@@ -184,25 +184,33 @@ def _cmd_config(args: argparse.Namespace) -> int:
         elif action == "set":
             timeouts: dict[str, float] = {}
             retries: dict[str, int] = {}
+            lanes: dict[str, str] = {}
             for raw in args.timeout or []:
                 key, value = parse_provider_assignment(raw, kind="timeout")
                 timeouts[key] = value
             for raw in args.retry or []:
                 key, value = parse_provider_assignment(raw, kind="retry")
                 retries[key] = value
+            for raw in args.lane or []:
+                key, value = parse_provider_assignment(raw, kind="lane")
+                lanes[key] = value
             if (
                 args.fast_interval is None
                 and args.slow_interval is None
                 and not timeouts
                 and not retries
+                and not lanes
             ):
-                sys.stderr.write("error: nothing to set; pass --fast-interval/--slow-interval/--timeout/--retry\n")
+                sys.stderr.write(
+                    "error: nothing to set; pass --fast-interval/--slow-interval/--timeout/--retry/--lane\n"
+                )
                 return 2
             update_daemon_config(
                 fast_interval_sec=args.fast_interval,
                 slow_interval_sec=args.slow_interval,
                 provider_timeouts=timeouts,
                 provider_retries=retries,
+                provider_lanes=lanes,
             )
             sys.stdout.write("daemon-config.json updated (daemon hot-reloads; no restart needed)\n")
     except DaemonConfigError as exc:
@@ -222,6 +230,9 @@ def _cmd_config(args: argparse.Namespace) -> int:
         sys.stdout.write(f"  {key}: {value:g}\n")
     sys.stdout.write("provider_retries:\n")
     for key, value in payload["provider_retries"].items():
+        sys.stdout.write(f"  {key}: {value}\n")
+    sys.stdout.write("provider_lanes:\n")
+    for key, value in payload["provider_lanes"].items():
         sys.stdout.write(f"  {key}: {value}\n")
     return 0
 
@@ -291,11 +302,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--fast-interval", type=float, default=None,
                        help="Fast-lane poll interval in seconds (60-3600)")
     p_cfg.add_argument("--slow-interval", type=float, default=None,
-                       help="Slow-lane (Antigravity) poll interval in seconds (60-7200)")
+                       help="Slow-lane poll interval in seconds (60-7200)")
     p_cfg.add_argument("--timeout", action="append", metavar="PROVIDER=SEC", default=None,
                        help="Per-provider timeout in seconds (5-180); repeatable")
     p_cfg.add_argument("--retry", action="append", metavar="PROVIDER=N", default=None,
                        help="Per-provider timeout retries (0-3); repeatable")
+    p_cfg.add_argument("--lane", action="append", metavar="PROVIDER=fast|slow", default=None,
+                       help="Per-provider polling lane (fast or slow); repeatable")
     p_cfg.add_argument("--json", action="store_true", help="Output JSON")
     p_cfg.set_defaults(func=_cmd_config)
 

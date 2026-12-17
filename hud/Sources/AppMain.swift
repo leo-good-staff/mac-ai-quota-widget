@@ -97,7 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onOpenDaemonSettings = { [weak self] in
             guard let self else { return }
             self.state.collapsed = false
-            self.daemonSettingsModel.reload()
+            self.daemonSettingsModel.reload(registry: self.loader.widget?.providerRegistry)
             self.state.activePage = .daemonSettings
             if !self.panel.isVisible { self.snapBelowStatusItem() }
         }

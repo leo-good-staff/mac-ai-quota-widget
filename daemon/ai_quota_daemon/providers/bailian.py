@@ -87,8 +87,10 @@ def _parse_credits(node: dict[str, Any]) -> CreditsInfo | None:
 class BailianProvider(ProviderPlugin):
     provider_id = "alibabatokenplan"
     channel_ids = ("alibabatokenplan",)
+    display_name = "百炼"
     slow = False
-    default_timeout = 25.0
+    default_timeout = 30.0
+    default_retries = 0
 
     def detect(self, home: Path) -> bool:
         return find_executable("bl", home, env_var="BL_BIN") is not None

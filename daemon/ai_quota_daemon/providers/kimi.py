@@ -388,8 +388,10 @@ def _call_kimi_usage_api(access_token: str, timeout: float) -> dict[str, Any]:
 class KimiProvider(ProviderPlugin):
     provider_id = "kimi"
     channel_ids = ("kimi",)
+    display_name = "Kimi"
     slow = False
-    default_timeout = 10.0
+    default_timeout = 15.0
+    default_retries = 0
 
     def detect(self, home: Path) -> bool:
         return find_kimi_credentials(home) is not None

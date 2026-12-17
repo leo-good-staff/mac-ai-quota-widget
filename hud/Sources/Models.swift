@@ -67,10 +67,73 @@ struct ChannelQuota: Equatable {
     }
 }
 
+struct DaemonProviderMeta: Equatable, Identifiable {
+    let id: String
+    let displayName: String
+    let channelIDs: [String]
+    let defaultLane: String
+    let defaultTimeout: Double
+    let defaultRetries: Int
+    let detected: Bool
+
+    static let builtInDefaults: [DaemonProviderMeta] = [
+        DaemonProviderMeta(id: "codex", displayName: "Codex", channelIDs: ["codex"],
+                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
+        DaemonProviderMeta(id: "antigravity", displayName: "Antigravity", channelIDs: ["agy-gemini", "agy-claude"],
+                           defaultLane: "slow", defaultTimeout: 45, defaultRetries: 1, detected: false),
+        DaemonProviderMeta(id: "kimi", displayName: "Kimi", channelIDs: ["kimi"],
+                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
+        DaemonProviderMeta(id: "alibabatokenplan", displayName: "百炼", channelIDs: ["alibabatokenplan"],
+                           defaultLane: "fast", defaultTimeout: 30, defaultRetries: 0, detected: false),
+        DaemonProviderMeta(id: "minimax", displayName: "MiniMax", channelIDs: ["minimax"],
+                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
+        DaemonProviderMeta(id: "workbuddy", displayName: "WorkBuddy", channelIDs: ["workbuddy"],
+                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
+    ]
+
+    static func parseList(from root: [String: Any]) -> [DaemonProviderMeta] {
+        guard let rawList = root["provider_registry"] as? [[String: Any]] else { return [] }
+        var seen = Set<String>()
+        var result: [DaemonProviderMeta] = []
+        for item in rawList {
+            guard let rawID = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !rawID.isEmpty,
+                  seen.insert(rawID).inserted else { continue }
+            let rawName = (item["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = (rawName?.isEmpty == false) ? rawName! : rawID.capitalized
+            let rawChannels = (item["channel_ids"] as? [String])?.filter { !$0.isEmpty }
+            let channelIDs = (rawChannels?.isEmpty == false) ? rawChannels! : [rawID]
+            let rawLane = (item["default_lane"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let defaultLane = (rawLane == "slow") ? "slow" : "fast"
+            let rawTimeout = ParserUtil.num(item["default_timeout"]) ?? 15
+            let defaultTimeout = (rawTimeout.isFinite && (5...180).contains(rawTimeout)) ? rawTimeout : 15
+            let rawRetries = ParserUtil.num(item["default_retries"]).map { Int($0.rounded()) } ?? 0
+            let defaultRetries = (0...3).contains(rawRetries) ? rawRetries : 0
+            let detected: Bool
+            if let detNum = item["detected"] as? NSNumber, CFGetTypeID(detNum) == CFBooleanGetTypeID() {
+                detected = detNum.boolValue
+            } else {
+                detected = false
+            }
+            result.append(DaemonProviderMeta(
+                id: rawID,
+                displayName: displayName,
+                channelIDs: channelIDs,
+                defaultLane: defaultLane,
+                defaultTimeout: defaultTimeout,
+                defaultRetries: defaultRetries,
+                detected: detected
+            ))
+        }
+        return result
+    }
+}
+
 struct WidgetSnapshot: Equatable {
     let generatedAt: Date?
     let channels: [ChannelQuota]
     var autoRefreshEnabled: Bool? = nil // nil denotes a legacy widget snapshot
+    var providerRegistry: [DaemonProviderMeta] = []
 
     // Keep the source card's timestamp across refreshes, never the newer root's timestamp.
     func preservingAntigravity(from other: WidgetSnapshot?, previous: WidgetSnapshot?,
@@ -1142,7 +1205,9 @@ enum QuotaSnapshotV2Parser {
             return card
         }
         let auto = root["auto_refresh"] as? [String: Any]
+        let registry = DaemonProviderMeta.parseList(from: root)
         return WidgetSnapshot(generatedAt: ParserUtil.parseISO(root["generated_at"]), channels: channels,
-                              autoRefreshEnabled: auto?["enabled"] as? Bool ?? true)
+                              autoRefreshEnabled: auto?["enabled"] as? Bool ?? true,
+                              providerRegistry: registry)
     }
 }

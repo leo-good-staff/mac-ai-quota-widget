@@ -134,8 +134,10 @@ def _fetch_package_reset_ts(
 class WorkBuddyProvider(ProviderPlugin):
     provider_id = "workbuddy"
     channel_ids = ("workbuddy",)
+    display_name = "WorkBuddy"
     slow = False
-    default_timeout = 10.0
+    default_timeout = 15.0
+    default_retries = 0
 
     def detect(self, home: Path) -> bool:
         cookie, bearer, _ua, _label = resolve_workbuddy_session(home)

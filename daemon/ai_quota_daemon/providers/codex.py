@@ -184,8 +184,10 @@ def _fetch_ao_fallback(base_url: str, timeout: float) -> tuple[list[GaugeWindow]
 class CodexProvider(ProviderPlugin):
     provider_id = "codex"
     channel_ids = ("codex",)
+    display_name = "Codex"
     slow = False
-    default_timeout = 10.0
+    default_timeout = 15.0
+    default_retries = 0
 
     def detect(self, home: Path) -> bool:
         if codex_auth_path(home).is_file():

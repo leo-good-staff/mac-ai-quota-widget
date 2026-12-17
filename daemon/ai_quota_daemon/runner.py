@@ -22,14 +22,7 @@ from .config import (
     load_daemon_config,
 )
 from .credentials import resolve_home, sanitize_error_text
-from .providers import (
-    AntigravityProvider,
-    BailianProvider,
-    CodexProvider,
-    KimiProvider,
-    MiniMaxProvider,
-    WorkBuddyProvider,
-)
+from .providers import builtin_plugins
 from .scheduler import (
     compute_next_interval,
     is_auto_refresh_enabled,
@@ -66,14 +59,21 @@ class PluginRunStats:
 
 
 def default_plugins() -> tuple[ProviderPlugin, ...]:
-    return (
-        CodexProvider(),
-        AntigravityProvider(),
-        KimiProvider(),
-        BailianProvider(),
-        MiniMaxProvider(),
-        WorkBuddyProvider(),
-    )
+    return builtin_plugins()
+
+
+def _split_lanes(
+    active_plugins: Sequence[ProviderPlugin],
+    cfg: DaemonConfig,
+) -> tuple[list[ProviderPlugin], list[ProviderPlugin]]:
+    fast: list[ProviderPlugin] = []
+    slow: list[ProviderPlugin] = []
+    for plugin in active_plugins:
+        if cfg.lane_for(plugin.provider_id, default_slow=plugin.slow) == "slow":
+            slow.append(plugin)
+        else:
+            fast.append(plugin)
+    return fast, slow
 
 
 def filter_plugins(
@@ -106,14 +106,22 @@ def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float) -> list[Chan
         results = plugin.fetch(home, timeout)
         if not results:
             return [
-                ChannelResult.failure(cid, "error", "parse", detected=True)
+                ChannelResult.failure(
+                    cid, "error", "parse", detected=True,
+                    provider=plugin.provider_id,
+                    name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+                )
                 for cid in plugin.channel_ids
             ]
         return results
     except Exception as exc:
         msg = sanitize_error_text(str(exc))
         return [
-            ChannelResult.failure(cid, "error", "network", detected=True, detail=msg)
+            ChannelResult.failure(
+                cid, "error", "network", detected=True, detail=msg,
+                provider=plugin.provider_id,
+                name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+            )
             for cid in plugin.channel_ids
         ]
 
@@ -157,6 +165,7 @@ def run_refresh(
     stream: bool = False,
     out_stream: TextIO | None = None,
     plugins: Sequence[ProviderPlugin] | None = None,
+    registry_plugins: Sequence[ProviderPlugin] | None = None,
     lock_timeout: float = 0.0,
     lock_checker: Callable[[], bool] | None = None,
     config: DaemonConfig | None = None,
@@ -170,14 +179,18 @@ def run_refresh(
     call so a config change applies to the very next pass without a restart.
     """
     resolved_home = resolve_home(home)
-    selected = filter_plugins(plugins or default_plugins(), provider_filter)
+    all_registered = list(registry_plugins or plugins or default_plugins())
+    selected = filter_plugins(plugins or all_registered, provider_filter)
     target_stream = (out_stream or sys.stdout) if stream else None
-    active_config = config if config is not None else load_daemon_config(home)
+    active_config = (
+        config if config is not None else load_daemon_config(home, plugins=all_registered)
+    )
 
     with acquire_refresh_lock(home, timeout=lock_timeout):
         auto_enabled = is_auto_refresh_enabled(home)
         screen_locked = bool(lock_checker()) if lock_checker is not None else is_screen_locked()
 
+        detected_map: dict[str, bool] = {}
         detected_plugins: list[ProviderPlugin] = []
         undetected_results: list[ChannelResult] = []
         for plugin in selected:
@@ -186,11 +199,29 @@ def run_refresh(
                 is_det = bool(plugin.detect(resolved_home))
             except Exception:
                 is_det = False
+            detected_map[plugin.provider_id] = is_det
             if is_det:
                 detected_plugins.append(plugin)
             else:
                 for cid in plugin.channel_ids:
-                    undetected_results.append(ChannelResult.not_configured(cid))
+                    undetected_results.append(
+                        ChannelResult.not_configured(
+                            cid,
+                            provider=plugin.provider_id,
+                            name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+                        )
+                    )
+
+        registry_entries: list[dict[str, object]] = []
+        for plugin in all_registered:
+            if plugin.provider_id in detected_map:
+                is_det = detected_map[plugin.provider_id]
+            else:
+                try:
+                    is_det = bool(plugin.detect(resolved_home))
+                except Exception:
+                    is_det = False
+            registry_entries.append(plugin.to_registry_entry(is_det))
 
         pending = [p.provider_id for p in detected_plugins]
 
@@ -220,6 +251,7 @@ def run_refresh(
                     undetected_results,
                     auto_refresh_enabled=auto_enabled,
                     screen_locked=screen_locked,
+                    provider_registry=registry_entries,
                 )
                 save_snapshot(snap, home)
 
@@ -230,8 +262,12 @@ def run_refresh(
                         _run_plugin,
                         plugin,
                         resolved_home,
-                        timeout=active_config.timeout_for(plugin.provider_id),
-                        retries=active_config.retries_for(plugin.provider_id),
+                        timeout=active_config.timeout_for(
+                            plugin.provider_id, default_timeout=plugin.default_timeout
+                        ),
+                        retries=active_config.retries_for(
+                            plugin.provider_id, default_retries=plugin.default_retries
+                        ),
                         retry_delay_sec=retry_delay_sec,
                         sleep_fn=sleep_fn,
                     ): plugin
@@ -249,12 +285,16 @@ def run_refresh(
                                 "network",
                                 detected=True,
                                 detail=sanitize_error_text(str(exc)),
+                                provider=plugin.provider_id,
+                                name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
                             )
                             for cid in plugin.channel_ids
                         ]
                         stats = PluginRunStats(
                             provider_id=plugin.provider_id,
-                            timeout_sec=active_config.timeout_for(plugin.provider_id),
+                            timeout_sec=active_config.timeout_for(
+                                plugin.provider_id, default_timeout=plugin.default_timeout
+                            ),
                             elapsed_sec=0.0,
                             retried=0,
                             timed_out=False,
@@ -270,6 +310,7 @@ def run_refresh(
                                 res_list,
                                 auto_refresh_enabled=auto_enabled,
                                 screen_locked=screen_locked,
+                                provider_registry=registry_entries,
                             )
                             save_snapshot(snap, home)
                         cids = {r.id for r in res_list}
@@ -292,6 +333,7 @@ def run_refresh(
                 all_results if not stream else [],
                 auto_refresh_enabled=is_auto_refresh_enabled(home),
                 screen_locked=screen_locked,
+                provider_registry=registry_entries,
             )
             save_snapshot(final_snap, home)
 
@@ -344,8 +386,6 @@ def run_daemon(
     """
     stopper = stop_event or threading.Event()
     active_plugins = list(plugins or default_plugins())
-    fast_plugins = [p for p in active_plugins if not p.slow]
-    slow_plugins = [p for p in active_plugins if p.slow]
 
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:
@@ -360,19 +400,28 @@ def run_daemon(
     last_fast_at: float | None = None
     last_slow_at: float | None = None
     last_skip_reason: str | None = None
-    config = load_daemon_config(home)
+    config = load_daemon_config(home, plugins=active_plugins)
+    fast_plugins, slow_plugins = _split_lanes(active_plugins, config)
     config_stamp = (config_mtime_ns(home), config.fingerprint())
 
     while not stopper.is_set():
         # Hot reload: daemon-config.json is re-read on every loop pass (at most
-        # every 5s), so a shortened interval takes effect without a restart.
-        current = load_daemon_config(home)
+        # every 5s), so interval or lane changes take effect without a restart.
+        current = load_daemon_config(home, plugins=active_plugins)
         stamp = (config_mtime_ns(home), current.fingerprint())
         if stamp != config_stamp:
             previous = config
             config = current
             config_stamp = stamp
             now = time.monotonic()
+            new_fast, new_slow = _split_lanes(active_plugins, current)
+            if (
+                [p.provider_id for p in new_fast] != [p.provider_id for p in fast_plugins]
+                or [p.provider_id for p in new_slow] != [p.provider_id for p in slow_plugins]
+            ):
+                fast_plugins, slow_plugins = new_fast, new_slow
+                slow_ids = ", ".join(p.provider_id for p in slow_plugins)
+                append_daemon_log(f"hot reload: provider lanes updated (slow=[{slow_ids}])", home)
             if (
                 fast_plugins
                 and last_fast_at is not None
@@ -432,6 +481,7 @@ def run_daemon(
                 snap = run_refresh(
                     home,
                     plugins=due_plugins,
+                    registry_plugins=active_plugins,
                     lock_timeout=2.0,
                     lock_checker=lock_checker,
                     config=config,
