@@ -7,7 +7,7 @@
     "provider": {"enum": ["codex", "agy-gemini", "agy-claude", "kimi-code", "bailian", "minimax", "codebuddy"]},
     "status": {"enum": ["ok", "no_active_account", "auth_not_authorized", "capacity_unknown", "auth_invalid", "probe_denied", "auth_required", "token_expired", "session_expired", "no_credentials", "timeout", "error", "parse_error", "no_bucket", "no_quota_data", "empty_windows", "zero_total", "agy_not_installed", "bl_not_installed", "http_4xx", "http_5xx", "other"]},
     "status_class": {"enum": ["ok", "auth_exec", "probe_denied", "capacity_unknown", "transient", "config"]},
-    "source": {"enum": ["ao/agents/codex/accounts", "agy -p /usage", "agy statusLine", "api.kimi.com/coding/v1/usages", "bl usage token-plan", "coding_plan/remains", "workbuddy.cn/billing/meter", "widget_snapshot", "manual_override", "v1", "unknown"]},
+    "source": {"enum": ["ao/agents/codex/accounts", "agy -p /usage", "agy statusLine", "api.kimi.com/coding/v1/usages", "bl usage token-plan", "coding_plan/remains", "workbuddy.cn/billing/meter", "widget_snapshot", "daemon_snapshot", "manual_override", "v1", "unknown"]},
     "remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
     "cycle_period": {"enum": ["weekly", "monthly", null]},
     "cycle_reset_at": {"type": ["number", "null"]},

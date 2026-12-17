@@ -55,7 +55,7 @@ curl --noproxy '*' --fail http://127.0.0.1:17786/v1/snapshot
 ```
 
 仅监听 IPv4 回环。GET /health 返回 200 和 `{"ok":true}`，仅表示服务可达。
-GET /v1/snapshot 返回 200、application/json、Cache-Control: no-store。约每 10 秒更新。
+GET /v1/snapshot 返回 200、application/json、Cache-Control: no-store。服务检测到余量快照、配速、路由或 Watchdog 状态文件变化时重新计算，输入不变时每 30 秒更新。
 rotation 是 worker 视图，rotation_roles 按角色索引。每个视图含 state、candidates、
 preview（最多三次预览）、window_minutes 和 omitted_count。候选含 model、provider、
 quota_pct（0–100 或 null）、quota_state、eligible、score 和 pacing。
@@ -67,6 +67,15 @@ aligned、drift、unverified 或 unknown。未知路径返回 404，非本机 Ho
 - 空候选时用 `python3 -m json.tool ~/.config/ai-quota-hud/MODEL-POOLS.json` 校验配置，检查 enabled 和本机 AO 状态。额度缺失时检查核心 daemon 快照。
 - 服务读取本机模型池、路由状态和 daemon 快照，向本机 AO 查询活动任务与 Codex 对齐状态。输出限定为状态字段。本机其他进程可能访问路由信息，不要对外代理端口。
 - scripts/ 内模型池管理命令有独立权限和副作用，服务仅调用 rotation --dashboard 与 watchdog daemon status。不要把脚本作为远程执行入口。独立测试需 pytest、jsonschema，在本目录运行 `python3 -m pytest -q`。
+
+## 余量来源
+
+仪表盘只读 `~/.config/ai-quota-hud/quota-snapshot.json`，可用 `AI_QUOTA_SNAPSHOT_FILE` 覆盖路径。
+快照须为 v2，文件生成时间和渠道观测时间均在最近 30 分钟内。只采纳状态为 `ok` 的有效百分比，
+多周期取最低余量，同时保留周、月重置时间和可用积分。缺失或过期时仪表盘显示未知，不主动请求供应商。
+
+独立运行 `ao-pool.py` 时，常规查询按观测时间在快照和有效本地缓存之间择新，
+认证阻断和手动覆盖优先。没有可用快照的渠道沿用原探测策略，显式 `quota --refresh` 可强制探测。
 
 ## 按渠道切换降速保护
 

@@ -26,6 +26,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from ao_widget_snapshot import daemon_managed
+
 ROUTING_IDS = ("codex", "antigravity", "kimi", "bailian", "minimax", "workbuddy_billing")
 EXEC_IDS = ("minimax_exec",)
 MONITOR_IDS = ("codex_device", "minimax_harness", "workbuddy_chrome")
@@ -70,6 +72,8 @@ def probes_path(home: str | pathlib.Path | None = None) -> pathlib.Path:
 
 
 def agy_probes_passed(home: str | pathlib.Path | None = None) -> tuple[bool, bool]:
+    if daemon_managed(_home(home)):
+        return False, False
     p = probes_path(home=home)
     if not p.is_file():
         return (False, False)
@@ -319,11 +323,13 @@ def _stat_tuple(label: str, p: pathlib.Path) -> tuple:
 
 
 def _minimax_paths(home: pathlib.Path) -> list[tuple[str, pathlib.Path]]:
-    return [
+    paths = [
         ("ao_kimi_toml", home / ".ao/data/kimi/config.toml"),
         ("kimi_code_toml", home / ".kimi-code/config.toml"),
-        ("harness_yaml", home / _HARNESS_REL / "minimax-coding-plan.yaml"),
     ]
+    if not daemon_managed(home):
+        paths.append(("harness_yaml", home / _HARNESS_REL / "minimax-coding-plan.yaml"))
+    return paths
 
 
 def _read_toml_minimax_key(p: pathlib.Path) -> str | None:
@@ -377,6 +383,9 @@ def resolve_minimax_key(home=None) -> tuple[str | None, str]:
 
 def resolve_workbuddy_billing(home=None) -> tuple[str | None, str | None, str | None, str]:
     h = _home(home)
+    if daemon_managed(h):
+        # The daemon owns WorkBuddy. Never read browser or session credentials here.
+        return None, None, None, "missing"
     for label, p in (
         ("harness_yaml", h / _HARNESS_REL / "workbuddy-billing.yaml"),
         ("state_json", h / ".ao/state/workbuddy-billing.json"),
@@ -416,6 +425,11 @@ def resolve_workbuddy_billing(home=None) -> tuple[str | None, str | None, str | 
 def watch_signature(identity_id: str, home=None) -> tuple:
     """仅 stat，零网络、零子进程。"""
     h = _home(home)
+    if daemon_managed(h):
+        if identity_id in ("minimax_harness", "workbuddy_chrome"):
+            return ()
+        if identity_id == "workbuddy_billing":
+            return (_stat_tuple("wb_session", h / ".config/ai-quota-hud/workbuddy-session.json"),)
     if identity_id in ("codex", "codex_device"):
         return (_stat_tuple("codex_auth", h / ".codex/auth.json"),)
     if identity_id == "kimi":
@@ -502,6 +516,8 @@ def _security_bin() -> str:
 
 def antigravity_attributes(home=None, *, timeout: float = 3.0) -> dict[str, str] | None:
     """钥匙串 svce=gemini 属性只读（禁 -g/-w）。返回 {acct, cdat, mdat} 或 None。"""
+    if daemon_managed(_home(home)):
+        return None
     try:
         p = subprocess.run(
             [_security_bin(), "find-generic-password", "-s", "gemini"],
@@ -669,6 +685,8 @@ def identity(identity_id: str, *, home=None, ao_api_base=None, timeout: float = 
         fp_full = fp_from_material(identity_id, material, salt_mode=salt_mode) if material is not None else None
         return Fingerprint(identity_id, fp_full, status, source, wsig, soft, read_at)
 
+    if identity_id in ("minimax_harness", "workbuddy_chrome", "antigravity") and daemon_managed(h):
+        return make(None, "unsupported", "missing")
     if identity_id == "codex":
         return codex_account_info(home=h, ao_api_base=ao_api_base, timeout=timeout, salt_mode=salt_mode)["fp"]
     if identity_id == "codex_device":
@@ -710,7 +728,7 @@ def identity(identity_id: str, *, home=None, ao_api_base=None, timeout: float = 
         key, label = resolve_minimax_key(h)
         status = "ok" if key else "missing"
         exec_key = _read_toml_minimax_key(h / ".ao/data/kimi/config.toml")
-        harness_key = _read_yaml_minimax_key(h / _HARNESS_REL / "minimax-coding-plan.yaml")
+        harness_key = None if daemon_managed(h) else _read_yaml_minimax_key(h / _HARNESS_REL / "minimax-coding-plan.yaml")
         if exec_key and harness_key and exec_key != harness_key:
             status = "sources_diverged"  # 执行源与 Harness 分叉告警，仍保留执行优先已证指纹
         return make(key, status, label)

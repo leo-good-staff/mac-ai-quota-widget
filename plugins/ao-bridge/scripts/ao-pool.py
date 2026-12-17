@@ -41,7 +41,10 @@ import uuid
 from typing import Any
 
 import ao_account_fp as fp
-from ao_widget_snapshot import NATIVE_SNAPSHOT_TIMEOUT_SEC, read_widget_snapshot
+from ao_widget_snapshot import (
+    NATIVE_SNAPSHOT_TIMEOUT_SEC, daemon_managed, daemon_quotas, daemon_snapshot_path as _daemon_snapshot_v2_path,
+    read_widget_snapshot, to_epoch_sec as _to_epoch_sec,
+)
 
 SCRIPT_REAL = pathlib.Path(os.path.realpath(__file__))
 DEFAULT_POOLS_FALLBACK = pathlib.Path.home() / ".config/ai-quota-hud/MODEL-POOLS.json"
@@ -136,7 +139,7 @@ PUBLIC_STATUS_ENUM = {
 PUBLIC_SOURCE_ENUM = {
     "ao/agents/codex/accounts", "agy -p /usage", "agy statusLine", "api.kimi.com/coding/v1/usages",
     "bl usage token-plan", "coding_plan/remains", "workbuddy.cn/billing/meter", "widget_snapshot",
-    "manual_override", "v1", "unknown",
+    "daemon_snapshot", "manual_override", "v1", "unknown",
 }
 ERROR_CLASS_ENUM = {"timeout", "network", "http", "parse", "auth", "config"}
 OVERRIDE_REASON_ENUM = {"session_signal", "manual", "identity_mismatch", "expired"}
@@ -376,30 +379,6 @@ def _local_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _to_epoch_sec(ts_or_iso: Any) -> float | None:
-    """将 Unix 秒/毫秒或 ISO-8601 字符串转为 Unix epoch 秒；无效或 epoch-0 返回 None。"""
-    if isinstance(ts_or_iso, bool):
-        return None
-    if isinstance(ts_or_iso, (int, float)):
-        if not math.isfinite(ts_or_iso) or ts_or_iso <= 0:
-            return None
-        sec = ts_or_iso / 1000.0 if ts_or_iso > 1e11 else float(ts_or_iso)
-        return round(sec, 3)
-    if isinstance(ts_or_iso, str) and ts_or_iso.strip():
-        s = ts_or_iso.strip()
-        if s.startswith("1970-01-01"):
-            return None
-        try:
-            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            ts = dt.timestamp()
-            return round(ts, 3) if math.isfinite(ts) and ts > 0 else None
-        except ValueError:
-            return None
-    return None
-
-
 def _widget_snapshot_path() -> pathlib.Path:
     env = os.environ.get("AO_POOL_WIDGET_SNAPSHOT_FILE")
     if env:
@@ -442,6 +421,8 @@ def _load_latest_widget_snapshot(
     manual_path: pathlib.Path | None = None,
 ) -> dict[str, Any] | None:
     """只读读取本地两份 widget 快照（兼容格式 原生 + 手动桥接），按 generatedAt 择新。"""
+    if daemon_managed():
+        return None
     a = read_widget_snapshot(
         widget_path or _widget_snapshot_path(), timeout=NATIVE_SNAPSHOT_TIMEOUT_SEC
     )
@@ -508,84 +489,20 @@ def _extract_kimi_monthly_from_local(
     return m_rem, m_reset
 
 
-def _daemon_snapshot_v2_path() -> pathlib.Path:
-    env_home = os.environ.get("AI_QUOTA_HOME", "").strip()
-    if env_home:
-        return pathlib.Path(env_home).expanduser() / "quota-snapshot.json"
-    return pathlib.Path.home() / ".config" / "ai-quota-hud" / "quota-snapshot.json"
-
-
 def _extract_workbuddy_from_v2_snapshot(
     now: float,
     *,
     daemon_snapshot_path: pathlib.Path | None = None,
 ) -> dict[str, Any] | None:
-    snap = _read_json_dict(daemon_snapshot_path or _daemon_snapshot_v2_path())
-    if not isinstance(snap, dict) or snap.get("schema_version") != 2:
+    row = daemon_quotas(daemon_snapshot_path or _daemon_snapshot_v2_path(), now).get("codebuddy")
+    if not row:
         return None
-    channels = snap.get("channels")
-    if not isinstance(channels, list):
-        return None
-    wb: dict[str, Any] | None = None
-    for ch in channels:
-        if isinstance(ch, dict) and ch.get("id") == "workbuddy":
-            wb = ch
-            break
-    if wb is None or wb.get("status") != "ok":
-        return None
-    upd_ts = _to_epoch_sec(wb.get("updated_at") or snap.get("generated_at"))
-    if upd_ts is None or not 0 <= now - upd_ts <= 3600.0:
-        return None
-    pct: float | None = None
-    reset_raw: Any = None
-    gauges = wb.get("gauges")
-    if isinstance(gauges, list):
-        for g in gauges:
-            if not isinstance(g, dict):
-                continue
-            rem = g.get("remaining_pct")
-            if not isinstance(rem, bool) and isinstance(rem, (int, float)) and math.isfinite(rem) and 0 <= float(rem) <= 100:
-                pct = round(float(rem), 1)
-                reset_raw = g.get("resets_at")
-                break
-    if pct is None:
-        return None
-    credits: dict[str, float] = {}
-    cred = wb.get("credits")
-    if isinstance(cred, dict):
-        rem_c = cred.get("remaining")
-        tot_c = cred.get("total")
-        used_c = cred.get("used")
-        if (
-            not isinstance(rem_c, bool)
-            and not isinstance(tot_c, bool)
-            and isinstance(rem_c, (int, float))
-            and isinstance(tot_c, (int, float))
-            and math.isfinite(rem_c)
-            and math.isfinite(tot_c)
-            and float(tot_c) > 0
-            and 0 <= float(rem_c) <= float(tot_c)
-        ):
-            used_val = (
-                float(used_c)
-                if (
-                    not isinstance(used_c, bool)
-                    and isinstance(used_c, (int, float))
-                    and math.isfinite(used_c)
-                    and float(used_c) >= 0
-                )
-                else float(tot_c) - float(rem_c)
-            )
-            credits = {
-                "credits_remaining": float(rem_c),
-                "credits_total": float(tot_c),
-                "credits_used": used_val,
-            }
     return {
-        "credits": credits,
-        "remaining_pct": pct,
-        "cycle_reset_at": _to_epoch_sec(reset_raw),
-        "reset_local": _format_reset_local(reset_raw),
+        "credits": {k: v for k, v in row.items() if k.startswith("credits_")},
+        "remaining_pct": row["remaining_pct"],
+        "cycle_reset_at": row["cycle_reset_at"],
+        "reset_local": _format_reset_local(row["reset_at"]),
+        "observed_at": row["fetched_at"],
     }
 
 
@@ -1801,7 +1718,8 @@ def _fetch_quota_codebuddy(timeout: float = 6.0, **kw) -> dict[str, Any] | None:
         snap_wb = _extract_workbuddy_from_snapshot(now_snap)
         if snap_wb is not None:
             pct = snap_wb["remaining_pct"]
-            return _base_obs("codebuddy", "ok", "ok", now=now_snap, obs_started_at=started,
+            observed = snap_wb.get("observed_at", now_snap)
+            return _base_obs("codebuddy", "ok", "ok", now=observed, obs_started_at=min(started, observed),
                              source="widget_snapshot", identity_source="widget_snapshot",
                              evidence_sig=esig, remaining_pct=pct, detail=f"snapshot {pct:g}%",
                              reset_local=snap_wb["reset_local"], cycle_period="monthly",
@@ -2197,17 +2115,39 @@ def _read_current(**kw) -> tuple[dict[str, str | None], str | None, dict[str, st
     return cur, cur_exec, sig
 
 
+def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, Any]:
+    # A daemon reading has no account fingerprint. Never attach one or persist it.
+    return {
+        "provider": provider, "source": "daemon_snapshot", "effective_source": "probe",
+        "remaining_pct": row["remaining_pct"], "fetched_at": row["fetched_at"],
+        "cycle_period": row["cycle_period"], "cycle_remaining_pct": row["cycle_remaining_pct"],
+        "cycle_reset_at": row["cycle_reset_at"], "monthly_reset_at": row["monthly_reset_at"],
+        "monthly_remaining_pct": row["monthly_remaining_pct"],
+        "status": "ok", "status_class": "ok", "routing_effect": "normal", "quota_state": "measured",
+        "display_pct": row["remaining_pct"], "reset_local": _format_reset_local(row["reset_at"]),
+        "observed_age_s": round(now - row["fetched_at"], 3), "identity_state": "unverified",
+        "account_fp8": None, "fp_match": None, "last_ok": None, "override": None, "error_class": None,
+        "credits_remaining": row.get("credits_remaining"), "credits_total": row.get("credits_total"),
+        "credits_used": row.get("credits_used"),
+    }
+
+
 def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refresh_agy: bool = False,
                 providers: list[str] | None = None, cache_only: bool = False) -> dict[str, dict[str, Any]]:
     with _file_lock(_v2_lock_path()):
         _read_v2_cache_locked()  # 确保 v2 存在（含 v1 种子）
-    if not cache_only:
+    enabled = (os.environ.get("AI_QUOTA_SNAPSHOT_FILE", "").strip()
+               or (pathlib.Path.home() / ".local/bin/ai-quota-daemon").is_file())
+    daemon = daemon_quotas(_daemon_snapshot_v2_path(), time.time()) if enabled else {}
+    targets = providers or list(QUOTA_PROVIDERS)
+    if not cache_only and (force_refresh or any(p not in daemon for p in targets)):
         cur0, _exec0, sig0 = _read_current()
         now = time.time()
-        targets = providers or list(QUOTA_PROVIDERS)
         fast_tasks = []
         need_agy = False
         for prov in targets:
+            if prov in daemon and not force_refresh:
+                continue
             rec = _read_v2_cache()["providers"].get(prov)
             if prov in AGY_PROVIDERS:
                 if refresh_agy and _needs_refresh(prov, rec, cur0.get(prov), sig0.get(prov), now, force_refresh):
@@ -2242,6 +2182,16 @@ def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refre
         views[prov] = _effective_view(prov, cache["providers"].get(prov), cur=cur.get(prov),
                                       cur_exec_minimax=cur_exec, cur_sig=sig.get(prov), ovr=ovr,
                                       monitor_fp_now=monitor_now, now=now)
+        view = views[prov]
+        if prov not in daemon or view["quota_state"] in ("blocked", "override", "override_unbound"):
+            continue
+        row = daemon[prov]
+        cached = cache["providers"].get(prov) or {}
+        last_ok = cached.get("last_ok") or {}
+        if view["quota_state"] in ("measured", "stale") and last_ok.get("observed_at", 0) >= row["fetched_at"]:
+            continue
+        if 0 <= now - row["fetched_at"] <= 1800:
+            views[prov] = _daemon_view(prov, row, now)
     return views
 
 
@@ -4953,22 +4903,10 @@ def cmd_quota(args: argparse.Namespace) -> int:
 
 
 def dashboard_quotas():
-    """Dashboard reads the daemon only. Never initialize account caches or probe providers."""
-    raw = _read_json_dict(_daemon_snapshot_v2_path()) or {}
-    ids = {"kimi":"kimi-code", "alibabatokenplan":"bailian", "workbuddy":"codebuddy"}
-    out = {}
-    for row in raw.get("channels", []):
-        if not isinstance(row, dict) or row.get("status") not in ("ok", "stale"):
-            continue
-        values = [g["remaining_pct"] for g in row.get("gauges", []) if isinstance(g,dict)
-                  and type(g.get("remaining_pct")) in (int,float) and 0 <= g["remaining_pct"] <= 100]
-        if not values:
-            continue
-        key = row.get("id")
-        out[ids.get(key,key)] = {"remaining_pct": min(values),
-                                 "quota_state": "measured" if row["status"] == "ok" else "stale",
-                                 "routing_effect": "normal"}
-    return out
+    """Read daemon data only, without initializing account state or probing."""
+    now = time.time()
+    return {p: _daemon_view(p, row, now)
+            for p, row in daemon_quotas(_daemon_snapshot_v2_path(), now).items()}
 
 
 def cmd_rotation(args: argparse.Namespace) -> int:

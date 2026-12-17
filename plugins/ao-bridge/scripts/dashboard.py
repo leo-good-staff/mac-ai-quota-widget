@@ -14,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from ao_widget_snapshot import snapshot_inputs
+
 VALID_PROVIDERS = {
     "codex",
     "agy-gemini",
@@ -367,8 +369,12 @@ class Dashboard(ThreadingHTTPServer):
         super().__init__(*args, **kwargs)
         self._refresh_lock = threading.Lock()
 
-    def refresh(self):
+    def refresh(self, *, periodic=False):
         with self._refresh_lock:
+            inputs = snapshot_inputs(Path.home())
+            if periodic and inputs == self._inputs and time.monotonic() < self.next_refresh:
+                return self.payload
+            self._inputs = inputs
             return self._build_snapshot()
 
     def _build_snapshot(self):
@@ -380,12 +386,11 @@ class Dashboard(ThreadingHTTPServer):
                 "Cannot project snapshot. Check MODEL-POOLS.json and pool CLI.",
                 file=sys.stderr,
             )
-        self.next_refresh = time.monotonic() + 10
+        self.next_refresh = time.monotonic() + 30
         return self.payload
 
     def service_actions(self):
-        if time.monotonic() >= self.next_refresh:
-            self.refresh()
+        self.refresh(periodic=True)
 
 
 def server(port=17786):

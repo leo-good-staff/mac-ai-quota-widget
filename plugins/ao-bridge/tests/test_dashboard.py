@@ -93,3 +93,24 @@ def test_install(tmp_path):
     assert Path(plistlib.loads(plist.read_bytes())["ProgramArguments"][0]).exists()
     subprocess.run(cmd + ["--uninstall"], env=env, check=True)
     assert not plist.exists() and config.exists()
+
+
+def test_input_changes_and_idle_timeout(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(bridge, "snapshot", lambda: calls.append(1) or {})
+    with bridge.server(0) as srv:
+        srv.service_actions()
+        assert len(calls) == 1
+        assert 29 < srv.next_refresh - bridge.time.monotonic() <= 30
+        for i, name in enumerate((".config/ai-quota-hud/quota-snapshot.json",
+                                  ".ao/state/quota-pacing.json",
+                                  ".ao/state/watchdogs/_global.json"), 2):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            srv.service_actions()
+            srv.service_actions()
+            assert len(calls) == i
+        srv.refresh()
+        assert len(calls) == 5
