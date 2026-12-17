@@ -186,7 +186,9 @@ struct AOCandidate: Equatable, Identifiable {
     let provider: String
     let score: Double
     let quotaPct: Double?
-    let eligible: Bool
+    // Older bridges omit eligibility. Keep the conservative flag for existing consumers.
+    let eligibility: Bool?
+    var eligible: Bool { eligibility ?? false }
     let skipReason: String?
     let pacing: CandidatePacing?
     let weight: Double
@@ -200,7 +202,7 @@ struct AOCandidate: Equatable, Identifiable {
         provider: String,
         score: Double,
         quotaPct: Double?,
-        eligible: Bool,
+        eligible: Bool?,
         skipReason: String?,
         pacing: CandidatePacing?,
         weight: Double = 1,
@@ -213,7 +215,7 @@ struct AOCandidate: Equatable, Identifiable {
         self.provider = provider
         self.score = score
         self.quotaPct = quotaPct
-        self.eligible = eligible
+        self.eligibility = eligible
         self.skipReason = skipReason
         self.pacing = pacing
         self.weight = weight
@@ -229,12 +231,36 @@ struct RoleRotationPool: Equatable {
     let candidates: [AOCandidate]
     let previewModels: [String]
     let omittedCount: Int
+
+    var priorityRanks: [String: Int] {
+        let available = candidates.filter { $0.skipReason == nil && $0.eligibility != false }
+        var ranks: [String: Int] = [:]
+        // A weighted preview can repeat a model. Each row gets only its first rank.
+        for model in previewModels.prefix(3) {
+            let match = candidates.first { $0.model == model }
+                ?? candidates.first { $0.shortName == model }
+            if let match, available.contains(match), ranks[match.id] == nil {
+                ranks[match.id] = ranks.count + 1
+            }
+        }
+        for candidate in available where ranks.count < 3 && ranks[candidate.id] == nil {
+            ranks[candidate.id] = ranks.count + 1
+        }
+        return ranks
+    }
 }
 
 struct AOPacingSettings: Equatable {
     var enabled: Bool
     var surplusBoostEnabled: Bool
     var deficitGuardDisabledProviders: Set<String> = []
+
+    var guardSummary: String {
+        let exempt = deficitGuardDisabledProviders.compactMap(PacingProvider.init(rawValue:))
+        if exempt.isEmpty { return "全部开启" }
+        if exempt.count == 1 { return "已豁免 \(exempt[0].title)" }
+        return "已豁免 \(exempt.count) 项"
+    }
 }
 
 enum PacingProvider: String, CaseIterable {
@@ -297,22 +323,20 @@ enum RolePoolFormatter {
         return primaryRoles + extras
     }
 
-    static func weightText(_ weight: Double) -> String {
-        if weight.isFinite && weight == weight.rounded() {
-            return "w\(Int(weight))"
-        }
-        return String(format: "w%.1f", weight)
+    static func watchdogLabels(state: String?, alignment: String?) -> (card: String, detail: String) {
+        let status = state.map { $0 == "healthy" ? "正常" : "异常" } ?? "未知"
+        let drift = alignment == "drift"
+        return ("WD \(status)" + (drift ? " · 未对齐" : ""),
+                "Watchdog \(status)" + (drift ? " · Codex 未对齐" : ""))
     }
 
-    static func configTag(for candidate: AOCandidate) -> String {
-        var parts = [weightText(candidate.weight)]
-        if let effort = candidate.effort, !effort.isEmpty {
-            parts.append(effort)
-        }
-        if candidate.fast {
-            parts.append("fast")
-        }
-        return parts.joined(separator: " · ")
+    static func weightText(_ weight: Double) -> String {
+        weight.formatted(.number.grouping(.never).precision(.fractionLength(0...1)))
+    }
+
+    static func effortTag(for candidate: AOCandidate) -> String? {
+        let parts = [candidate.effort, candidate.fast ? "fast" : nil].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     static func channelLabel(for candidate: AOCandidate) -> String {
@@ -1075,7 +1099,7 @@ enum AOSnapshotParser {
     private static func parseRolePool(role: String, raw: [String: Any]?) -> RoleRotationPool {
         let state = text(raw?["state"]) ?? "unavailable"
         let preview = raw?["preview"] as? [[String: Any]]
-        let previewModels = preview?.prefix(3).compactMap { shortModelName($0["model"] as? String) } ?? []
+        let previewModels = preview?.prefix(3).compactMap { text($0["model"]) } ?? []
         let candidates = (raw?["candidates"] as? [Any] ?? []).compactMap(parseCandidate)
         let omittedCount = (raw?["omitted_count"] as? Int) ?? 0
         return RoleRotationPool(
@@ -1107,7 +1131,7 @@ enum AOSnapshotParser {
             provider: text(row["provider"]) ?? "",
             score: finiteNumber(row["score"]) ?? 0,
             quotaPct: finiteNumber(row["quota_pct"]),
-            eligible: row["eligible"] as? Bool ?? false,
+            eligible: row["eligible"] as? Bool,
             skipReason: text(row["skip_reason"]),
             pacing: pacing,
             weight: finiteNumber(row["weight"]) ?? 1,

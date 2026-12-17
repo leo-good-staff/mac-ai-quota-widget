@@ -115,6 +115,7 @@ enum HUDPalette {
     /// Refresh accent used by the spinning icon, progress text and per-card dot
     /// (#0284C7 light / #38BDF8 dark)
     static let refreshAccent = adaptive(light: 0x0284C7, dark: 0x38BDF8)
+    static let guardEnabled = adaptive(light: 0x32776D, dark: 0x83CEC0)
     static let pacingEnabled = adaptive(light: 0x15803D, dark: 0x4ADE80)
     static let pacingProtection = adaptive(light: 0xB91C1C, dark: 0xFB923C)
 }
@@ -591,14 +592,7 @@ struct AOCard: View {
 
     private var statusLine: String {
         guard online, let ao = loader.ao else { return "离线" }
-        let watchdog = ao.watchdogState == "healthy" ? "WD正常" : "WD异常"
-        let alignment: String
-        switch ao.codexAlignment {
-        case "aligned": alignment = "对齐"
-        case .some: alignment = "未对齐"
-        case nil: alignment = "未知"
-        }
-        return "\(watchdog)·\(alignment)"
+        return RolePoolFormatter.watchdogLabels(state: ao.watchdogState, alignment: ao.codexAlignment).card
     }
 
     var body: some View {
@@ -650,25 +644,22 @@ struct DeficitGuardGrid: View {
 
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
-            Text("降速保护")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
             ForEach(providers, id: \.self) { provider in
                 let enabled = !settings.deficitGuardDisabledProviders.contains(provider.rawValue)
-                let tint: Color = enabled ? HUDPalette.pacingEnabled : .secondary
+                let tint: Color = enabled ? HUDPalette.guardEnabled : .secondary
                 Button {
                     setGuard(provider.rawValue, !enabled)
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: enabled ? "checkmark.shield.fill" : "shield")
+                    HStack(spacing: 2) {
+                        Image(systemName: enabled ? "shield.fill" : "shield.slash")
                         Text(provider.title).lineLimit(1).minimumScaleFactor(0.9)
                     }
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(tint)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                    .background(tint.opacity(enabled ? 0.14 : 0.08), in: Capsule())
+                    .padding(.vertical, 3)
+                    .background(tint.opacity(enabled ? 0.09 : 0.025), in: Capsule())
+                    .overlay(Capsule().strokeBorder(tint.opacity(enabled ? 0 : 0.35), lineWidth: 0.7))
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -677,14 +668,13 @@ struct DeficitGuardGrid: View {
                 .accessibilityValue(enabled ? "已开启" : "已关闭")
             }
         }
-        .disabled(!settings.enabled)
-        .opacity(settings.enabled ? 1 : 0.45)
     }
 }
 
 struct AORoutingPacingView: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
+    @State private var showDeficitControls = false
     @State private var selectedRole: String = "worker"
 
     private let rowHeight: CGFloat = 34
@@ -718,8 +708,7 @@ struct AORoutingPacingView: View {
                            color: HUDPalette.hourlyReset, action: state.onToggleSurplusBoost)
             }
             if !guardProviders.isEmpty {
-                DeficitGuardGrid(providers: guardProviders, settings: loader.pacingSettings,
-                                 setGuard: loader.setProviderDeficitGuard)
+                deficitControls
             }
             roleSelector
             if selectedRole != "worker" {
@@ -733,19 +722,11 @@ struct AORoutingPacingView: View {
                     .font(.system(size: 9.5))
                     .foregroundStyle(HUDPalette.pacingProtection)
             }
-            if let models = activePool?.previewModels, !models.isEmpty {
-                let steps = models.enumerated().map { "\($0.offset + 1). \($0.element)" }
-                let preview = "下轮：" + steps.joined(separator: " → ")
-                Text(preview)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(preview)
-            }
             candidateList
             footer
         }
         .modifier(ExpandedHUDSurface())
+        .onChange(of: showDeficitControls) { _, _ in state.onLayoutChange() }
         .onChange(of: guardProviders) { _, _ in state.onLayoutChange() }
         .onChange(of: selectedRole) { _, _ in
             state.onLayoutChange()
@@ -754,6 +735,44 @@ struct AORoutingPacingView: View {
 
     private var guardProviders: [PacingProvider] {
         PacingProvider.present(in: snapshot?.rotationRoles ?? [:])
+    }
+
+    private var deficitControls: some View {
+        let settings = loader.pacingSettings
+        return VStack(spacing: 7) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showDeficitControls.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "shield")
+                        .foregroundStyle(.secondary)
+                    Text("降速保护")
+                        .fontWeight(.medium)
+                    Spacer(minLength: 4)
+                    Text(settings.guardSummary)
+                        .foregroundStyle(settings.deficitGuardDisabledProviders.isEmpty ? Color.secondary : HUDPalette.credits)
+                    Image(systemName: showDeficitControls ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.system(size: 10))
+                .padding(.horizontal, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(showDeficitControls ? "已展开" : "已收起")
+            if showDeficitControls {
+                DeficitGuardGrid(providers: guardProviders, settings: settings,
+                                 setGuard: loader.setProviderDeficitGuard)
+                    .transition(.opacity)
+            }
+        }
+        .padding(8)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .disabled(!settings.enabled)
+        .opacity(settings.enabled ? 1 : 0.45)
     }
 
     private var roleSelector: some View {
@@ -840,15 +859,17 @@ struct AORoutingPacingView: View {
     @ViewBuilder
     private var candidateList: some View {
         if let pool = activePool, !pool.candidates.isEmpty {
+            let ranks = pool.priorityRanks
             let visibleRows = CGFloat(min(pool.candidates.count, 8))
             ScrollView {
                 LazyVStack(spacing: rowSpacing) {
                     ForEach(pool.candidates) { candidate in
-                        CandidatePacingRow(candidate: candidate)
+                        CandidatePacingRow(candidate: candidate, rank: ranks[candidate.id])
                             .frame(height: rowHeight)
                     }
                 }
             }
+            .scrollIndicators(.hidden)
             .frame(height: visibleRows * (rowHeight + rowSpacing) - rowSpacing)
         } else {
             let emptyText: String = {
@@ -871,7 +892,8 @@ struct AORoutingPacingView: View {
             Circle()
                 .fill(QuotaColors.watchdogColor(snapshot?.watchdogState, online: snapshot != nil))
                 .frame(width: 6, height: 6)
-            Text("Watchdog \(watchdogStatus) · Codex \(alignmentStatus)")
+            Text(RolePoolFormatter.watchdogLabels(state: snapshot?.watchdogState,
+                                                  alignment: snapshot?.codexAlignment).detail)
                 .font(.system(size: 9.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -891,45 +913,61 @@ struct AORoutingPacingView: View {
         }
     }
 
-    private var watchdogStatus: String {
-        guard let status = snapshot?.watchdogState else { return "未知" }
-        return status == "healthy" ? "正常" : "异常"
-    }
-
-    private var alignmentStatus: String {
-        switch snapshot?.codexAlignment {
-        case "aligned": return "已对齐"
-        case "drift": return "未对齐"
-        default: return "未知"
-        }
-    }
 }
 
 private struct CandidatePacingRow: View {
     let candidate: AOCandidate
+    let rank: Int?
 
     var body: some View {
         let badge = PacingBadgeFormatter.badge(for: candidate)
         let tint = color(for: badge.category)
-        HStack(spacing: 8) {
+        let weight = RolePoolFormatter.weightText(candidate.weight)
+        HStack(spacing: 6) {
+            if let rank {
+                let accent: Color = rank == 1 ? HUDPalette.refreshAccent : .secondary
+                Text(String(rank))
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(accent)
+                    .frame(width: 16, height: 16)
+                    .background(accent.opacity(0.13), in: Circle())
+                    .help("优先顺位 #\(rank)")
+                    .accessibilityLabel("优先顺位 #\(rank)")
+            } else {
+                Color.clear.frame(width: 16)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(candidate.shortName)
                         .font(.system(size: 10.5, weight: .semibold))
                         .lineLimit(1)
-                    Text(RolePoolFormatter.configTag(for: candidate))
-                        .font(.system(size: 8.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(candidate.fast ? HUDPalette.hourlyReset : .secondary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .help(tooltip)
+                    Text(weight)
+                        .font(.system(size: 8.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: 13, minHeight: 13)
+                        .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
                         .fixedSize()
+                        .help("权重 \(weight)")
+                        .accessibilityLabel("权重 \(weight)")
+                    if let effort = RolePoolFormatter.effortTag(for: candidate) {
+                        Text(effort)
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(.primary.opacity(0.055), in: Capsule())
+                            .fixedSize()
+                    }
                 }
                 Text(metadata)
                     .font(.system(size: 9).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .help(tooltip)
             }
             Spacer(minLength: 0)
             Text(badge.label)
@@ -939,11 +977,11 @@ private struct CandidatePacingRow: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(tint.opacity(0.13), in: Capsule())
+                .fixedSize()
         }
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-        .help(tooltip)
     }
 
     private var metadata: String {
@@ -954,7 +992,8 @@ private struct CandidatePacingRow: View {
     }
 
     private var tooltip: String {
-        var parts = [candidate.model, RolePoolFormatter.configTag(for: candidate)]
+        var parts = [candidate.model, "权重 \(RolePoolFormatter.weightText(candidate.weight))"]
+        if let effort = RolePoolFormatter.effortTag(for: candidate) { parts.append(effort) }
         if let ch = candidate.channel, !ch.isEmpty {
             parts.append(ch)
         }

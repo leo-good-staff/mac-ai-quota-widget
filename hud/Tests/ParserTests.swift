@@ -504,6 +504,7 @@ func runParserTests() -> Int32 {
           "AO snapshot without pacing stays compatible")
 
     testAOPacing()
+    testRoutingLabels()
     testProviderGuard()
     testChannelAlerts()
     testRolePools()
@@ -1022,6 +1023,44 @@ private func testChannelAlerts() {
     check(ChannelAlert.mergedTooltip(base: nil, detail: nil) == nil, "两者皆无时不挂 help")
 }
 
+private func testRoutingLabels() {
+    for alignment in ["aligned", "unknown", nil, "drift"] {
+        let drift = alignment == "drift"
+        for (state, status) in [("healthy", "正常"), ("failed", "异常")] {
+            let labels = RolePoolFormatter.watchdogLabels(state: state, alignment: alignment)
+            check(labels.card == "WD " + status + (drift ? " · 未对齐" : ""), "card only flags drift")
+            check(labels.detail == "Watchdog " + status + (drift ? " · Codex 未对齐" : ""), "detail only flags drift")
+        }
+    }
+    var settings = AOPacingSettings(enabled: true, surplusBoostEnabled: true)
+    check(settings.guardSummary == "全部开启", "default guard summary")
+    settings.deficitGuardDisabledProviders = ["codex"]
+    check(settings.guardSummary == "已豁免 Codex", "single exemption uses provider title")
+    settings.deficitGuardDisabledProviders.insert("kimi-code")
+    check(settings.guardSummary == "已豁免 2 项", "multiple exemptions use count")
+
+    let pool = AOSnapshotParser.parse(dict("""
+    {"rotation":{"candidates":[
+        {"model":"blocked","eligible":false},
+        {"model":"skipped","eligible":true,"skip_reason":"cooldown"},
+        {"model":"one","eligible":true,"fast":true,"weight":1.5},
+        {"model":"two","eligible":true},{"model":"three","eligible":true},{"model":"four","eligible":true}
+    ]}}
+    """)).pool(for: "worker")
+    check(pool?.priorityRanks == ["one": 1, "two": 2, "three": 3], "no preview uses first three schedulable rows")
+    if var repeated = pool {
+        repeated = RoleRotationPool(role: repeated.role, state: repeated.state, candidates: repeated.candidates,
+                                    previewModels: ["three", "three", "two"], omittedCount: 0)
+        check(repeated.priorityRanks == ["three": 1, "two": 2, "one": 3], "duplicate picks rank distinct rows once")
+    }
+    if let fast = pool?.candidates.first(where: { $0.fast }) {
+        check(RolePoolFormatter.weightText(fast.weight) == "1.5" && RolePoolFormatter.effortTag(for: fast) == "fast",
+              "fractional weight and fast-only tag")
+    } else {
+        check(false, "fast-only candidate missing")
+    }
+}
+
 private func testAOPacing() {
     let snapshot = AOSnapshotParser.parse(dict("""
     {"rotation": {
@@ -1045,6 +1084,8 @@ private func testAOPacing() {
     """))
 
     check(snapshot.previewModels == ["sol", "k3", "qwen"], "AO keeps the first three preview short names")
+    check(snapshot.pool(for: "worker")?.priorityRanks == ["codex/sol": 1, "kimi/k3": 2, "other/sol": 3],
+          "match full preview names, allow legacy eligibility and fill skipped slots in pool order")
     check(snapshot.nextBoostPreview == "astra", "AO matches first preview by full candidate model name")
     checkClose(snapshot.nextModelRemaining, 83.5, 0.01, "AO pacing preserves the main card quota")
     check(snapshot.candidates.map(\.model) == [
@@ -1169,14 +1210,13 @@ private func testRolePools() {
        let reviewerSecond = multiRoleAO.pool(for: "reviewer")?.candidates.last {
         check(workerFirst.effort == "high" && workerFirst.channel == "ao-codex" && !workerFirst.fast && workerFirst.weight == 3,
               "worker candidate parses weight/effort/channel/fast")
-        check(RolePoolFormatter.configTag(for: workerFirst) == "w3 · high",
-              "configTag formats w3 · high")
-        check(plannerFirst.effort == "ultra" && plannerFirst.fast,
-              "planner candidate parses effort=ultra and fast=true")
-        check(RolePoolFormatter.configTag(for: plannerFirst) == "w2 · ultra · fast",
-              "configTag appends fast only when fast=true")
-        check(RolePoolFormatter.configTag(for: workerSecond) == "w2",
-              "configTag omits effort when effort is nil")
+        check(RolePoolFormatter.weightText(workerFirst.weight) == "3" &&
+              RolePoolFormatter.effortTag(for: workerFirst) == "high", "separate numeric weight and effort")
+        check(RolePoolFormatter.weightText(plannerFirst.weight) == "2" &&
+              RolePoolFormatter.effortTag(for: plannerFirst) == "ultra · fast", "fast follows effort")
+        check(RolePoolFormatter.effortTag(for: workerSecond) == nil, "omit empty effort capsule")
+        check(multiRoleAO.pool(for: "planner")?.priorityRanks == ["gemini-4-neon-xhigh": 1, "gpt-6.2-astra": 2],
+              "planner preview takes priority over its candidate order")
         check(RolePoolFormatter.channelLabel(for: workerFirst) == "ao-codex",
               "channelLabel avoids redundant codex · ao-codex")
         check(RolePoolFormatter.channelLabel(for: reviewerSecond) == "codebuddy · codebuddy-cli",
@@ -1200,8 +1240,8 @@ private func testRolePools() {
     """))
     check(legacyAO.pool(for: "worker")?.candidates.count == 1,
           "legacy snapshot without rotation_roles falls back to worker pool")
-    check(legacyAO.pool(for: "worker")?.previewModels == ["qwen4-max"],
-          "legacy fallback preserves previewModels")
+    check(legacyAO.pool(for: "worker")?.previewModels == ["bailian/qwen4-max"],
+          "legacy pool keeps full preview IDs to distinguish providers")
     check(legacyAO.pool(for: "planner") == nil && legacyAO.pool(for: "reviewer") == nil,
           "legacy fallback leaves planner and reviewer nil")
     if let legacyCand = legacyAO.pool(for: "worker")?.candidates.first {
