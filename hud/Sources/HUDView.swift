@@ -632,6 +632,45 @@ struct AOCard: View {
 
 // MARK: - AO routing and pacing
 
+struct DeficitGuardGrid: View {
+    let providers: [PacingProvider]
+    let settings: AOPacingSettings
+    let setGuard: (String, Bool) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
+            Text("降速保护")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(providers, id: \.self) { provider in
+                let enabled = !settings.deficitGuardDisabledProviders.contains(provider.rawValue)
+                let tint: Color = enabled ? HUDPalette.pacingEnabled : .secondary
+                Button {
+                    setGuard(provider.rawValue, !enabled)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: enabled ? "checkmark.shield.fill" : "shield")
+                        Text(provider.title).lineLimit(1).minimumScaleFactor(0.9)
+                    }
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(tint)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                    .background(tint.opacity(enabled ? 0.14 : 0.08), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("\(provider.title) 降速保护：" + (enabled ? "已开启（点击关闭）" : "已关闭（点击开启）"))
+                .accessibilityLabel("\(provider.title) 降速保护")
+                .accessibilityValue(enabled ? "已开启" : "已关闭")
+            }
+        }
+        .disabled(!settings.enabled)
+        .opacity(settings.enabled ? 1 : 0.45)
+    }
+}
+
 struct AORoutingPacingView: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
@@ -667,6 +706,10 @@ struct AORoutingPacingView: View {
                 toggleChip("盈余升档", enabled: loader.pacingSettings.surplusBoostEnabled,
                            color: HUDPalette.hourlyReset, action: state.onToggleSurplusBoost)
             }
+            if !guardProviders.isEmpty {
+                DeficitGuardGrid(providers: guardProviders, settings: loader.pacingSettings,
+                                 setGuard: loader.setProviderDeficitGuard)
+            }
             roleSelector
             if selectedRole != "worker" {
                 Text("顶档池：生效配速加减权，不触发额外升档")
@@ -692,9 +735,14 @@ struct AORoutingPacingView: View {
             footer
         }
         .modifier(ExpandedHUDSurface())
+        .onChange(of: guardProviders) { _, _ in state.onLayoutChange() }
         .onChange(of: selectedRole) { _, _ in
             state.onLayoutChange()
         }
+    }
+
+    private var guardProviders: [PacingProvider] {
+        PacingProvider.present(in: snapshot?.rotationRoles ?? [:])
     }
 
     private var roleSelector: some View {

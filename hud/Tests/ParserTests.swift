@@ -504,6 +504,7 @@ func runParserTests() -> Int32 {
           "AO snapshot without pacing stays compatible")
 
     testAOPacing()
+    testProviderGuard()
     testChannelAlerts()
     testRolePools()
     testPacingConfig()
@@ -1073,6 +1074,37 @@ private func testAOPacing() {
     }
 }
 
+private func testProviderGuard() {
+    let snapshot = AOSnapshotParser.parse(dict("""
+    {"rotation_roles":{
+      "worker":{"candidates":[
+        {"model":"one","provider":"codebuddy","pacing":{"state":"neutral","surplus_pct":-43,"deficit_guard_disabled":true}},
+        {"model":"two","provider":"kimi-code","pacing":{"state":"neutral","label":"月余10%(免保护)","deficit_guard_disabled":true}},
+        {"model":"three","provider":"codex","pacing":{"state":"surplus","surplus_pct":15,"deficit_guard_disabled":true}},
+        {"model":"four","provider":"codex","skip_reason":"low_quota","pacing":{"surplus_pct":-43,"deficit_guard_disabled":true}},
+        {"model":"five","provider":"other","pacing":{"state":"deficit","surplus_pct":-43}}
+      ]},
+      "planner":{"candidates":[{"model":"six","provider":"agy-claude"},{"model":"seven","provider":"codex"}]},
+      "reviewer":{"candidates":[{"model":"eight","provider":"agy-gemini"}]}
+    }}
+    """))
+    let channels = PacingProvider.present(in: snapshot.rotationRoles)
+    check(channels.map(\.rawValue) == ["codex", "agy-gemini", "agy-claude", "kimi-code", "codebuddy"],
+          "guard channels use stable order and union all roles, excluding unknown and duplicate providers")
+    check(PacingProvider.present(in: [:]).isEmpty, "no channels without candidates")
+    check(PacingProvider.allCases.map(\.title) == ["Codex", "Gemini", "Claude", "Kimi", "百炼", "MiniMax", "WorkBuddy"],
+          "guard channel names")
+    let rows = snapshot.pool(for: "worker")?.candidates ?? []
+    check(rows.count == 5 && rows.last?.pacing?.deficitGuardDisabled == false, "legacy pacing defaults guard on")
+    let expected: [(String, PacingBadgeFormatter.Category)] = [
+        ("-43% 免保护", .neutral), ("免保护", .neutral), ("+15% ↑升档", .boost),
+        ("低余量", .skip), ("-43% ↓保护", .protect)
+    ]
+    for (row, badge) in zip(rows, expected) {
+        check(PacingBadgeFormatter.badge(for: row) == badge, "guard badge " + badge.0)
+    }
+}
+
 private func testRolePools() {
     let multiRoleAO = AOSnapshotParser.parse(dict("""
     {
@@ -1223,6 +1255,25 @@ private func testPacingConfig() {
         let attributes = try fm.attributesOfItem(atPath: url.path)
         check(attributes[.posixPermissions] as? Int == 0o600, "pacing config replacement has mode 0600")
 
+        let key = "deficit_guard_disabled_providers"
+        var extended = dict(original)
+        extended[key] = ["kimi-code", "bad", 1, "codex", "codex", NSNull()] as [Any]
+        try JSONSerialization.data(withJSONObject: extended).write(to: url)
+        check(PacingConfigStore.read(from: url).deficitGuardDisabledProviders == ["codex", "kimi-code"],
+              "guard read drops non-string, unknown and duplicate providers")
+        try PacingConfigStore.setProviderDeficitGuard(at: url, provider: "agy-gemini", enabled: false)
+        try PacingConfigStore.setProviderDeficitGuard(at: url, provider: "kimi-code", enabled: true)
+        try PacingConfigStore.setProviderDeficitGuard(at: url, provider: "unknown", enabled: false)
+        try PacingConfigStore.updateToggle(at: url, enabled: false, surplusBoostEnabled: nil)
+        extended[key] = ["agy-gemini", "codex"]
+        extended["enabled"] = false
+        let updated = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? NSDictionary
+        check(updated == (extended as NSDictionary), "guard writes sorted IDs, preserving other fields and global toggles")
+        let mode = try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        check(mode == 0o600, "guard writes with private permissions")
+        try Data(#"{"deficit_guard_disabled_providers":"codex"}"#.utf8).write(to: url)
+        check(PacingConfigStore.read(from: url) == defaults, "guard rejects a scalar")
+
         let invalid = Data("{invalid".utf8)
         try invalid.write(to: url)
         check(PacingConfigStore.read(from: url) == defaults, "corrupt pacing config defaults both switches on")
@@ -1234,6 +1285,13 @@ private func testPacingConfig() {
             check(afterFailure == invalid, "pacing toggle preserves corrupt config for repair")
         }
 
+        do {
+            try PacingConfigStore.setProviderDeficitGuard(at: url, provider: "codex", enabled: false)
+            check(false, "guard rejects corrupt JSON")
+        } catch {
+            let retained = try Data(contentsOf: url)
+            check(retained == invalid, "failed guard edit preserves corrupt bytes")
+        }
         try Data(#"{"enabled":0,"surplus_boost_enabled":false}"#.utf8).write(to: url)
         check(PacingConfigStore.read(from: url) == AOPacingSettings(enabled: true, surplusBoostEnabled: false),
               "pacing reads JSON booleans and defaults a non-boolean setting")

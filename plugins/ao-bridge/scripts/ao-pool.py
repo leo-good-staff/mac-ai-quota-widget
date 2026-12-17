@@ -2297,6 +2297,7 @@ DEFAULT_PACING_CONFIG = {
     "version": 1,
     "enabled": True,
     "surplus_boost_enabled": True,
+    "deficit_guard_disabled_providers": [],
     "min_effective_pct_for_boost": 25.0,
     "weekly": {
         "cycle_days": 7.0, "urgent_hours_left": 48.0, "urgent_min_remaining_pct": 25.0,
@@ -2341,11 +2342,19 @@ def _merge_pacing_values(target: dict, overrides: dict) -> None:
                 target[key] = float(value)
 
 
+def _disabled_providers(data: dict) -> set[str]:
+    values = data.get("deficit_guard_disabled_providers")
+    if not isinstance(values, list):
+        return set()
+    return {v for v in values if isinstance(v, str) and v in QUOTA_PROVIDERS}
+
+
 def load_pacing_config() -> dict[str, Any]:
     config = copy.deepcopy(DEFAULT_PACING_CONFIG)
     data = _read_json_dict(_pacing_path()) or {}
     if type(data.get("version", 1)) is int and data.get("version", 1) == 1:
         _merge_pacing_values(config, {k: v for k, v in data.items() if k != "boost_rules"})
+        config["deficit_guard_disabled_providers"] = sorted(_disabled_providers(data))
         rules = data.get("boost_rules")
         if isinstance(rules, dict):
             for provider, tiers in rules.items():
@@ -2368,7 +2377,28 @@ def load_pacing_config() -> dict[str, Any]:
     return config
 
 
+def _provider_list(value: str) -> set[str]:
+    providers = {p.strip() for p in value.split(",")}
+    if not providers.issubset(QUOTA_PROVIDERS):
+        raise argparse.ArgumentTypeError("可用渠道为 " + ", ".join(QUOTA_PROVIDERS))
+    return providers
+
+
 def cmd_pacing(args: argparse.Namespace) -> int:
+    disable = set().union(*args.disable_deficit)
+    enable = set().union(*args.enable_deficit)
+    if disable or enable:
+        if args.init or disable & enable:
+            print("渠道开关不能与 --init 合用，也不能同时开启和关闭同一渠道", file=sys.stderr)
+            return 2
+        path = _pacing_path()
+        with _file_lock(path.with_name(path.name + ".lock")):
+            data = _read_json_dict(path) if os.path.lexists(path) else {"version": 1}
+            if data is None or type(data.get("version", 1)) is not int or data.get("version", 1) != 1:
+                print("配速配置损坏或版本不支持，保留原文件", file=sys.stderr)
+                return 1
+            data["deficit_guard_disabled_providers"] = sorted((_disabled_providers(data) | disable) - enable)
+            fp._atomic_write_json(path, data)
     if args.init:
         path = _pacing_path()
         with _file_lock(path.with_name(path.name + ".lock")):
@@ -2390,15 +2420,33 @@ def _neutral_pacing() -> dict[str, Any]:
         "score_delta": 0.0,
         "boost_tier": None,
         "label": "-",
+        "deficit_guard_disabled": False,
     }
 
 
-def compute_pacing(rec: dict[str, Any] | None, now: float | None = None) -> dict[str, Any]:
+def compute_pacing(
+    rec: dict[str, Any] | None, now: float | None = None, provider: str | None = None,
+) -> dict[str, Any]:
     """根据长周期(weekly/monthly)剩余额度与剩余时间比例计算跨周期配速与加减分。"""
-    return _compute_pacing(rec, now, load_pacing_config())
+    return _compute_pacing(rec, now, load_pacing_config(), provider)
 
 
-def _compute_pacing(rec: dict[str, Any] | None, now: float | None, config: dict) -> dict[str, Any]:
+def _compute_pacing(
+    rec: dict[str, Any] | None, now: float | None, config: dict, provider: str | None = None,
+) -> dict[str, Any]:
+    if provider is None and isinstance(rec, dict):
+        provider = rec.get("provider")
+    result = _cycle_pacing(rec, now, config)
+    disabled = provider in config.get("deficit_guard_disabled_providers", [])
+    result["deficit_guard_disabled"] = disabled
+    # 保留原周期判定优先级，尤其不能让月额吃紧的 Kimi 回落到周额升档。
+    if disabled and result["state"] in ("deficit", "deficit_severe"):
+        result.update(state="neutral", score_delta=0.0, boost_tier=None,
+                      label=result["label"].replace("↓保护", "免保护"))
+    return result
+
+
+def _cycle_pacing(rec: dict[str, Any] | None, now: float | None, config: dict) -> dict[str, Any]:
     if not config["enabled"]:
         return _neutral_pacing()
     if not isinstance(rec, dict):
@@ -2535,12 +2583,12 @@ def apply_surplus_boost(
     if isinstance(rem_pct, bool) or not isinstance(rem_pct, (int, float)) or not math.isfinite(rem_pct) or float(rem_pct) < config["min_effective_pct_for_boost"]:
         return base, None
 
-    pacing = _compute_pacing(view, now, config)
+    prov = quota_provider_for_entry(base)
+    pacing = _compute_pacing(view, now, config, provider=prov)
     tier = pacing.get("boost_tier")
     if tier not in ("high", "urgent"):
         return base, None
 
-    prov = quota_provider_for_entry(base)
     rule = config["boost_rules"].get(prov, {}).get(tier)
     if not rule:
         return base, None
@@ -2672,7 +2720,7 @@ def _select_candidate_unlocked(
             u = used_counts.get(m, 0)
             a = act.get(m, 0)
             qview = quotas.get(prov) if (use_quota and quotas) else None
-            pacing = compute_pacing(qview, now=ts_now) if qview else _neutral_pacing()
+            pacing = compute_pacing(qview, now=ts_now, provider=prov) if use_quota else _neutral_pacing()
             score = round(w + pacing["score_delta"] - u - a, 4)
             pct = entry_pct(e) if use_quota else None
             eff_pct = float(pct) if pct is not None else QUOTA_UNKNOWN_FALLBACK_PCT
@@ -2778,7 +2826,7 @@ def _select_candidate_unlocked(
     meta["chosen_provider"] = chosen_prov
     meta["chosen_remaining_pct"] = chosen_pct
     meta["chosen_effective_pct"] = chosen_score
-    meta["pacing"] = compute_pacing(chosen_qview, now=ts_now)
+    meta["pacing"] = compute_pacing(chosen_qview, now=ts_now, provider=chosen_prov)
     meta["pacing_boost"] = boost_meta
     meta["tier_top_band"] = [
         {"model": e["model"], "provider": quota_provider_for_entry(e), "remaining_pct": pct}
@@ -2897,7 +2945,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             w = float(entry.get("weight", 1))
             used = used_counts.get(entry["model"], 0)
             act = active_counts.get(entry["model"], 0)
-            pacing = compute_pacing(qrec, now=now) if (use_quota and qrec) else _neutral_pacing()
+            pacing = compute_pacing(qrec, now=now, provider=prov) if use_quota else _neutral_pacing()
             score = round(w + pacing["score_delta"] - used - act, 2)
             items.append({
                 "channel": entry.get("channel"),
@@ -4993,7 +5041,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
             w = float(e.get("weight", 1))
             u = used_now.get(m, 0)
             a = active_counts.get(m, 0)
-            pacing = compute_pacing(qview, now=now) if (use_quota and qview) else _neutral_pacing()
+            pacing = compute_pacing(qview, now=now, provider=prov) if use_quota else _neutral_pacing()
             _, boost_meta = apply_surplus_boost(e, qview, r, now=now) if (use_quota and qview) else (dict(e), None)
             boost_preview = _boost_preview_tag(prov, e, boost_meta)
             raw_effort = e.get("effort")
@@ -5021,6 +5069,8 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                     "days_left": pacing["days_left"],
                     "score_delta": pacing["score_delta"],
                     "boost_preview": boost_preview,
+                    "deficit_guard_disabled": pacing["deficit_guard_disabled"],
+                    **({"label": "免保护"} if "免保护" in pacing["label"] else {}),
                 },
                 "_pace_label": pacing["label"],
             })
@@ -5094,6 +5144,10 @@ def main() -> int:
     choice.add_argument("--show", action="store_true", help="输出生效配置")
     choice.add_argument("--init", action="store_true", help="创建默认配置")
     p_pacing.add_argument("--force", action="store_true", help="配合 --init 覆盖已有配置")
+    p_pacing.add_argument("--disable-deficit", action="append", type=_provider_list, default=[],
+                          metavar="PROVIDER", help="关闭指定渠道降速保护，可重复或逗号分隔")
+    p_pacing.add_argument("--enable-deficit", action="append", type=_provider_list, default=[],
+                          metavar="PROVIDER", help="开启指定渠道降速保护，可重复或逗号分隔")
     p_pacing.set_defaults(func=cmd_pacing)
 
     p_quota = sub.add_parser("quota", help="查看/刷新各渠道实时剩余额度（MiniMax/Kimi/Codex/agy/百炼/WorkBuddy）或手动校准")

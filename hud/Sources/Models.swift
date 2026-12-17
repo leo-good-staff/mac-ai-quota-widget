@@ -112,6 +112,8 @@ struct CandidatePacing: Equatable {
     let daysLeft: Double?
     let scoreDelta: Double
     let boostPreview: String?
+    var deficitGuardDisabled = false
+    var label: String? = nil
 }
 
 struct AOCandidate: Equatable, Identifiable {
@@ -169,6 +171,29 @@ struct RoleRotationPool: Equatable {
 struct AOPacingSettings: Equatable {
     var enabled: Bool
     var surplusBoostEnabled: Bool
+    var deficitGuardDisabledProviders: Set<String> = []
+}
+
+enum PacingProvider: String, CaseIterable {
+    case codex, gemini = "agy-gemini", claude = "agy-claude", kimi = "kimi-code"
+    case bailian, minimax, codebuddy
+
+    var title: String {
+        switch self {
+        case .codex: "Codex"
+        case .gemini: "Gemini"
+        case .claude: "Claude"
+        case .kimi: "Kimi"
+        case .bailian: "百炼"
+        case .minimax: "MiniMax"
+        case .codebuddy: "WorkBuddy"
+        }
+    }
+
+    static func present(in roles: [String: RoleRotationPool]) -> [Self] {
+        let ids = Set(roles.values.flatMap { $0.candidates.map(\.provider) })
+        return allCases.filter { ids.contains($0.rawValue) }
+    }
 }
 
 struct AOSnapshot: Equatable {
@@ -258,6 +283,9 @@ enum PacingBadgeFormatter {
         }
         guard let pacing = candidate.pacing else { return ("均衡", .neutral) }
         let percent = pacing.surplusPct.map { String(format: "%+.0f%% ", $0) } ?? ""
+        if pacing.deficitGuardDisabled, (pacing.surplusPct ?? 0) < 0 || pacing.label?.contains("免保护") == true {
+            return ("\(percent)免保护", .neutral)
+        }
         switch pacing.state {
         case "surplus_urgent", "surplus":
             return ("\(percent)↑\(pacing.boostPreview ?? "升档")", .boost)
@@ -275,15 +303,44 @@ enum PacingConfigStore {
             .appendingPathComponent(".ao/state/quota-pacing.json")
     }
 
+    private static let guardKey = "deficit_guard_disabled_providers"
+
+    private static func disabledProviders(in config: [String: Any]) -> Set<String> {
+        let values = config[guardKey] as? [Any] ?? []
+        return Set(values.compactMap { value in
+            guard let id = value as? String else { return nil }
+            return PacingProvider(rawValue: id)?.rawValue
+        })
+    }
+
     static func read(from url: URL) -> AOPacingSettings {
         let config = (try? readObject(from: url)) ?? [:]
         return AOPacingSettings(
             enabled: boolean(config["enabled"]) ?? true,
-            surplusBoostEnabled: boolean(config["surplus_boost_enabled"]) ?? true
+            surplusBoostEnabled: boolean(config["surplus_boost_enabled"]) ?? true,
+            deficitGuardDisabledProviders: disabledProviders(in: config)
         )
     }
 
     static func updateToggle(at url: URL, enabled: Bool?, surplusBoostEnabled: Bool?) throws {
+        try update(at: url, createOnly: enabled == nil && surplusBoostEnabled == nil) { config in
+            if let enabled { config["enabled"] = enabled }
+            if let surplusBoostEnabled { config["surplus_boost_enabled"] = surplusBoostEnabled }
+            if config[guardKey] != nil { config[guardKey] = disabledProviders(in: config).sorted() }
+        }
+    }
+
+    static func setProviderDeficitGuard(at url: URL, provider: String, enabled: Bool) throws {
+        guard PacingProvider(rawValue: provider) != nil else { return }
+        try update(at: url) { config in
+            var ids = disabledProviders(in: config)
+            if enabled { ids.remove(provider) } else { ids.insert(provider) }
+            config[guardKey] = ids.sorted()
+        }
+    }
+
+    private static func update(at url: URL, createOnly: Bool = false,
+                               mutate: (inout [String: Any]) -> Void) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -298,12 +355,11 @@ enum PacingConfigStore {
         var config: [String: Any]
         do {
             config = try readObject(from: url)
-            if enabled == nil && surplusBoostEnabled == nil { return }
+            if createOnly { return }
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             config = ["version": 1]
         }
-        if let enabled { config["enabled"] = enabled }
-        if let surplusBoostEnabled { config["surplus_boost_enabled"] = surplusBoostEnabled }
+        mutate(&config)
         let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
 
         var template = directory.appendingPathComponent(".quota-pacing.XXXXXX").path.utf8CString
@@ -322,6 +378,9 @@ enum PacingConfigStore {
     private static func readObject(from url: URL) throws -> [String: Any] {
         let data = try Data(contentsOf: url)
         guard let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        if let version = config["version"], boolean(version) != nil || (version as? Int) != 1 {
             throw CocoaError(.fileReadCorruptFile)
         }
         return config
@@ -975,7 +1034,9 @@ enum AOSnapshotParser {
                 surplusPct: finiteNumber(fields["surplus_pct"]),
                 daysLeft: finiteNumber(fields["days_left"]),
                 scoreDelta: finiteNumber(fields["score_delta"]) ?? 0,
-                boostPreview: text(fields["boost_preview"])
+                boostPreview: text(fields["boost_preview"]),
+                deficitGuardDisabled: fields["deficit_guard_disabled"] as? Bool ?? false,
+                label: text(fields["label"])
             )
         }
         return AOCandidate(

@@ -20,7 +20,7 @@ def write_minimax_toml(home: pathlib.Path, key: str, *, ao: bool = True) -> path
 
 
 def write_minimax_harness(home: pathlib.Path, key: str) -> pathlib.Path:
-    p = home / "Documents/kimi/Workspaces/robot_workspace_harness/.credentials/minimax-coding-plan.yaml"
+    p = home / ".config/ai-quota-hud/ao-bridge/minimax-coding-plan.yaml"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(f"api_key: {key}\n", encoding="utf-8")
     os.chmod(p, 0o600)

@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -156,7 +157,10 @@ def _project_rotation_role(
                 "days_left": days_left,
                 "score_delta": score_delta,
                 "boost_preview": boost_preview,
+                "deficit_guard_disabled": bool(raw_pacing.get("deficit_guard_disabled", False)),
             }
+            if raw_pacing.get("label") == "免保护":
+                cand_item["pacing"]["label"] = "免保护"
         cands.append(cand_item)
     cands.sort(
         key=lambda x: (
@@ -320,14 +324,30 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        self._respond(refresh=True)
+
     def do_GET(self):
-        if self.headers.get("Host") not in (
+        self._respond(refresh=False)
+
+    def _respond(self, *, refresh):
+        hosts = (
             f"127.0.0.1:{self.server.server_port}",
             f"localhost:{self.server.server_port}",
-        ):
+        )
+        if self.headers.get("Host") not in hosts:
             self.send_error(403)
             return
-        if self.path == "/health":
+        if refresh:
+            if self.path != "/v1/snapshot/refresh":
+                self.send_error(405)
+                return
+            origin = self.headers.get("Origin")
+            if origin is not None and origin not in {f"http://{host}" for host in hosts}:
+                self.send_error(403)
+                return
+            body = self.server.refresh()
+        elif self.path == "/health":
             body = b'{"ok":true}'
         elif self.path == "/v1/snapshot":
             body = self.server.payload
@@ -343,7 +363,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Dashboard(ThreadingHTTPServer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._refresh_lock = threading.Lock()
+
     def refresh(self):
+        with self._refresh_lock:
+            return self._build_snapshot()
+
+    def _build_snapshot(self):
         try:
             self.payload = json.dumps(snapshot(), allow_nan=False).encode()
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -353,6 +381,7 @@ class Dashboard(ThreadingHTTPServer):
                 file=sys.stderr,
             )
         self.next_refresh = time.monotonic() + 10
+        return self.payload
 
     def service_actions(self):
         if time.monotonic() >= self.next_refresh:

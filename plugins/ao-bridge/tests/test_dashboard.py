@@ -18,6 +18,8 @@ def test_http(monkeypatch, tmp_path):
     monkeypatch.setenv("AI_QUOTA_POOLS", str(config))
     model = json.loads(config.read_text())["pools"]["worker"][0]["model"]
 
+    disabled = False
+
     def pool(*args):
         if args[0] == "rotation":
             row = {
@@ -27,7 +29,10 @@ def test_http(monkeypatch, tmp_path):
                 "quota_state": "measured",
                 "eligible": True,
                 "email": "private",
-                "pacing": {"state": "neutral", "boost_preview": "private@invalid"},
+                "score": 3.0 if disabled else 2.5,
+                "pacing": {"state": "neutral" if disabled else "deficit",
+                           "deficit_guard_disabled": disabled, "boost_preview": "private@invalid",
+                           "label": "免保护" if disabled else "private"},
             }
             return {
                 "roles": {
@@ -56,6 +61,17 @@ def test_http(monkeypatch, tmp_path):
             with pytest.raises(urllib.error.HTTPError) as err:
                 urllib.request.urlopen(url + "/unknown")
             assert err.value.code == 404
+            assert data["rotation"]["candidates"][0]["score"] == 2.5
+            refresh = url + "/v1/snapshot/refresh"
+            disabled = True
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(urllib.request.Request(refresh, data=b"", headers={"Origin": "https://foreign.invalid"}))
+            assert err.value.code == 403
+            refreshed = json.load(urllib.request.urlopen(refresh, data=b""))
+            row = refreshed["rotation_roles"]["worker"]["candidates"][0]
+            assert row["score"] == 3.0 and row["pacing"]["deficit_guard_disabled"] is True
+            assert row["pacing"]["label"] == "免保护"
+            assert json.load(urllib.request.urlopen(url + "/v1/snapshot"))["rotation_roles"] == refreshed["rotation_roles"]
         finally:
             srv.shutdown()
             thread.join()

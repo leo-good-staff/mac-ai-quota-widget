@@ -135,6 +135,7 @@ def test_compute_pacing_backward_compatible_without_cycle_fields(pool):
             "score_delta": 0.0,
             "boost_tier": None,
             "label": "-",
+            "deficit_guard_disabled": False,
         }
 
 
@@ -400,7 +401,7 @@ def test_fetchers_populate_cycle_fields_and_last_ok_inherit(pool, iso_home, monk
     assert merged_other["last_ok"].get("cycle_period") is None
 
 
-def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, monkeypatch, quota_fixtures):
+def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, monkeypatch, quota_fixtures, fp):
     # 准备包含周期字段的 v2 缓存 + pools 文件
     pools_file = tmp_path / "MODEL-POOLS.json"
     pools_file.write_text(json.dumps({"version": 1, "pools": _worker_pools()}), encoding="utf-8")
@@ -421,15 +422,11 @@ def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, 
     ]
     with FakeAOAPI(accounts=accounts, active_account_id="acct-codex", account_revision=1) as ao:
         monkeypatch.setenv("AO_API_BASE", ao.base)
-        import importlib
-
-        import ao_account_fp as fp_mod
-        importlib.reload(fp_mod)
         now = time.time()
-        codex_fp = fp_mod.codex_account_info()["fp"].fp_full
-        bl_fp = fp_mod.identity("bailian").fp_full
-        km_fp = fp_mod.identity("kimi").fp_full
-        mm_fp = fp_mod.identity("minimax").fp_full
+        codex_fp = fp.codex_account_info()["fp"].fp_full
+        bl_fp = fp.identity("bailian").fp_full
+        km_fp = fp.identity("kimi").fp_full
+        mm_fp = fp.identity("minimax").fp_full
 
         seed_v2(iso_home, {
             "codex": {
@@ -490,6 +487,16 @@ def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, 
         assert pr_txt.returncode == 0, pr_txt.stderr
         assert "↑升档" in pr_txt.stdout
         assert "↓保护" in pr_txt.stdout
+
+        assert run_pool_cli(["pacing", "--disable-deficit", "bailian"]).returncode == 0
+        refreshed = run_pool_cli(["rotation", "--pools", str(pools_file), "--role", "worker", "--cache-only", "--json"])
+        rows = {c["provider"]: c for c in json.loads(refreshed.stdout)["roles"]["worker"]["current"]}
+        assert rows["bailian"]["pacing"]["deficit_guard_disabled"] is True
+        assert rows["bailian"]["pacing"]["label"] == "免保护"
+        assert rows["bailian"]["score"] == by_m["bailian/qwen4-max"]["score"] + 1.5
+        assert rows["codex"]["pacing"]["deficit_guard_disabled"] is False
+        assert rows["codex"]["pacing"]["boost_preview"] == "astra"
+        assert run_pool_cli(["pacing", "--enable-deficit", "bailian"]).returncode == 0
 
         # 3. pick --json 与 spawn --dry-run 反映升档后模型与 quota.pacing_boost
         pp = run_pool_cli(["pick", "--pools", str(pools_file), "--role", "worker", "--peek", "--json"])
@@ -841,3 +848,92 @@ def test_widget_snapshot_native_read_timeout_falls_back_to_manual(pool, tmp_path
         assert time.monotonic() - t0 < 2.5
     finally:
         release.set()
+
+
+GUARD_KEY = "deficit_guard_disabled_providers"
+
+
+def test_guard_settings_and_cli(pool, tmp_path, monkeypatch):
+    path = tmp_path / "quota-pacing.json"
+    monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(path))
+    assert pool.load_pacing_config()[GUARD_KEY] == []
+    for invalid in ("codex", 1, None, {"codex": True}):
+        path.write_text(json.dumps({GUARD_KEY: invalid}))
+        assert pool.load_pacing_config()[GUARD_KEY] == []
+    original = {"version": 1, "enabled": False, "surplus_boost_enabled": False,
+                "extra": {"nested": [1, False]}, "kimi_monthly_guard": {"enabled": True}}
+    path.write_text(json.dumps({**original, GUARD_KEY: ["minimax", None, "bad", [], "codex", "codex", 42]}))
+    assert pool.load_pacing_config()[GUARD_KEY] == ["codex", "minimax"]
+    with path.open() as before:
+        proc = run_pool_cli(["pacing", "--disable-deficit", "agy-gemini,codex",
+                             "--disable-deficit", "bailian", "--enable-deficit", "minimax"])
+        assert proc.returncode == 0, proc.stderr
+        expected = ["agy-gemini", "bailian", "codex"]
+        assert json.loads(proc.stdout)[GUARD_KEY] == expected
+        assert json.loads(path.read_text()) == {**original, GUARD_KEY: expected}
+        assert os.fstat(before.fileno()).st_ino != path.stat().st_ino
+    assert path.stat().st_mode & 0o777 == 0o600
+    proc = run_pool_cli(["pacing", "--enable-deficit", "codex,bailian", "--enable-deficit", "agy-gemini"])
+    assert proc.returncode == 0 and json.loads(proc.stdout)[GUARD_KEY] == []
+    for args in (["--disable-deficit", "codex,invalid"],
+                 ["--disable-deficit", "codex", "--enable-deficit", "codex"],
+                 ["--init", "--force", "--disable-deficit", "codex"]):
+        assert run_pool_cli(["pacing", *args]).returncode != 0
+        assert json.loads(path.read_text()) == {**original, GUARD_KEY: []}
+    for corrupt in ("{", "[]", '{"version":2}'):
+        path.write_text(corrupt)
+        assert run_pool_cli(["pacing", "--disable-deficit", "codex"]).returncode != 0
+        assert path.read_text() == corrupt
+
+
+@pytest.mark.parametrize("provider,period,days,pct,monthly,state", [
+    ("codex", "weekly", 5, 30, None, "deficit"),
+    ("bailian", "monthly", 15, 35, None, "deficit"),
+    ("bailian", "monthly", 20, 20, None, "deficit_severe"),
+    ("kimi-code", "weekly", 1, 95, 20, "deficit"),
+    ("kimi-code", "weekly", 1, 95, 10, "deficit_severe"),
+    ("kimi-code", "weekly", 1, 95, 45, "deficit"),
+])
+def test_guard_exemption(pool, tmp_path, monkeypatch, provider, period, days, pct, monthly, state):
+    path = tmp_path / "pacing.json"
+    monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(path))
+    view = _view(provider, pct, period=period, reset_at=NOW + days * DAY)
+    if monthly is not None:
+        view["monthly_remaining_pct"] = monthly
+        if monthly == 45:
+            view["monthly_reset_at"] = NOW + 20 * DAY
+    baseline = pool.compute_pacing(view, NOW)
+    assert baseline["state"] == state and baseline["deficit_guard_disabled"] is False
+    path.write_text(json.dumps({GUARD_KEY: [provider]}))
+    result = pool.compute_pacing(view, NOW)
+    assert result["state"] == "neutral" and result["deficit_guard_disabled"] is True
+    assert result["score_delta"] == 0 and result["boost_tier"] is None
+    assert result["surplus_pct"] == baseline["surplus_pct"] and "免保护" in result["label"]
+    assert pool.load_pacing_config()["kimi_monthly_guard"]["enabled"] is True
+    if provider == "kimi-code":
+        assert pool.apply_surplus_boost(_worker_pools()["worker"][-1], view, "worker", NOW)[1] is None
+    else:
+        assert pool.compute_pacing(view, NOW, provider="agy-gemini") == baseline
+
+
+def test_guard_preserves_surplus_and_hard_skip(pool, tmp_path, monkeypatch):
+    path = tmp_path / "pacing.json"
+    monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(path))
+    path.write_text(json.dumps({GUARD_KEY: ["codex", "kimi-code"]}))
+    workers = _worker_pools()["worker"]
+    for entry, provider in [(workers[0], "codex"), (workers[-1], "kimi-code")]:
+        view = _view(provider, 95, period="weekly", reset_at=NOW + DAY)
+        if provider == "kimi-code":
+            view["monthly_remaining_pct"] = 90
+        assert pool.compute_pacing(view, NOW)["boost_tier"] == "urgent"
+        assert pool.apply_surplus_boost(entry, view, "worker", NOW)[1]["applied"]
+    quotas = {"codex": {"remaining_pct": 0}, "bailian": {"remaining_pct": 50}}
+    _, _, _, _, meta = pool.select_candidate(
+        {"worker": workers[:2]}, "worker", set(), set(), {}, quotas=quotas,
+        use_quota=True, use_rotation=True, active_counts={})
+    assert meta["chosen_provider"] == "bailian" and meta["low_quota_skipped"][0]["provider"] == "codex"
+    quotas["codex"] = {"remaining_pct": 30, "cycle_period": "weekly", "cycle_reset_at": time.time() + 5 * DAY}
+    _, _, _, _, meta = pool.select_candidate(
+        {"worker": workers[:1]}, "worker", set(), set(), {}, quotas=quotas,
+        use_quota=True, use_rotation=True, active_counts={})
+    assert meta["pacing"]["deficit_guard_disabled"] and meta["chosen_score"] == workers[0]["weight"]

@@ -45,6 +45,8 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/tech.luban.ao-quo
 卸载保留模型池配置。已停止服务并只需移除文件时加 `--no-launchd`。
 核心安装器的 `--all` 不含本插件，另有 `--with-ao-bridge` 可选。
 
+本插件的可选 MiniMax 与 WorkBuddy 本地 YAML 备用目录为 `~/.config/ai-quota-hud/ao-bridge/`。插件不会迁移既有文件。
+
 ## 本地 HTTP 契约与排障
 
 ```bash
@@ -65,3 +67,19 @@ aligned、drift、unverified 或 unknown。未知路径返回 404，非本机 Ho
 - 空候选时用 `python3 -m json.tool ~/.config/ai-quota-hud/MODEL-POOLS.json` 校验配置，检查 enabled 和本机 AO 状态。额度缺失时检查核心 daemon 快照。
 - 服务读取本机模型池、路由状态和 daemon 快照，向本机 AO 查询活动任务与 Codex 对齐状态。输出限定为状态字段。本机其他进程可能访问路由信息，不要对外代理端口。
 - scripts/ 内模型池管理命令有独立权限和副作用，服务仅调用 rotation --dashboard 与 watchdog daemon status。不要把脚本作为远程执行入口。独立测试需 pytest、jsonschema，在本目录运行 `python3 -m pytest -q`。
+
+## 按渠道切换降速保护
+
+在 HUD 的「AO 路由」详情里点击「降速保护」下的渠道即可切换。盾牌打勾表示开启，灰色表示关闭。渠道来自所有角色的候选列表。关闭全局配速时，渠道设置保留，按钮暂时不可用。
+
+也可以在插件目录执行以下命令。参数支持逗号分隔和重复指定，修改后显示生效配置。
+
+```bash
+python3 scripts/ao-pool.py pacing --disable-deficit codex,agy-gemini
+python3 scripts/ao-pool.py pacing --enable-deficit codex --enable-deficit agy-gemini
+python3 scripts/ao-pool.py pacing --show
+```
+
+两种方式共用 `~/.ao/state/quota-pacing.json` 的 `deficit_guard_disabled_providers` 数组，缺省为空。可用 ID 为 `codex`、`agy-gemini`、`agy-claude`、`kimi-code`、`bailian`、`minimax`、`codebuddy`（WorkBuddy）。免保护只取消赤字扣分，低余量跳过和正常盈余升档不变。Kimi 月额触发护栏时，免保护后得分保持中性，周额盈余也不会触发升档。
+
+HUD 保存后调用本机 `POST /v1/snapshot/refresh` 立即重算，响应中的 `rotation_roles` 含更新后的候选分和 `pacing.deficit_guard_disabled`。命令行修改也可等下一次定时刷新。

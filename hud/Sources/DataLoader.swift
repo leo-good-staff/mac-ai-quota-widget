@@ -32,6 +32,7 @@ final class DataLoader: ObservableObject {
     private var aoHealth = AOBridgeHealthTracker()
     private var loadingAOSnapshot = false
     private var needsAOSnapshotReload = false
+    private var needsPacingRefresh = false
 
     init(
         quotaURL: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -90,22 +91,32 @@ final class DataLoader: ObservableObject {
     }
 
     func setPacingEnabled(_ enabled: Bool) {
-        updatePacingConfig(enabled: enabled, surplusBoostEnabled: nil)
+        updatePacingConfig { try PacingConfigStore.updateToggle(at: $0, enabled: enabled, surplusBoostEnabled: nil) }
     }
 
     func setSurplusBoostEnabled(_ enabled: Bool) {
-        updatePacingConfig(enabled: nil, surplusBoostEnabled: enabled)
+        updatePacingConfig { try PacingConfigStore.updateToggle(at: $0, enabled: nil, surplusBoostEnabled: enabled) }
     }
 
-    private func updatePacingConfig(enabled: Bool?, surplusBoostEnabled: Bool?) {
+    func setProviderDeficitGuard(provider: String, enabled: Bool) {
+        updatePacingConfig { try PacingConfigStore.setProviderDeficitGuard(at: $0, provider: provider, enabled: enabled) }
+    }
+
+    private func updatePacingConfig(_ save: (URL) throws -> Void) {
         do {
-            try PacingConfigStore.updateToggle(at: pacingConfigURL, enabled: enabled,
-                                               surplusBoostEnabled: surplusBoostEnabled)
+            try save(pacingConfigURL)
             pacingConfigError = nil
+            needsPacingRefresh = true
             loadAOSnapshot()
         } catch {
             pacingConfigError = "配置保存失败，请检查文件或稍后重试"
         }
+    }
+
+    private func refreshBridgeSnapshot() async {
+        var request = URLRequest(url: aoURL.appendingPathComponent("refresh"))
+        request.httpMethod = "POST"
+        _ = try? await session.data(for: request)
     }
 
     func setAutoRefresh(_ enabled: Bool) {
@@ -250,9 +261,7 @@ final class DataLoader: ObservableObject {
                     }
                 }
                 if daemon && completed && self.aoAvailable {
-                    var request = URLRequest(url: self.aoURL.appendingPathComponent("refresh"))
-                    request.httpMethod = "POST"
-                    _ = try? await self.session.data(for: request)
+                    await self.refreshBridgeSnapshot()
                 }
             } catch {
                 if proc.isRunning { proc.terminate() }
@@ -271,6 +280,8 @@ final class DataLoader: ObservableObject {
             return
         }
         loadingAOSnapshot = true
+        let refreshPacing = needsPacingRefresh
+        needsPacingRefresh = false
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -280,6 +291,7 @@ final class DataLoader: ObservableObject {
                     self.loadAOSnapshot()
                 }
             }
+            if refreshPacing { await self.refreshBridgeSnapshot() }
             do {
                 let health = self.aoURL.deletingLastPathComponent().deletingLastPathComponent()
                     .appendingPathComponent("health")

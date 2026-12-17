@@ -37,7 +37,7 @@ PROVIDER_MONITOR = {"codebuddy": "workbuddy_chrome", "agy-gemini": "antigravity_
 NAMESPACE = {"minimax": "minimax-key", "minimax_exec": "minimax-key", "minimax_harness": "minimax-key"}
 
 NO_ACTIVE_ACCOUNT = "<no-active-account>"
-_HARNESS_REL = "Documents/kimi/Workspaces/robot_workspace_harness/.credentials"
+_HARNESS_REL = ".config/ai-quota-hud/ao-bridge"
 _CHROME_STATS_PREFIX = ("_gcl_", "_ga", "sensorsdata", "qcloud_")
 _CHROME_STATS_EXACT = {"trafficParams", "tgw_l7_route"}
 
