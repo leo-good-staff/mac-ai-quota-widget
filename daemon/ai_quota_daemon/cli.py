@@ -12,6 +12,14 @@ import sys
 import time
 from typing import Any, Sequence
 
+from .config import (
+    DaemonConfigError,
+    config_path,
+    load_daemon_config,
+    parse_provider_assignment,
+    reset_daemon_config,
+    update_daemon_config,
+)
 from .credentials import get_config_dir, resolve_home
 from .runner import default_plugins, run_daemon, run_refresh, update_auto_refresh_metadata
 from .scheduler import is_auto_refresh_enabled, is_screen_locked, set_auto_refresh_enabled
@@ -167,6 +175,57 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return run_daemon(once=bool(args.once))
 
 
+def _cmd_config(args: argparse.Namespace) -> int:
+    action = args.action
+    try:
+        if action == "reset":
+            reset_daemon_config()
+            sys.stdout.write("daemon-config.json reset to defaults\n")
+        elif action == "set":
+            timeouts: dict[str, float] = {}
+            retries: dict[str, int] = {}
+            for raw in args.timeout or []:
+                key, value = parse_provider_assignment(raw, kind="timeout")
+                timeouts[key] = value
+            for raw in args.retry or []:
+                key, value = parse_provider_assignment(raw, kind="retry")
+                retries[key] = value
+            if (
+                args.fast_interval is None
+                and args.slow_interval is None
+                and not timeouts
+                and not retries
+            ):
+                sys.stderr.write("error: nothing to set; pass --fast-interval/--slow-interval/--timeout/--retry\n")
+                return 2
+            update_daemon_config(
+                fast_interval_sec=args.fast_interval,
+                slow_interval_sec=args.slow_interval,
+                provider_timeouts=timeouts,
+                provider_retries=retries,
+            )
+            sys.stdout.write("daemon-config.json updated (daemon hot-reloads; no restart needed)\n")
+    except DaemonConfigError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
+    effective = load_daemon_config()
+    payload = {"path": str(config_path()), **effective.to_dict()}
+    if args.json:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    sys.stdout.write(f"path: {payload['path']}\n")
+    sys.stdout.write(f"fast_interval_sec: {payload['fast_interval_sec']:g}\n")
+    sys.stdout.write(f"slow_interval_sec: {payload['slow_interval_sec']:g}\n")
+    sys.stdout.write("provider_timeouts:\n")
+    for key, value in payload["provider_timeouts"].items():
+        sys.stdout.write(f"  {key}: {value:g}\n")
+    sys.stdout.write("provider_retries:\n")
+    for key, value in payload["provider_retries"].items():
+        sys.stdout.write(f"  {key}: {value}\n")
+    return 0
+
+
 def _cmd_install_launchd(args: argparse.Namespace) -> int:
     plist_bytes = build_launchd_plist(label=args.label, executable=args.executable)
     if args.dry_run:
@@ -226,6 +285,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run foreground polling daemon loop")
     p_run.add_argument("--once", action="store_true", help="Run one scheduled pass and exit")
     p_run.set_defaults(func=_cmd_run)
+
+    p_cfg = sub.add_parser("config", help="Inspect or change hot-reloadable collection settings")
+    p_cfg.add_argument("action", choices=("get", "set", "reset"))
+    p_cfg.add_argument("--fast-interval", type=float, default=None,
+                       help="Fast-lane poll interval in seconds (60-3600)")
+    p_cfg.add_argument("--slow-interval", type=float, default=None,
+                       help="Slow-lane (Antigravity) poll interval in seconds (60-7200)")
+    p_cfg.add_argument("--timeout", action="append", metavar="PROVIDER=SEC", default=None,
+                       help="Per-provider timeout in seconds (5-180); repeatable")
+    p_cfg.add_argument("--retry", action="append", metavar="PROVIDER=N", default=None,
+                       help="Per-provider timeout retries (0-3); repeatable")
+    p_cfg.add_argument("--json", action="store_true", help="Output JSON")
+    p_cfg.set_defaults(func=_cmd_config)
 
     p_inst = sub.add_parser("install-launchd", help="Install macOS LaunchAgent")
     p_inst.add_argument("--dry-run", action="store_true", help="Print plist XML without writing")

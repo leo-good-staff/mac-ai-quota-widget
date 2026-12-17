@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 from typing import Any
 
@@ -149,7 +150,22 @@ class AntigravityProvider(ProviderPlugin):
     provider_id = "antigravity"
     channel_ids = ("agy-gemini", "agy-claude")
     slow = True
-    default_timeout = 35.0
+    default_timeout = 45.0
+
+    @staticmethod
+    def _reap(proc: subprocess.Popen[str]) -> None:
+        """Kill the whole child process group so no orphan `agy` survives a timeout."""
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (AttributeError, OSError, ProcessLookupError):
+            try:
+                proc.kill()
+            except (AttributeError, OSError):
+                pass
+        try:
+            proc.wait()
+        except (AttributeError, OSError, subprocess.TimeoutExpired):
+            pass
 
     def detect(self, home: Path) -> bool:
         return find_executable("agy", home, env_var="AGY_BIN") is not None
@@ -171,17 +187,18 @@ class AntigravityProvider(ProviderPlugin):
         try:
             proc = subprocess.Popen(
                 [str(agy_bin), "-p", "/usage", "--output-format", "json"],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 cwd="/tmp",
                 env=env,
+                start_new_session=True,
             )
             try:
                 out, err = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+                self._reap(proc)
                 return self._pair_failure("timeout", "timeout")
 
             if proc.returncode != 0:
@@ -207,9 +224,5 @@ class AntigravityProvider(ProviderPlugin):
             ]
         except Exception as exc:
             if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait()
-                except OSError:
-                    pass
+                self._reap(proc)
             return self._pair_failure("error", "network", detail=sanitize_error_text(str(exc)))

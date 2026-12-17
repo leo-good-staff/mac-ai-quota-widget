@@ -4,7 +4,7 @@ import AppKit
 // MARK: - Shared UI state (actions wired by the AppKit host)
 
 enum HUDPage: Equatable {
-    case overview, aoPacing, toolbox, totp, workbuddyAuth, tool(UUID)
+    case overview, aoPacing, toolbox, totp, workbuddyAuth, daemonSettings, tool(UUID)
 }
 
 final class HUDState: ObservableObject {
@@ -28,6 +28,7 @@ final class HUDState: ObservableObject {
     var onOpenPacingConfig: () -> Void = {}
     var onOpenToolbox: () -> Void = {}
     var onOpenTOTP: () -> Void = {}
+    var onOpenDaemonSettings: () -> Void = {}
     var onOpenTUI: () -> Void = {}
     var onLayoutChange: () -> Void = {}
     var clampedWebToolSize: (CGSize) -> CGSize = { $0 }
@@ -201,6 +202,7 @@ struct HUDRootView: View {
     @ObservedObject var state: HUDState
     @ObservedObject var toolboxModel: ToolboxModel
     @ObservedObject var totpModel: TOTPModel
+    @ObservedObject var daemonSettingsModel: DaemonSettingsModel
 
     var body: some View {
         Group {
@@ -219,9 +221,17 @@ struct HUDRootView: View {
                         state.activePage = .totp
                     },
                     onConnectWorkBuddy: state.onConnectWorkBuddy,
+                    onOpenDaemonSettings: state.onOpenDaemonSettings,
                     onOpenTool: { id in
                         state.activePage = .tool(id)
                     },
+                    onLayoutChange: state.onLayoutChange
+                )
+                .modifier(ExpandedHUDSurface())
+            } else if state.activePage == .daemonSettings {
+                DaemonSettingsView(
+                    model: daemonSettingsModel,
+                    onBack: { state.activePage = .overview },
                     onLayoutChange: state.onLayoutChange
                 )
                 .modifier(ExpandedHUDSurface())
@@ -266,6 +276,7 @@ struct HUDRootView: View {
         Button("在终端打开 TUI") { state.onOpenTUI() }
         Button("工具箱", action: state.onOpenToolbox)
         Button("2FA 验证码", action: state.onOpenTOTP)
+        Button("采集设置…", action: state.onOpenDaemonSettings)
         Divider()
         Button(state.pinnedToDesktop ? "切换为始终置顶" : "贴到桌面层") { state.onTogglePin() }
         Button(state.collapsed ? "展开卡片" : "折叠为胶囊") { state.onToggleCollapse() }

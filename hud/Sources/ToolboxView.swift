@@ -235,6 +235,7 @@ struct ToolboxView: View {
     let onBack: () -> Void
     let onOpenTOTP: () -> Void
     let onConnectWorkBuddy: () -> Void
+    let onOpenDaemonSettings: () -> Void
     let onOpenTool: (UUID) -> Void
     let onLayoutChange: () -> Void
 
@@ -305,6 +306,8 @@ struct ToolboxView: View {
                         symbol: "key.fill", action: onOpenTOTP)
             builtInCard("WorkBuddy 账号连接", "内置网页登录 · 自动续期账单会话",
                         symbol: "person.crop.circle.fill", action: onConnectWorkBuddy)
+            builtInCard("采集设置", "刷新周期 · 渠道超时与重试 · 热生效",
+                        symbol: "slider.horizontal.3", action: onOpenDaemonSettings)
         }
     }
 

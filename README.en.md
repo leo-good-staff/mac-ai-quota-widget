@@ -181,10 +181,25 @@ flowchart TB
 <details>
 <summary>Menu Bar HUD & Terminal TUI Controls</summary>
 
-- **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
-- **Terminal TUI (`ai-quota-tui`)**: `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
+- **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA / Collection Settings, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
+- **Terminal TUI (`ai-quota-tui`)**: `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Collection Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
 
 </details>
+
+## Hot Collection Config (`~/.config/ai-quota-hud/daemon-config.json`)
+
+Poll intervals and per-provider timeouts live in one hot-reloadable file. The daemon re-reads it while it waits, so **changes apply immediately without restarting the LaunchAgent**.
+
+```bash
+ai-quota-daemon config get                                   # merged effective config + file path
+ai-quota-daemon config set --fast-interval 240 \
+    --timeout antigravity=50 --retry kimi=2                  # validated, atomic write (0700 dir / 0600 file)
+ai-quota-daemon config reset                                 # back to defaults
+```
+
+- Defaults: fast lane 300s, slow lane 600s; Antigravity timeout 45s with one automatic backoff retry on timeout, other providers 15s (Bailian 30s) with no retry.
+- Ranges: fast 60–3600s, slow 60–7200s, timeout 5–180s, retries 0–3; providers accept aliases such as `agy` / `bailian` / `codebuddy` / `kimi-code`.
+- The HUD Collection Settings page (toolbox built-in row or context menu), the TUI `s` panel and the CLI subcommand all share one `daemon-config.json.lock` flock. Unknown keys are preserved and a corrupt JSON file is never overwritten.
 
 ## Privacy & Security
 

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,11 +17,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterator
 
 # Ensure `rich` is available even when invoked via system /usr/bin/python3.
 try:
@@ -1471,6 +1474,7 @@ def build_footer(status_msg: str | None = None, online: bool = True) -> Table:
         ("[/]", " 切换角色池  "),
         ("[Tab]", " 切换底部详情  "),
         ("[v]", " 完整/极简  "),
+        ("[s]", " 采集设置  "),
         ("[q]", " 退出"),
     ]
     for key, desc in pairs:
@@ -1487,6 +1491,377 @@ def build_footer(status_msg: str | None = None, online: bool = True) -> Table:
     else:
         grid.add_row(hints)
     return grid
+
+
+# ---------------------------------------------------------------------------
+# Collection settings (daemon-config.json) shared with daemon and HUD
+# ---------------------------------------------------------------------------
+
+DAEMON_CONFIG_FILENAME = "daemon-config.json"
+DAEMON_CONFIG_LOCK_FILENAME = "daemon-config.json.lock"
+DAEMON_SCHEMA_VERSION = 1
+
+DAEMON_FAST_RANGE = (60.0, 3600.0)
+DAEMON_SLOW_RANGE = (60.0, 7200.0)
+DAEMON_TIMEOUT_RANGE = (5.0, 180.0)
+DAEMON_RETRY_RANGE = (0, 3)
+
+DAEMON_PROVIDERS: tuple[tuple[str, str], ...] = (
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("kimi", "Kimi"),
+    ("alibabatokenplan", "百炼"),
+    ("minimax", "MiniMax"),
+    ("workbuddy", "WorkBuddy"),
+)
+
+DAEMON_PROVIDER_ALIASES: dict[str, str] = {
+    "codex": "codex",
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "agy-gemini": "antigravity",
+    "agy-claude": "antigravity",
+    "kimi": "kimi",
+    "kimi-code": "kimi",
+    "alibabatokenplan": "alibabatokenplan",
+    "bailian": "alibabatokenplan",
+    "minimax": "minimax",
+    "workbuddy": "workbuddy",
+    "codebuddy": "workbuddy",
+}
+
+DEFAULT_DAEMON_TIMEOUTS: dict[str, float] = {
+    "codex": 15.0,
+    "antigravity": 45.0,
+    "kimi": 15.0,
+    "alibabatokenplan": 30.0,
+    "minimax": 15.0,
+    "workbuddy": 15.0,
+}
+
+DEFAULT_DAEMON_RETRIES: dict[str, int] = {
+    "codex": 0,
+    "antigravity": 1,
+    "kimi": 0,
+    "alibabatokenplan": 0,
+    "minimax": 0,
+    "workbuddy": 0,
+}
+
+SETTINGS_SAVED_HINT = "已保存 · 守护进程自动热生效（无需重启）"
+
+
+class DaemonConfigError(RuntimeError):
+    """Raised when daemon-config.json cannot be read as JSON or cannot be written."""
+
+
+@dataclass
+class DaemonSettings:
+    fast_interval_sec: float = 300.0
+    slow_interval_sec: float = 600.0
+    timeouts: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_DAEMON_TIMEOUTS))
+    retries: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_DAEMON_RETRIES))
+
+
+@dataclass(frozen=True)
+class SettingsRow:
+    kind: str  # "fast" | "slow" | "timeout" | "retry"
+    provider: str | None
+    label: str
+    range_text: str
+
+
+def settings_rows() -> list[SettingsRow]:
+    rows = [
+        SettingsRow("fast", None, "快通道周期", "1–60 分钟"),
+        SettingsRow("slow", None, "慢通道 · Antigravity", "1–120 分钟"),
+    ]
+    for pid, name in DAEMON_PROVIDERS:
+        rows.append(SettingsRow("timeout", pid, f"{name} 超时", "5–180 秒"))
+    for pid, name in DAEMON_PROVIDERS:
+        rows.append(SettingsRow("retry", pid, f"{name} 超时重试", "0–3 次"))
+    return rows
+
+
+def daemon_config_dir() -> Path:
+    override = os.environ.get("AI_QUOTA_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "ai-quota-hud"
+
+
+def daemon_config_path() -> Path:
+    return daemon_config_dir() / DAEMON_CONFIG_FILENAME
+
+
+def _canonical_provider(raw: str) -> str | None:
+    return DAEMON_PROVIDER_ALIASES.get(str(raw).strip().casefold())
+
+
+def _tolerant_float(raw: Any, bounds: tuple[float, float], fallback: float) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return fallback
+    value = float(raw)
+    if value != value or value in (float("inf"), float("-inf")):
+        return fallback
+    return value if bounds[0] <= value <= bounds[1] else fallback
+
+
+def _tolerant_int(raw: Any, bounds: tuple[int, int], fallback: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return fallback
+    if isinstance(raw, float) and not float(raw).is_integer():
+        return fallback
+    value = int(raw)
+    return value if bounds[0] <= value <= bounds[1] else fallback
+
+
+def _read_daemon_document(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DaemonConfigError(f"无法读取 {path}: {exc.strerror or exc}") from exc
+    if not raw.strip():
+        raise DaemonConfigError(f"{path} 为空文件，已保留原文件")
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise DaemonConfigError(f"{path} 不是合法 JSON，已保留原文件") from exc
+    if not isinstance(data, dict):
+        raise DaemonConfigError(f"{path} 须为 JSON 对象，已保留原文件")
+    return data
+
+
+def load_daemon_settings(path: Path | None = None) -> DaemonSettings:
+    """Load effective settings; missing, partial or corrupt input falls back to defaults."""
+    target = path or daemon_config_path()
+    settings = DaemonSettings()
+    try:
+        doc = _read_daemon_document(target)
+    except DaemonConfigError:
+        return settings
+
+    settings.fast_interval_sec = _tolerant_float(
+        doc.get("fast_interval_sec", settings.fast_interval_sec),
+        DAEMON_FAST_RANGE,
+        settings.fast_interval_sec,
+    )
+    settings.slow_interval_sec = _tolerant_float(
+        doc.get("slow_interval_sec", settings.slow_interval_sec),
+        DAEMON_SLOW_RANGE,
+        settings.slow_interval_sec,
+    )
+
+    raw_timeouts = doc.get("provider_timeouts")
+    if isinstance(raw_timeouts, dict):
+        for key, value in raw_timeouts.items():
+            canonical = _canonical_provider(key)
+            if canonical is None:
+                continue
+            settings.timeouts[canonical] = _tolerant_float(
+                value, DAEMON_TIMEOUT_RANGE, settings.timeouts.get(canonical, 15.0)
+            )
+
+    raw_retries = doc.get("provider_retries")
+    if isinstance(raw_retries, dict):
+        for key, value in raw_retries.items():
+            canonical = _canonical_provider(key)
+            if canonical is None:
+                continue
+            settings.retries[canonical] = _tolerant_int(
+                value, DAEMON_RETRY_RANGE, settings.retries.get(canonical, 0)
+            )
+    return settings
+
+
+@contextlib.contextmanager
+def _daemon_config_lock(path: Path) -> Iterator[None]:
+    """Exclusive flock on daemon-config.json.lock, shared with daemon and HUD."""
+    lock_file = path.with_name(DAEMON_CONFIG_LOCK_FILENAME)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(lock_file, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def save_daemon_settings(settings: DaemonSettings, path: Path | None = None) -> Path:
+    """Validate, merge over the existing document and atomically write 0600 JSON."""
+    target = path or daemon_config_path()
+    fast = _tolerant_float(settings.fast_interval_sec, DAEMON_FAST_RANGE, -1.0)
+    slow = _tolerant_float(settings.slow_interval_sec, DAEMON_SLOW_RANGE, -1.0)
+    if fast < 0 or slow < 0:
+        raise DaemonConfigError("刷新周期超出允许范围")
+    for pid, _ in DAEMON_PROVIDERS:
+        timeout = settings.timeouts.get(pid)
+        if timeout is None or _tolerant_float(timeout, DAEMON_TIMEOUT_RANGE, -1.0) < 0:
+            raise DaemonConfigError(f"{pid} 超时超出允许范围")
+        retry = settings.retries.get(pid)
+        if retry is None or _tolerant_int(retry, DAEMON_RETRY_RANGE, -1) < 0:
+            raise DaemonConfigError(f"{pid} 重试次数超出允许范围")
+
+    with _daemon_config_lock(target):
+        doc = _read_daemon_document(target)
+        merged = dict(doc)
+        merged["version"] = DAEMON_SCHEMA_VERSION
+        merged["fast_interval_sec"] = float(fast)
+        merged["slow_interval_sec"] = float(slow)
+        existing_timeouts = merged.get("provider_timeouts")
+        timeouts = dict(existing_timeouts) if isinstance(existing_timeouts, dict) else {}
+        for pid, _ in DAEMON_PROVIDERS:
+            timeouts[pid] = float(settings.timeouts[pid])
+        merged["provider_timeouts"] = timeouts
+        existing_retries = merged.get("provider_retries")
+        retries = dict(existing_retries) if isinstance(existing_retries, dict) else {}
+        for pid, _ in DAEMON_PROVIDERS:
+            retries[pid] = int(settings.retries[pid])
+        merged["provider_retries"] = retries
+        _atomic_write_json(target, merged)
+    return target
+
+
+def step_settings_value(settings: DaemonSettings, row: SettingsRow, direction: int) -> bool:
+    """Apply one step to the selected row. Returns True when the value changed."""
+    step = 1 if direction > 0 else -1
+    if row.kind == "fast":
+        minutes = int(round(settings.fast_interval_sec / 60.0)) + step
+        new_value = float(min(max(minutes, 1), 60) * 60)
+        changed = new_value != settings.fast_interval_sec
+        settings.fast_interval_sec = new_value
+        return changed
+    if row.kind == "slow":
+        minutes = int(round(settings.slow_interval_sec / 60.0)) + step
+        new_value = float(min(max(minutes, 1), 120) * 60)
+        changed = new_value != settings.slow_interval_sec
+        settings.slow_interval_sec = new_value
+        return changed
+    if row.provider is None:
+        return False
+    if row.kind == "timeout":
+        current = settings.timeouts.get(row.provider, DEFAULT_DAEMON_TIMEOUTS.get(row.provider, 15.0))
+        new_value = float(min(max(int(round(current)) + step * 5, 5), 180))
+        changed = new_value != current
+        settings.timeouts[row.provider] = new_value
+        return changed
+    if row.kind == "retry":
+        current = settings.retries.get(row.provider, DEFAULT_DAEMON_RETRIES.get(row.provider, 0))
+        new_value = int(min(max(int(current) + step, 0), 3))
+        changed = new_value != current
+        settings.retries[row.provider] = new_value
+        return changed
+    return False
+
+
+def settings_row_value(settings: DaemonSettings, row: SettingsRow) -> str:
+    if row.kind == "fast":
+        return f"{int(round(settings.fast_interval_sec / 60.0))} 分钟（{settings.fast_interval_sec:g}s）"
+    if row.kind == "slow":
+        return f"{int(round(settings.slow_interval_sec / 60.0))} 分钟（{settings.slow_interval_sec:g}s）"
+    if row.provider is None:
+        return "-"
+    if row.kind == "timeout":
+        value = settings.timeouts.get(row.provider, DEFAULT_DAEMON_TIMEOUTS.get(row.provider, 15.0))
+        return f"{value:g}s"
+    value = settings.retries.get(row.provider, DEFAULT_DAEMON_RETRIES.get(row.provider, 0))
+    return f"{int(value)} 次"
+
+
+def build_settings_panel(settings: DaemonSettings, selected: int, error: str | None = None) -> Panel:
+    rows = settings_rows()
+    table = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False, pad_edge=False)
+    table.add_column("项目", style="bold", no_wrap=True)
+    table.add_column("当前值", justify="right", no_wrap=True)
+    table.add_column("可调范围", justify="right", style="grey62", no_wrap=True)
+    for index, row in enumerate(rows):
+        style = "bold #38BDF8" if index == selected else ""
+        marker = "▶ " if index == selected else "  "
+        table.add_row(
+            Text(marker + row.label, style=style),
+            Text(settings_row_value(settings, row), style=style),
+            Text(row.range_text, style=style or "grey62"),
+        )
+    body: Any = table
+    if error:
+        body = Group(table, Text(error, style="bold #F87171"))
+    return Panel(
+        body,
+        title="采集设置 · daemon-config.json",
+        title_align="left",
+        border_style="grey42",
+        padding=(0, 1),
+    )
+
+
+def build_settings_footer(status_msg: str | None = None) -> Table:
+    hints = Text()
+    for key, desc in (
+        ("[↑/↓]", " 选择行  "),
+        ("[-/+]", " 调整当前项  "),
+        ("[r]", " 恢复默认  "),
+        ("[s]", " 返回主面板"),
+    ):
+        hints.append(key, style="bold cyan")
+        hints.append(desc, style="grey74")
+    grid = Table.grid(expand=True)
+    grid.add_column(justify="left")
+    if status_msg:
+        grid.add_column(justify="right", no_wrap=True)
+        grid.add_row(hints, Text(status_msg, style="bold #F2A626"))
+    else:
+        grid.add_row(hints)
+    return grid
+
+
+def build_settings_renderable(
+    settings: DaemonSettings,
+    selected: int,
+    *,
+    status_msg: str | None = None,
+    error: str | None = None,
+) -> Group:
+    return Group(
+        build_settings_panel(settings, selected, error=error),
+        build_settings_footer(status_msg=status_msg),
+    )
 
 
 def build_renderable(
@@ -1580,6 +1955,10 @@ def read_key(fd: int, timeout: float) -> str | None:
         seq = os.read(fd, 16)
         if seq == b"[Z":
             return "TAB"
+        if seq in (b"[A", b"OA"):
+            return "UP"
+        if seq in (b"[B", b"OB"):
+            return "DOWN"
         return None
     try:
         return ch.decode("utf-8")
@@ -1616,6 +1995,12 @@ class TUIController:
         self.toggling = False
         self.status_msg: str | None = None
         self.status_expires_at: float = 0.0
+
+        self.settings_open = False
+        self.settings_row = 0
+        self.settings_status: str | None = None
+        self.settings_error: str | None = None
+        self.settings = load_daemon_settings()
 
     def set_status(self, msg: str | None, ttl: float | None = 3.0) -> None:
         with self.lock:
@@ -1807,6 +2192,11 @@ class TUIController:
 
     def handle_key(self, key: str) -> bool:
         """Handles one keypress. Returns False when the TUI should exit."""
+        if self.settings_open:
+            return self._handle_settings_key(key)
+        if key == "s":
+            self.open_settings()
+            return True
         if key in {"q", "ESC", "CTRL_C"}:
             return False
         if key == "v":
@@ -1847,7 +2237,80 @@ class TUIController:
         self.refresh_data()
         self.set_status("已刷新", ttl=2.0)
 
+    # -- collection settings -------------------------------------------------
+
+    def open_settings(self) -> None:
+        with self.lock:
+            self.settings = load_daemon_settings()
+            self.settings_row = 0
+            self.settings_status = None
+            self.settings_error = None
+            self.settings_open = True
+        self.wake_event.set()
+
+    def close_settings(self) -> None:
+        with self.lock:
+            self.settings_open = False
+            self.settings_status = None
+        self.wake_event.set()
+
+    def _persist_settings(self, settings: DaemonSettings, hint: str) -> None:
+        try:
+            save_daemon_settings(settings)
+        except (DaemonConfigError, OSError) as exc:
+            with self.lock:
+                self.settings_error = str(exc)
+                self.settings_status = None
+            self.wake_event.set()
+            return
+        with self.lock:
+            self.settings = settings
+            self.settings_error = None
+            self.settings_status = hint
+        self.wake_event.set()
+
+    def _handle_settings_key(self, key: str) -> bool:
+        rows = settings_rows()
+        if key in {"s", "ESC", "q"}:
+            self.close_settings()
+            return True
+        if key in {"UP", "k"}:
+            with self.lock:
+                self.settings_row = (self.settings_row - 1) % len(rows)
+            self.wake_event.set()
+            return True
+        if key in {"DOWN", "j"}:
+            with self.lock:
+                self.settings_row = (self.settings_row + 1) % len(rows)
+            self.wake_event.set()
+            return True
+        if key in {"-", "[", "_"}:
+            direction = -1
+        elif key in {"+", "=", "]"}:
+            direction = 1
+        else:
+            direction = 0
+        if direction:
+            with self.lock:
+                settings = self.settings
+                row = rows[self.settings_row]
+                step_settings_value(settings, row, direction)
+            self._persist_settings(settings, SETTINGS_SAVED_HINT)
+            return True
+        if key in {"r", "0"}:
+            self._persist_settings(DaemonSettings(), "已恢复默认值 · " + SETTINGS_SAVED_HINT)
+            return True
+        return True
+
     def snapshot_renderable(self, term_width: int) -> Group:
+        with self.lock:
+            if self.settings_open:
+                return build_settings_renderable(
+                    self.settings,
+                    self.settings_row,
+                    status_msg=self.settings_status,
+                    error=self.settings_error,
+                )
         status = self.current_status()
         with self.lock:
             w = self.widget

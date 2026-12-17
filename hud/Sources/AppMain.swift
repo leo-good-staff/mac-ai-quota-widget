@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let loader = DataLoader()
     private let state = HUDState()
     private let toolboxModel = ToolboxModel()
+    private let daemonSettingsModel = DaemonSettingsModel()
     private let totpModel = MainActor.assumeIsolated {
         TOTPModel(store: CachingTOTPAccountStore(wrapping: AccountStore()))
     }
@@ -93,6 +94,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.state.activePage = .totp
             if !self.panel.isVisible { self.snapBelowStatusItem() }
         }
+        state.onOpenDaemonSettings = { [weak self] in
+            guard let self else { return }
+            self.state.collapsed = false
+            self.daemonSettingsModel.reload()
+            self.state.activePage = .daemonSettings
+            if !self.panel.isVisible { self.snapBelowStatusItem() }
+        }
         state.clampedWebToolSize = { [weak self] raw in
             HUDWindowLayout.clampedWebToolSize(raw, visibleFrame: self?.activeScreen()?.visibleFrame)
         }
@@ -128,7 +136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loader: loader,
             state: state,
             toolboxModel: toolboxModel,
-            totpModel: totpModel
+            totpModel: totpModel,
+            daemonSettingsModel: daemonSettingsModel
         )
         let hostingView = DraggableHostingView(rootView: rootView)
         self.hostingView = hostingView
@@ -227,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func hideWindow() {
         panel.orderOut(nil)
         switch state.activePage {
-        case .totp, .toolbox, .tool, .workbuddyAuth:
+        case .totp, .toolbox, .tool, .workbuddyAuth, .daemonSettings:
             state.activePage = .overview
         case .overview, .aoPacing:
             break
@@ -383,6 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add("在终端打开 TUI", action: state.onOpenTUI)
         add("工具箱", action: state.onOpenToolbox)
         add("2FA 验证码", action: state.onOpenTOTP)
+        add("采集设置…", action: state.onOpenDaemonSettings)
         menu.addItem(.separator())
         add("贴靠菜单栏下方", action: state.onSnapToMenuBar)
         add("重置到左上角", action: state.onResetPosition)

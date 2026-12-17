@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import random
@@ -14,6 +15,12 @@ import time
 from typing import TextIO
 
 from .base import ChannelResult, ProviderPlugin
+from .config import (
+    PROVIDER_ALIASES as _PROVIDER_ALIASES,
+    DaemonConfig,
+    config_mtime_ns,
+    load_daemon_config,
+)
 from .credentials import resolve_home, sanitize_error_text
 from .providers import (
     AntigravityProvider,
@@ -24,8 +31,6 @@ from .providers import (
     WorkBuddyProvider,
 )
 from .scheduler import (
-    FAST_INTERVAL_SEC,
-    SLOW_INTERVAL_SEC,
     compute_next_interval,
     is_auto_refresh_enabled,
     is_screen_locked,
@@ -41,20 +46,23 @@ from .store import (
     save_snapshot,
 )
 
-_PROVIDER_ALIASES: dict[str, str] = {
-    "bailian": "alibabatokenplan",
-    "alibabatokenplan": "alibabatokenplan",
-    "antigravity": "antigravity",
-    "agy": "antigravity",
-    "agy-gemini": "antigravity",
-    "agy-claude": "antigravity",
-    "codex": "codex",
-    "kimi": "kimi",
-    "kimi-code": "kimi",
-    "minimax": "minimax",
-    "workbuddy": "workbuddy",
-    "codebuddy": "workbuddy",
-}
+DEFAULT_RETRY_DELAY_SEC = 3.0
+
+
+@dataclass(frozen=True)
+class PluginRunStats:
+    """Per-provider timing and retry outcome for one refresh pass."""
+
+    provider_id: str
+    timeout_sec: float
+    elapsed_sec: float
+    retried: int
+    timed_out: bool
+
+    def summary(self) -> str:
+        if self.timed_out:
+            return f"{self.provider_id}=timeout({self.timeout_sec:.1f}s,retry={self.retried})"
+        return f"{self.provider_id}={self.elapsed_sec:.1f}s"
 
 
 def default_plugins() -> tuple[ProviderPlugin, ...]:
@@ -93,9 +101,9 @@ def _emit_ndjson(stream: TextIO | None, payload: dict) -> None:
     stream.flush()
 
 
-def _run_plugin(plugin: ProviderPlugin, home: Path) -> list[ChannelResult]:
+def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float) -> list[ChannelResult]:
     try:
-        results = plugin.fetch(home, plugin.default_timeout)
+        results = plugin.fetch(home, timeout)
         if not results:
             return [
                 ChannelResult.failure(cid, "error", "parse", detected=True)
@@ -110,6 +118,38 @@ def _run_plugin(plugin: ProviderPlugin, home: Path) -> list[ChannelResult]:
         ]
 
 
+def _is_timeout(results: Sequence[ChannelResult]) -> bool:
+    return any(res.status == "timeout" for res in results)
+
+
+def _run_plugin(
+    plugin: ProviderPlugin,
+    home: Path,
+    *,
+    timeout: float,
+    retries: int,
+    retry_delay_sec: float = DEFAULT_RETRY_DELAY_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[list[ChannelResult], PluginRunStats]:
+    """Fetch one provider, retrying with backoff while the provider keeps timing out."""
+    started = time.monotonic()
+    retried = 0
+    results = _fetch_once(plugin, home, timeout)
+    while _is_timeout(results) and retried < max(0, retries):
+        retried += 1
+        if retry_delay_sec > 0:
+            sleep_fn(retry_delay_sec)
+        results = _fetch_once(plugin, home, timeout)
+    stats = PluginRunStats(
+        provider_id=plugin.provider_id,
+        timeout_sec=timeout,
+        elapsed_sec=max(0.0, time.monotonic() - started),
+        retried=retried,
+        timed_out=_is_timeout(results),
+    )
+    return results, stats
+
+
 def run_refresh(
     home: Path | None = None,
     *,
@@ -119,11 +159,20 @@ def run_refresh(
     plugins: Sequence[ProviderPlugin] | None = None,
     lock_timeout: float = 0.0,
     lock_checker: Callable[[], bool] | None = None,
+    config: DaemonConfig | None = None,
+    retry_delay_sec: float = DEFAULT_RETRY_DELAY_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    stats_out: dict[str, str] | None = None,
 ) -> SnapshotV2:
-    """Run a single concurrent refresh across all detected selected providers."""
+    """Run a single concurrent refresh across all detected selected providers.
+
+    Timeouts and timeout-retries come from daemon-config.json, re-read on every
+    call so a config change applies to the very next pass without a restart.
+    """
     resolved_home = resolve_home(home)
     selected = filter_plugins(plugins or default_plugins(), provider_filter)
     target_stream = (out_stream or sys.stdout) if stream else None
+    active_config = config if config is not None else load_daemon_config(home)
 
     with acquire_refresh_lock(home, timeout=lock_timeout):
         auto_enabled = is_auto_refresh_enabled(home)
@@ -177,13 +226,21 @@ def run_refresh(
         if detected_plugins:
             with ThreadPoolExecutor(max_workers=len(detected_plugins)) as pool:
                 future_map = {
-                    pool.submit(_run_plugin, plugin, resolved_home): plugin
+                    pool.submit(
+                        _run_plugin,
+                        plugin,
+                        resolved_home,
+                        timeout=active_config.timeout_for(plugin.provider_id),
+                        retries=active_config.retries_for(plugin.provider_id),
+                        retry_delay_sec=retry_delay_sec,
+                        sleep_fn=sleep_fn,
+                    ): plugin
                     for plugin in detected_plugins
                 }
                 for future in as_completed(future_map):
                     plugin = future_map[future]
                     try:
-                        res_list = future.result()
+                        res_list, stats = future.result()
                     except Exception as exc:
                         res_list = [
                             ChannelResult.failure(
@@ -195,6 +252,15 @@ def run_refresh(
                             )
                             for cid in plugin.channel_ids
                         ]
+                        stats = PluginRunStats(
+                            provider_id=plugin.provider_id,
+                            timeout_sec=active_config.timeout_for(plugin.provider_id),
+                            elapsed_sec=0.0,
+                            retried=0,
+                            timed_out=False,
+                        )
+                    if stats_out is not None:
+                        stats_out[plugin.provider_id] = stats.summary()
                     all_results.extend(res_list)
                     if stream:
                         with write_lock:
@@ -270,7 +336,12 @@ def run_daemon(
     stop_event: threading.Event | None = None,
     once: bool = False,
 ) -> int:
-    """Run periodic fast (300s ±25%) and slow (600s ±25%) polling loop."""
+    """Run the periodic fast/slow polling loop with hot-reloadable intervals.
+
+    Intervals, per-provider timeouts and timeout retries come from
+    daemon-config.json and are re-read while the loop waits, so a config change
+    takes effect without restarting the LaunchAgent.
+    """
     stopper = stop_event or threading.Event()
     active_plugins = list(plugins or default_plugins())
     fast_plugins = [p for p in active_plugins if not p.slow]
@@ -286,9 +357,52 @@ def run_daemon(
     append_daemon_log("daemon started", home)
     next_fast_due = 0.0
     next_slow_due = 0.0
+    last_fast_at: float | None = None
+    last_slow_at: float | None = None
     last_skip_reason: str | None = None
+    config = load_daemon_config(home)
+    config_stamp = (config_mtime_ns(home), config.fingerprint())
 
     while not stopper.is_set():
+        # Hot reload: daemon-config.json is re-read on every loop pass (at most
+        # every 5s), so a shortened interval takes effect without a restart.
+        current = load_daemon_config(home)
+        stamp = (config_mtime_ns(home), current.fingerprint())
+        if stamp != config_stamp:
+            previous = config
+            config = current
+            config_stamp = stamp
+            now = time.monotonic()
+            if (
+                fast_plugins
+                and last_fast_at is not None
+                and current.fast_interval_sec != previous.fast_interval_sec
+            ):
+                next_fast_due = last_fast_at + compute_next_interval(current.fast_interval_sec, rng=rng)
+                append_daemon_log(
+                    f"hot reload: fast_interval {previous.fast_interval_sec:g}s -> "
+                    f"{current.fast_interval_sec:g}s "
+                    f"(next fast poll in {max(0.0, next_fast_due - now):.1f}s)",
+                    home,
+                )
+            if (
+                slow_plugins
+                and last_slow_at is not None
+                and current.slow_interval_sec != previous.slow_interval_sec
+            ):
+                next_slow_due = last_slow_at + compute_next_interval(current.slow_interval_sec, rng=rng)
+                append_daemon_log(
+                    f"hot reload: slow_interval {previous.slow_interval_sec:g}s -> "
+                    f"{current.slow_interval_sec:g}s "
+                    f"(next slow poll in {max(0.0, next_slow_due - now):.1f}s)",
+                    home,
+                )
+            if (current.provider_timeouts, current.provider_retries) != (
+                previous.provider_timeouts,
+                previous.provider_retries,
+            ):
+                append_daemon_log("hot reload: provider timeouts/retries updated", home)
+
         allowed, reason, locked = should_run_scheduled_poll(home, lock_checker=lock_checker)
         if not allowed:
             update_auto_refresh_metadata(home, screen_locked=locked)
@@ -313,16 +427,21 @@ def run_daemon(
             ran_slow = True
 
         if due_plugins:
+            stats: dict[str, str] = {}
             try:
                 snap = run_refresh(
                     home,
                     plugins=due_plugins,
                     lock_timeout=2.0,
                     lock_checker=lock_checker,
+                    config=config,
+                    stats_out=stats,
                 )
                 ok_cnt = sum(1 for ch in snap.channels if ch.status == "ok")
+                timing = ", ".join(stats[key] for key in sorted(stats))
                 append_daemon_log(
-                    f"poll complete: providers={[p.provider_id for p in due_plugins]} ok={ok_cnt}",
+                    f"poll complete: providers={[p.provider_id for p in due_plugins]} "
+                    f"ok={ok_cnt} timing=[{timing}]",
                     home,
                 )
             except RefreshLockedError:
@@ -332,9 +451,11 @@ def run_daemon(
 
             after = time.monotonic()
             if ran_fast:
-                next_fast_due = after + compute_next_interval(FAST_INTERVAL_SEC, rng=rng)
+                last_fast_at = after
+                next_fast_due = after + compute_next_interval(config.fast_interval_sec, rng=rng)
             if ran_slow:
-                next_slow_due = after + compute_next_interval(SLOW_INTERVAL_SEC, rng=rng)
+                last_slow_at = after
+                next_slow_due = after + compute_next_interval(config.slow_interval_sec, rng=rng)
 
         if once:
             break

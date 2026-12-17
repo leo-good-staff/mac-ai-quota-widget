@@ -1,0 +1,565 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import random
+import signal
+import stat
+import subprocess
+
+import pytest
+
+from ai_quota_daemon import runner as runner_mod
+from ai_quota_daemon.base import ChannelResult, ProviderPlugin
+from ai_quota_daemon.cli import main as cli_main
+from ai_quota_daemon.config import (
+    DEFAULT_PROVIDER_RETRIES,
+    DEFAULT_PROVIDER_TIMEOUTS,
+    DaemonConfigError,
+    config_lock_path,
+    config_path,
+    default_config,
+    load_daemon_config,
+    read_config_document,
+    reset_daemon_config,
+    save_daemon_config,
+    update_daemon_config,
+)
+from ai_quota_daemon.providers import antigravity as antigravity_mod
+from ai_quota_daemon.runner import PluginRunStats, run_daemon, run_refresh
+from ai_quota_daemon.schema import GaugeWindow
+
+
+class _DummyProvider(ProviderPlugin):
+    def __init__(
+        self,
+        provider_id: str,
+        channel_ids: tuple[str, ...],
+        *,
+        slow: bool = False,
+        timeouts_first: int = 0,
+    ) -> None:
+        self.provider_id = provider_id
+        self.channel_ids = channel_ids
+        self.slow = slow
+        self.default_timeout = 5.0
+        self.calls = 0
+        self.seen_timeouts: list[float] = []
+        self._timeouts_first = timeouts_first
+
+    def detect(self, home: Path) -> bool:
+        return True
+
+    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+        self.calls += 1
+        self.seen_timeouts.append(timeout)
+        if self.calls <= self._timeouts_first:
+            return [
+                ChannelResult.failure(cid, "timeout", "timeout", detected=True)
+                for cid in self.channel_ids
+            ]
+        return [
+            ChannelResult.ok(cid, [GaugeWindow("周", 10080, 55.0, "2026-12-22T00:00:00Z")])
+            for cid in self.channel_ids
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Config file layer
+# ---------------------------------------------------------------------------
+
+
+def test_defaults_when_file_missing(tmp_path: Path) -> None:
+    cfg = load_daemon_config(tmp_path)
+    assert cfg.fast_interval_sec == 300.0
+    assert cfg.slow_interval_sec == 600.0
+    assert cfg.provider_timeouts == DEFAULT_PROVIDER_TIMEOUTS
+    assert cfg.provider_retries == DEFAULT_PROVIDER_RETRIES
+    assert cfg.timeout_for("agy") == 45.0
+    assert cfg.retries_for("agy") == 1
+    assert cfg.timeout_for("bailian") == 30.0
+    assert cfg.retries_for("codebuddy") == 0
+    assert cfg.timeout_for("kimi-code") == 15.0
+    assert not config_path(tmp_path).exists()
+
+
+def test_partial_and_aliased_document_merges_over_defaults(tmp_path: Path) -> None:
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps({"version": 1, "fast_interval_sec": 120, "provider_timeouts": {"agy": 90}}),
+        encoding="utf-8",
+    )
+    cfg = load_daemon_config(tmp_path)
+    assert cfg.fast_interval_sec == 120.0
+    assert cfg.slow_interval_sec == 600.0
+    assert cfg.timeout_for("antigravity") == 90.0
+    assert cfg.timeout_for("codex") == 15.0
+    assert cfg.retries_for("antigravity") == 1
+
+
+def test_out_of_range_values_rejected_on_write(tmp_path: Path) -> None:
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, fast_interval_sec=59.0)
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, fast_interval_sec=3601.0)
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, slow_interval_sec=7201.0)
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_timeouts={"codex": 4.9})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_timeouts={"codex": 180.5})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_retries={"kimi": 4})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_retries={"kimi": -1})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_retries={"kimi": 1.5})
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, provider_timeouts={"nope": 10.0})
+    assert not config_path(tmp_path).exists()
+
+
+def test_boundary_values_accepted(tmp_path: Path) -> None:
+    cfg = update_daemon_config(
+        tmp_path,
+        fast_interval_sec=60.0,
+        slow_interval_sec=7200.0,
+        provider_timeouts={"codex": 5.0, "kimi": 180.0},
+        provider_retries={"codex": 3, "kimi": 0},
+    )
+    assert cfg.fast_interval_sec == 60.0
+    assert cfg.slow_interval_sec == 7200.0
+    assert cfg.timeout_for("codex") == 5.0
+    assert cfg.timeout_for("kimi") == 180.0
+    assert cfg.retries_for("codex") == 3
+
+
+def test_corrupt_file_reads_default_but_refuses_overwrite(tmp_path: Path) -> None:
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+
+    cfg = load_daemon_config(tmp_path)
+    assert cfg == default_config()
+
+    with pytest.raises(DaemonConfigError):
+        read_config_document(tmp_path)
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, fast_interval_sec=120.0)
+    with pytest.raises(DaemonConfigError):
+        reset_daemon_config(tmp_path)
+    assert path.read_text(encoding="utf-8") == "{not json"
+
+    path.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(DaemonConfigError):
+        read_config_document(tmp_path)
+
+
+def test_unknown_keys_are_preserved(tmp_path: Path) -> None:
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "future_flag": {"keep": True},
+                "provider_timeouts": {"codex": 20.0, "future-provider": 12.0},
+                "provider_retries": {"codex": 2, "future-provider": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    update_daemon_config(tmp_path, fast_interval_sec=180.0)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["future_flag"] == {"keep": True}
+    assert doc["provider_timeouts"]["future-provider"] == 12.0
+    assert doc["provider_retries"]["future-provider"] == 1
+    assert doc["provider_timeouts"]["codex"] == 20.0
+    assert doc["fast_interval_sec"] == 180.0
+
+    reset_daemon_config(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["future_flag"] == {"keep": True}
+    assert doc["provider_timeouts"]["future-provider"] == 12.0
+    assert doc["fast_interval_sec"] == 300.0
+    assert doc["provider_timeouts"]["codex"] == 15.0
+    assert doc["provider_retries"]["codex"] == 0
+
+
+def test_save_writes_private_file_and_lock(tmp_path: Path) -> None:
+    save_daemon_config(default_config(), tmp_path)
+    path = config_path(tmp_path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(config_lock_path(tmp_path).stat().st_mode) == 0o600
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 1
+
+
+def test_invalid_stored_values_fall_back_on_read(tmp_path: Path) -> None:
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "fast_interval_sec": 5,
+                "slow_interval_sec": "soon",
+                "provider_timeouts": {"codex": 9999, "kimi": "x"},
+                "provider_retries": {"codex": 99},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_daemon_config(tmp_path)
+    assert cfg.fast_interval_sec == 300.0
+    assert cfg.slow_interval_sec == 600.0
+    assert cfg.timeout_for("codex") == 15.0
+    assert cfg.timeout_for("kimi") == 15.0
+    assert cfg.retries_for("codex") == 0
+
+
+# ---------------------------------------------------------------------------
+# Refresh: per-provider timeout, timeout retry and backoff
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_uses_configured_timeout_and_retries_timeout(tmp_path: Path) -> None:
+    update_daemon_config(
+        tmp_path,
+        provider_timeouts={"antigravity": 50.0},
+        provider_retries={"antigravity": 2},
+    )
+    plugin = _DummyProvider("antigravity", ("agy-gemini", "agy-claude"), slow=True, timeouts_first=2)
+    delays: list[float] = []
+    stats: dict[str, str] = {}
+
+    snap = run_refresh(
+        tmp_path,
+        plugins=[plugin],
+        lock_checker=lambda: False,
+        sleep_fn=delays.append,
+        stats_out=stats,
+    )
+
+    assert plugin.calls == 3
+    assert plugin.seen_timeouts == [50.0, 50.0, 50.0]
+    assert delays == [3.0, 3.0]
+    assert stats["antigravity"].startswith("antigravity=")
+    assert "retry=" not in stats["antigravity"]
+    assert next(c for c in snap.channels if c.id == "agy-gemini").status == "ok"
+
+
+def test_refresh_retry_budget_exhausted_reports_timeout(tmp_path: Path) -> None:
+    update_daemon_config(tmp_path, provider_retries={"antigravity": 1})
+    plugin = _DummyProvider("antigravity", ("agy-gemini", "agy-claude"), slow=True, timeouts_first=99)
+    delays: list[float] = []
+    stats: dict[str, str] = {}
+
+    run_refresh(
+        tmp_path,
+        plugins=[plugin],
+        lock_checker=lambda: False,
+        sleep_fn=delays.append,
+        stats_out=stats,
+    )
+
+    assert plugin.calls == 2
+    assert delays == [3.0]
+    assert stats["antigravity"] == "antigravity=timeout(45.0s,retry=1)"
+
+
+def test_refresh_does_not_retry_non_timeout_failures(tmp_path: Path) -> None:
+    class _Failing(_DummyProvider):
+        def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+            self.calls += 1
+            return [ChannelResult.failure(cid, "error", "network", detected=True) for cid in self.channel_ids]
+
+    update_daemon_config(tmp_path, provider_retries={"codex": 3})
+    plugin = _Failing("codex", ("codex",))
+    delays: list[float] = []
+    run_refresh(tmp_path, plugins=[plugin], lock_checker=lambda: False, sleep_fn=delays.append)
+    assert plugin.calls == 1
+    assert delays == []
+
+
+def test_refresh_without_config_file_uses_defaults(tmp_path: Path) -> None:
+    plugin = _DummyProvider("antigravity", ("agy-gemini", "agy-claude"), slow=True)
+    run_refresh(tmp_path, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _s: None)
+    assert plugin.seen_timeouts == [45.0]
+
+
+def test_plugin_run_stats_summary() -> None:
+    ok = PluginRunStats("codex", 15.0, 6.84, 0, False)
+    assert ok.summary() == "codex=6.8s"
+    timed_out = PluginRunStats("antigravity", 45.0, 91.2, 1, True)
+    assert timed_out.summary() == "antigravity=timeout(45.0s,retry=1)"
+
+
+# ---------------------------------------------------------------------------
+# Daemon loop: hot reload without restart
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _Stopper:
+    """Stand-in for threading.Event that also advances the fake clock while waiting."""
+
+    def __init__(self, clock: _Clock, max_waits: int) -> None:
+        self._clock = clock
+        self._max_waits = max_waits
+        self.waits = 0
+
+    def is_set(self) -> bool:
+        return self.waits >= self._max_waits
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waits += 1
+        self._clock.now += float(timeout or 0.0)
+        return self.is_set()
+
+
+def test_shortened_interval_hot_reloads_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_daemon_config(tmp_path, fast_interval_sec=3600.0)
+    clock = _Clock()
+    monkeypatch.setattr(runner_mod, "time", clock)
+    stopper = _Stopper(clock, max_waits=40)
+
+    class _Rewriting(_DummyProvider):
+        def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+            results = super().fetch(home, timeout)
+            if self.calls == 1:
+                clock.now += 100.0
+                update_daemon_config(tmp_path, fast_interval_sec=60.0)
+            return results
+
+    plugin = _Rewriting("codex", ("codex",))
+    assert (
+        run_daemon(
+            tmp_path,
+            plugins=[plugin],
+            rng=random.Random(7),
+            lock_checker=lambda: False,
+            stop_event=stopper,  # type: ignore[arg-type]
+        )
+        == 0
+    )
+
+    log_text = (tmp_path / ".config" / "ai-quota-hud" / "daemon.log").read_text(encoding="utf-8")
+    assert "hot reload: fast_interval 3600s -> 60s" in log_text
+    assert plugin.calls >= 2, "shortened interval must trigger a new poll without a daemon restart"
+
+
+def test_daemon_poll_log_records_timing(tmp_path: Path) -> None:
+    plugin = _DummyProvider("codex", ("codex",))
+    run_daemon(tmp_path, plugins=[plugin], rng=random.Random(3), lock_checker=lambda: False, once=True)
+    log_text = (tmp_path / ".config" / "ai-quota-hud" / "daemon.log").read_text(encoding="utf-8")
+    assert "poll complete:" in log_text
+    assert "timing=[codex=" in log_text
+
+
+# ---------------------------------------------------------------------------
+# Antigravity process-group reaping
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_timeout_kills_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    fake_agy = tmp_path / ".local" / "bin" / "agy"
+    fake_agy.parent.mkdir(parents=True)
+    fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+
+    killed: list[tuple[int, int]] = []
+
+    class _FakeProc:
+        pid = 4242
+
+        def __init__(self) -> None:
+            self.returncode = None
+            self.waited = False
+
+        def communicate(self, timeout: float = 45.0):
+            raise subprocess.TimeoutExpired(["agy"], timeout)
+
+        def kill(self) -> None:  # pragma: no cover - group kill must win
+            raise AssertionError("fallback proc.kill() used instead of killpg")
+
+        def wait(self) -> int:
+            self.waited = True
+            return -9
+
+        def poll(self):
+            return None
+
+    proc = _FakeProc()
+    captured: dict[str, object] = {}
+
+    def _popen(*args, **kwargs):
+        captured.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", _popen)
+    monkeypatch.setattr(antigravity_mod.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+
+    prov = antigravity_mod.AntigravityProvider()
+    assert prov.default_timeout == 45.0
+    results = prov.fetch(tmp_path, 1.0)
+
+    assert all(r.status == "timeout" for r in results)
+    assert killed == [(4242, signal.SIGKILL)]
+    assert proc.waited is True
+    assert captured["stdin"] is subprocess.DEVNULL
+    assert captured["start_new_session"] is True
+
+
+def test_antigravity_falls_back_to_kill_without_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    fake_agy = tmp_path / ".local" / "bin" / "agy"
+    fake_agy.parent.mkdir(parents=True)
+    fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode = None
+            self.killed = False
+
+        def communicate(self, timeout: float = 45.0):
+            raise subprocess.TimeoutExpired(["agy"], timeout)
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self) -> int:
+            return -9
+
+        def poll(self):
+            return None
+
+    proc = _FakeProc()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: proc)
+    results = antigravity_mod.AntigravityProvider().fetch(tmp_path, 1.0)
+    assert all(r.status == "timeout" for r in results)
+    assert proc.killed is True
+
+
+# ---------------------------------------------------------------------------
+# CLI: config get / set / reset
+# ---------------------------------------------------------------------------
+
+
+def test_cli_config_get_set_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    hud_dir = tmp_path / "hud"
+    monkeypatch.setenv("AI_QUOTA_HOME", str(hud_dir))
+
+    assert cli_main(["config", "get", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["path"] == str(hud_dir / "daemon-config.json")
+    assert payload["fast_interval_sec"] == 300.0
+    assert payload["provider_timeouts"]["antigravity"] == 45.0
+    assert payload["provider_retries"]["antigravity"] == 1
+
+    assert (
+        cli_main(
+            [
+                "config",
+                "set",
+                "--fast-interval",
+                "240",
+                "--slow-interval",
+                "900",
+                "--timeout",
+                "antigravity=50",
+                "--timeout",
+                "agy=55",
+                "--retry",
+                "kimi=2",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    path = hud_dir / "daemon-config.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["fast_interval_sec"] == 240.0
+    assert doc["slow_interval_sec"] == 900.0
+    assert doc["provider_timeouts"]["antigravity"] == 55.0
+    assert doc["provider_retries"]["kimi"] == 2
+
+    assert cli_main(["config", "get"]) == 0
+    text = capsys.readouterr().out
+    assert "fast_interval_sec: 240" in text
+    assert "antigravity: 55" in text
+
+    assert cli_main(["config", "reset"]) == 0
+    capsys.readouterr()
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["fast_interval_sec"] == 300.0
+    assert doc["slow_interval_sec"] == 600.0
+    assert doc["provider_timeouts"]["antigravity"] == 45.0
+    assert doc["provider_retries"]["antigravity"] == 1
+    assert doc["provider_retries"]["kimi"] == 0
+
+
+def test_cli_config_rejects_invalid_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / "hud"))
+
+    assert cli_main(["config", "set", "--fast-interval", "10"]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert cli_main(["config", "set", "--timeout", "codex=1000"]) == 2
+    capsys.readouterr()
+    assert cli_main(["config", "set", "--retry", "codex=9"]) == 2
+    capsys.readouterr()
+    assert cli_main(["config", "set", "--timeout", "bogus"]) == 2
+    capsys.readouterr()
+    assert cli_main(["config", "set"]) == 2
+    capsys.readouterr()
+    assert not (tmp_path / "hud" / "daemon-config.json").exists()
+
+
+def test_cli_config_refuses_to_overwrite_corrupt_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    hud_dir = tmp_path / "hud"
+    hud_dir.mkdir(parents=True)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(hud_dir))
+    (hud_dir / "daemon-config.json").write_text("{oops", encoding="utf-8")
+
+    assert cli_main(["config", "set", "--fast-interval", "120"]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert (hud_dir / "daemon-config.json").read_text(encoding="utf-8") == "{oops"
+    assert cli_main(["config", "reset"]) == 2
+    capsys.readouterr()
+    assert (hud_dir / "daemon-config.json").read_text(encoding="utf-8") == "{oops"
+
+
+def test_config_lock_is_exclusive(tmp_path: Path) -> None:
+    from ai_quota_daemon.config import config_lock
+
+    with config_lock(tmp_path):
+        fd = os.open(config_lock_path(tmp_path), os.O_RDWR)
+        try:
+            import fcntl
+
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)

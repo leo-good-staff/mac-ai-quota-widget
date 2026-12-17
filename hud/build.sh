@@ -14,8 +14,9 @@ APP_DIR="$BUILD_DIR/$APP_NAME.app"
 
 TOTP_SOURCES=(Sources/TOTP.swift Sources/QRImport.swift Sources/AccountStore.swift Sources/TOTPView.swift)
 TOOLBOX_SOURCES=(Sources/ToolboxStore.swift Sources/ToolboxView.swift Sources/WebRuntime.swift Sources/CommandToolView.swift)
+DAEMON_CONFIG_SOURCES=(Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
 
-HUD_SOURCES=(Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}")
+HUD_SOURCES=(Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
 
 run_tests() (
     local test_home
@@ -44,6 +45,10 @@ run_tests() (
     swiftc -target "$TARGET_TRIPLE" -framework WebKit \
         -o "$BUILD_DIR/UnifiedRuntimeTests" "${HUD_SOURCES[@]}" Tests/UnifiedRuntimeTests.swift
     "$BUILD_DIR/UnifiedRuntimeTests"
+    echo "== building and running daemon config tests =="
+    swiftc -O -target "$TARGET_TRIPLE" \
+        -o "$BUILD_DIR/DaemonConfigTests" "${DAEMON_CONFIG_SOURCES[@]}" Tests/DaemonConfigTests.swift
+    "$BUILD_DIR/DaemonConfigTests"
 )
 
 resolve_sign_identity() {
