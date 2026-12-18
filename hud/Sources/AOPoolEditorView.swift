@@ -1,5 +1,15 @@
 import SwiftUI
 
+// SwiftUI can still read a form's bindings while removing it. Each opening
+// owns its draft, even when the next form edits the very same index.
+@Observable private final class AOPoolEditSession {
+    var draft: AOPoolDraft
+    var saving = false
+    var error: String?
+
+    init(_ draft: AOPoolDraft) { self.draft = draft }
+}
+
 struct AOPoolEditorView: View {
     @ObservedObject var loader: DataLoader
     let pools: AOPoolsPayload
@@ -7,9 +17,8 @@ struct AOPoolEditorView: View {
 
     @State private var role = "worker"
     @State private var showDisabled = true
-    @State private var draft: AOPoolDraft?
-    @State private var saving = false
-    @State private var error: String?
+    @State private var session: AOPoolEditSession?
+    private var draft: AOPoolDraft? { session?.draft }
 
     private var rows: [AOPoolRoleEntry] {
         (pools.roles[role] ?? []).filter { showDisabled || $0.enabled }
@@ -54,20 +63,20 @@ struct AOPoolEditorView: View {
         }
         .controlSize(.small)
         .font(.system(size: 11))
-        .disabled(saving)
+        .disabled(session?.saving == true)
         .onChange(of: role) { _, _ in cancel() }
         .onChange(of: showDisabled) { _, _ in cancel() }
         .onChange(of: rows.count) { _, _ in onLayoutChange() }
     }
 
     private func edit(_ row: AOPoolRoleEntry?) {
-        error = nil
-        withAnimation(.easeInOut(duration: 0.15)) { draft = AOPoolDraft(row: row, pools: pools) }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            session = AOPoolEditSession(AOPoolDraft(row: row, pools: pools))
+        }
     }
 
     private func cancel() {
-        draft = nil
-        error = nil
+        session = nil
         onLayoutChange()
     }
 
@@ -95,21 +104,25 @@ struct AOPoolEditorView: View {
     }
 
     @ViewBuilder private var form: some View {
-        if let value = Binding($draft) {
-            AOPoolEntryForm(loader: loader, pools: pools, draft: value, error: error,
-                     save: submit, cancel: cancel)
-                .id(value.wrappedValue.index ?? -1)
+        if let current = session {
+            @Bindable var edit = current
+            AOPoolEntryForm(loader: loader, pools: pools, draft: $edit.draft, error: current.error,
+                            save: { submit(current, delete: $0) },
+                            cancel: { if session === current { cancel() } })
+                .id(ObjectIdentifier(current))
         }
     }
 
-    private func submit(delete: Bool) {
-        guard let draft, !saving else { return }
-        let request = draft.request(role: role, delete: delete)
-        saving = true
+    private func submit(_ current: AOPoolEditSession, delete: Bool) {
+        guard session === current, !current.saving else { return }
+        let request = current.draft.request(role: role, delete: delete)
+        current.saving = true
         Task { @MainActor in
-            defer { saving = false }
-            if let message = await loader.updatePoolEntry(request) {
-                error = message
+            let message = await loader.updatePoolEntry(request)
+            guard session === current else { return }
+            current.saving = false
+            if let message {
+                current.error = message
                 onLayoutChange()
             } else {
                 cancel()

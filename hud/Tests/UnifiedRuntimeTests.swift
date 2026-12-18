@@ -230,8 +230,9 @@ struct UnifiedRuntimeTests {
         do { _ = try await task.value; check(false, "cancel") }
         catch { check(error is CancellationError, "cancelled") }
         // Real WebKit, synthetic pages. No network requests, pasteboard use or user files.
-        _ = NSApplication.shared
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
         try await testPools(check)
+        try await testPoolEditorClosing(check)
         try await testLogin(temp, check: check)
         let quota = temp.appendingPathComponent("quota.json")
         let legacy = temp.appendingPathComponent("widget.json")
@@ -337,7 +338,80 @@ private final class PoolProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+// Keep real SwiftUI button actions available after their views disappear.
+// AppKit does not expose a native NSButton for every SwiftUI button on every SDK.
+private struct EditorButtonStyle: PrimitiveButtonStyle {
+    final class Action: NSView {
+        var trigger: () -> Void = {}
+        var enabled = true
+    }
+
+    private struct Marker: NSViewRepresentable {
+        @Environment(\.isEnabled) var enabled
+        let trigger: () -> Void
+        func makeNSView(context: Context) -> Action { Action() }
+        func updateNSView(_ view: Action, context: Context) {
+            view.enabled = enabled
+            view.trigger = trigger
+        }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background(Marker(trigger: { configuration.trigger() }))
+    }
+}
+
 extension UnifiedRuntimeTests {
+    // Constant drafts miss the binding updates during teardown of a mounted editor.
+    @MainActor static func testPoolEditorClosing(_ check: (Bool, String) -> Void) async throws {
+        let pools = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(PoolProtocol.payload.utf8))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PoolProtocol.self]
+        let loader = DataLoader(aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
+                                injectedSession: URLSession(configuration: config))
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 332, height: 500),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        let host = NSHostingView(rootView: AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: {})
+            .buttonStyle(EditorButtonStyle()).frame(width: 332))
+        panel.contentView = host
+        defer { panel.contentView = nil }
+        func actions(_ view: NSView) -> [EditorButtonStyle.Action] {
+            if let action = view as? EditorButtonStyle.Action { return [action] }
+            return view.subviews.flatMap { actions($0) }
+        }
+        func waitForActions(_ count: Int, minusEnabled: Bool? = nil) async throws -> [EditorButtonStyle.Action] {
+            for _ in 0..<200 {
+                try await Task.sleep(for: .milliseconds(15))
+                host.layoutSubtreeIfNeeded()
+                let items = actions(host)
+                guard items.count == count else { continue }
+                if let minusEnabled, items[1].enabled != minusEnabled { continue }
+                return items
+            }
+            check(false, "expected \(count) actions, minus enabled: \(String(describing: minusEnabled))")
+            return []
+        }
+
+        // Only add, minus, plus and cancel inherit our style. Save has its own.
+        let header = try await waitForActions(1)
+        header[0].trigger()
+        let first = try await waitForActions(4, minusEnabled: true)
+        let oldPlus = first[2].trigger
+        let oldCancel = first[3].trigger
+        oldCancel()
+        let closed = try await waitForActions(1)
+        closed[0].trigger()
+        let reopened = try await waitForActions(4, minusEnabled: true)
+        reopened[1].trigger() // The new draft is now at the minimum weight, 0.5.
+        oldPlus()
+        oldCancel()
+        let active = try await waitForActions(4, minusEnabled: false)
+        check(!active[1].enabled, "stale actions cannot change or close reopened draft")
+        active[3].trigger()
+        _ = try await waitForActions(1)
+        check(!panel.isVisible && !NSApp.isActive, "offscreen editor stays inactive")
+    }
+
     @MainActor static func testPools(_ check: (Bool, String) -> Void) async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PoolProtocol.self]
