@@ -1024,11 +1024,23 @@ private func testChannelAlerts() {
 }
 
 private func testRoutingLabels() {
+    let offline = RolePoolFormatter.watchdogLabels(snapshot: nil)
+    check(offline.card == "离线" && offline.detail == "Watchdog 未知", "missing AO snapshot is offline")
     for alignment in ["aligned", "unknown", nil, "drift"] {
         let drift = alignment == "drift"
-        for (state, status) in [("healthy", "正常"), ("failed", "异常")] {
-            let labels = RolePoolFormatter.watchdogLabels(state: state, alignment: alignment)
-            check(labels.card == "WD " + status + (drift ? " · 未对齐" : ""), "card only flags drift")
+        for (state, status, card, driftCard) in [
+            ("healthy", "正常", nil, "未对齐"),
+            ("failed", "异常", "守护异常", "守护异常 · 未对齐"),
+            ("unknown", "异常", "守护异常", "守护异常 · 未对齐"),
+            (nil, "未知", "守护异常", "守护异常 · 未对齐")
+        ] {
+            let snapshot = AOSnapshotParser.parse([
+                "watchdog": ["state": state].compactMapValues { $0 },
+                "codex": ["alignment": alignment].compactMapValues { $0 }
+            ])
+            let labels = RolePoolFormatter.watchdogLabels(snapshot: snapshot)
+            let scenario = "\(state ?? "missing") / \(alignment ?? "missing")"
+            check(labels.card == (drift ? driftCard : card), "card alerts: \(scenario)")
             check(labels.detail == "Watchdog " + status + (drift ? " · Codex 未对齐" : ""), "detail only flags drift")
         }
     }

@@ -590,11 +590,6 @@ struct AOCard: View {
         return loader.ao?.nextModel ?? "--"
     }
 
-    private var statusLine: String {
-        guard online, let ao = loader.ao else { return "离线" }
-        return RolePoolFormatter.watchdogLabels(state: ao.watchdogState, alignment: ao.codexAlignment).card
-    }
-
     var body: some View {
         VStack(spacing: 2) {
             HStack(spacing: 4) {
@@ -620,10 +615,12 @@ struct AOCard: View {
                 GaugeView(remaining: online ? remaining : nil, period: "AO",
                           diameter: 44, ringWidth: 4.5, fontSize: 11.5,
                           forceFullOK: forceOK)
-                Text(statusLine)
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if let status = RolePoolFormatter.watchdogLabels(snapshot: loader.ao).card {
+                    Text(status)
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(loader.ao == nil ? Color.secondary : Color.orange)
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity)
         }
@@ -892,8 +889,7 @@ struct AORoutingPacingView: View {
             Circle()
                 .fill(QuotaColors.watchdogColor(snapshot?.watchdogState, online: snapshot != nil))
                 .frame(width: 6, height: 6)
-            Text(RolePoolFormatter.watchdogLabels(state: snapshot?.watchdogState,
-                                                  alignment: snapshot?.codexAlignment).detail)
+            Text(RolePoolFormatter.watchdogLabels(snapshot: snapshot).detail)
                 .font(.system(size: 9.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

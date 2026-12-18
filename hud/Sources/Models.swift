@@ -323,11 +323,18 @@ enum RolePoolFormatter {
         return primaryRoles + extras
     }
 
-    static func watchdogLabels(state: String?, alignment: String?) -> (card: String, detail: String) {
+    static func watchdogLabels(snapshot: AOSnapshot?) -> (card: String?, detail: String) {
+        guard let snapshot else { return ("离线", "Watchdog 未知") }
+        let state = snapshot.watchdogState
         let status = state.map { $0 == "healthy" ? "正常" : "异常" } ?? "未知"
-        let drift = alignment == "drift"
-        return ("WD \(status)" + (drift ? " · 未对齐" : ""),
-                "Watchdog \(status)" + (drift ? " · Codex 未对齐" : ""))
+        let drift = snapshot.codexAlignment == "drift"
+        let card: String?
+        if state == "healthy" {
+            card = drift ? "未对齐" : nil
+        } else {
+            card = drift ? "守护异常 · 未对齐" : "守护异常"
+        }
+        return (card, "Watchdog \(status)" + (drift ? " · Codex 未对齐" : ""))
     }
 
     static func weightText(_ weight: Double) -> String {
