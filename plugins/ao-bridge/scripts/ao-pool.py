@@ -15,6 +15,7 @@ import contextlib
 import copy
 import datetime
 import fcntl
+import hashlib
 import http.client
 import json
 import math
@@ -170,6 +171,188 @@ def load_pools(path: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
     if not isinstance(pools, dict):
         raise ValueError(f"Invalid MODEL-POOLS.json (missing 'pools' object): {path}")
     return pools
+
+
+POOL_HARNESSES = {"ao-agy": "agy", "ao-codex": "codex", "ao-kimi": "kimi", "codebuddy-cli": None}
+POOL_ROLES = ("worker", "planner", "reviewer")
+
+
+def model_capability(channel: str, model: str) -> dict[str, Any]:
+    if not isinstance(channel, str) or channel not in POOL_HARNESSES:
+        raise ValueError("不支持的模型来源")
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}", model):
+        raise ValueError("模型名须以字母或数字开头，仅允许字母、数字及 . _ / : -，最长 128 字符")
+    mode, hint = "levels", ""
+    if channel == "ao-agy":
+        mode, levels, hint = "none", [], "由模型名档位控制（禁止传 effort）"
+    elif channel == "ao-codex":
+        levels = ["low", "medium", "high", "ultra"]
+    elif channel == "codebuddy-cli":
+        levels = ["low", "medium", "high", "max"]
+    elif model.startswith(("kimi-code/", "minimax/")) or model == "bailian/glm-5.4":
+        levels = ["off", "low", "medium", "high", "xhigh", "max"]
+    else:
+        mode, levels, hint = "binary", ["off", "on"], "二元思考开关（仅支持 off / on）"
+    return dict(effort_mode=mode, allowed_efforts=levels,
+                supports_fast=channel == "ao-codex", effort_hint=hint)
+
+
+def discover_pool_models() -> dict[str, list[str]]:
+    """Read only local catalog IDs. Never follow redirects or use a proxy."""
+    result = {}
+    base = os.environ.get("AO_API_BASE", "http://127.0.0.1:3001")
+    if not re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]{1,5}/?", base):
+        return {}
+    for channel, agent in POOL_HARNESSES.items():
+        if not agent:
+            continue
+        conn = http.client.HTTPConnection("127.0.0.1", int(base.rstrip("/").split(":")[-1]), timeout=0.15)
+        try:
+            conn.request("GET", f"/api/v1/agents/{agent}/models")
+            response = conn.getresponse()
+            if response.status != 200:
+                continue
+            models = json.loads(response.read(512 * 1024)).get("models")
+            if isinstance(models, list):
+                result[channel] = [m.get("id") for m in models if isinstance(m, dict)]
+        except (OSError, ValueError, AttributeError, OverflowError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+    return result
+
+
+def pools_payload(path: pathlib.Path, *, channel=None, model=None) -> dict[str, Any]:
+    raw = path.read_bytes()
+    pools = json.loads(raw)["pools"]
+    capabilities = {key: {} for key in POOL_HARNESSES}
+    roles = {role: [] for role in POOL_ROLES}
+    for role, rows in roles.items():
+        for index, entry in enumerate(pools.get(role, [])):
+            ch, name = entry["channel"], entry["model"]
+            cap = model_capability(ch, name)
+            capabilities[ch][name] = cap
+            rows.append(dict(index=index, channel=ch, model=name, effort=entry.get("effort"),
+                             weight=entry.get("weight", 1), enabled=entry.get("enabled", True),
+                             fast=entry.get("fast", False), tier=entry.get("tier"),
+                             note=entry.get("note"), **cap))
+    for ch, names in discover_pool_models().items():
+        for name in names:
+            with contextlib.suppress(ValueError):
+                capabilities[ch][name] = model_capability(ch, name)
+    channels = [dict(channel=ch, models=list(caps)) for ch, caps in capabilities.items()]
+    # A custom model can be previewed without adding it to the catalog.
+    if channel is not None or model is not None:
+        cap = model_capability(channel, model)
+        capabilities[channel][model] = cap
+    return dict(ok=True, revision=hashlib.sha256(raw).hexdigest(), roles=roles,
+                channels=channels, model_capabilities=capabilities)
+
+
+def _edited_entry(old, fields, pools):
+    entry = {**old, **fields}
+    ch, model = entry.get("channel"), entry.get("model")
+    cap = model_capability(ch, model)
+    if (ch, model) != (old.get("channel"), old.get("model")):
+        # Never carry a stale family into provider selection or reviewer exclusions.
+        family = next((r["family"] for role in POOL_ROLES for r in pools.get(role, [])
+                       if r.get("model") == model and r.get("channel") == ch and r.get("family")), None)
+        name = model.lower().rsplit("/", 1)[-1]
+        entry["family"] = family or next((key for key in ("claude", "gemini", "kimi", "minimax",
+            "qwen", "deepseek", "glm") if name.startswith(key)), "openai" if ch == "ao-codex" else name)
+        if ch != old.get("channel"):
+            entry.pop("binary", None)
+        for key in ("effort", "fast"):
+            if key not in fields:
+                entry.pop(key, None)
+    harness = POOL_HARNESSES[ch]
+    if harness:
+        entry["harness"] = harness
+    else:
+        entry.pop("harness", None)
+    weight = entry.setdefault("weight", 1)
+    if type(weight) not in (int, float) or not 0.5 <= weight <= 10:
+        raise ValueError("权重必须为 0.5 至 10 的数字")
+    if type(entry.setdefault("enabled", True)) is not bool or type(entry.get("fast", False)) is not bool:
+        raise ValueError("enabled 和 fast 必须为布尔值")
+    if not cap["supports_fast"]:
+        if entry.get("fast"):
+            raise ValueError("该模型不支持 Fast")
+        entry.pop("fast", None)
+    effort = entry.get("effort")
+    if effort in (None, ""):
+        entry.pop("effort", None)
+    elif effort not in cap["allowed_efforts"]:
+        raise ValueError(cap["effort_hint"] or "思考强度仅支持 " + " / ".join(cap["allowed_efforts"]))
+    return entry
+
+
+def update_pool_entry(path: pathlib.Path, *, role=None, action="update", index=None,
+                      revision=None, **fields) -> None:
+    if role not in POOL_ROLES or action not in ("add", "update", "delete"):
+        raise ValueError("角色或操作无效")
+    if fields.keys() - {"model", "channel", "weight", "enabled", "effort", "fast"}:
+        raise ValueError("包含不可修改的字段")
+    if action == "delete" and fields:
+        raise ValueError("删除时请只提交角色和索引")
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        raw = path.read_bytes()
+        if revision is not None and hashlib.sha256(raw).hexdigest() != revision:
+            raise ValueError("模型池已变更，请刷新后重试")
+        root = json.loads(raw)
+        pools = root["pools"]
+        rows = pools.setdefault(role, [])
+        if action == "add":
+            if index is not None:
+                raise ValueError("新增时请勿指定索引")
+            rows.append(_edited_entry({}, fields, pools))
+        elif type(index) is not int or not 0 <= index < len(rows):
+            raise ValueError("条目索引无效，请刷新模型池")
+        elif action == "delete":
+            del rows[index]
+        else:
+            rows[index] = _edited_entry(rows[index], fields, pools)
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
+            try:
+                tmp.write((json.dumps(root, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp.close()
+                os.replace(tmp.name, path)
+            finally:
+                pathlib.Path(tmp.name).unlink(missing_ok=True)
+
+
+def pool_http(handler, path, refresh):
+    """Shared loopback handler, after the bridge has checked Host and method."""
+    try:
+        if handler.command == "GET":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+            return 200, pools_payload(path, **{k: query[k][0] for k in ("channel", "model") if k in query})
+        origin = handler.headers.get_all("Origin") or []
+        if origin and (len(origin) != 1 or origin[0] != "http://" + handler.headers["Host"]):
+            return 403, dict(ok=False, error="禁止跨站写入")
+        if (handler.headers.get_content_type() != "application/json"
+                or handler.headers.get("Transfer-Encoding")
+                or len(handler.headers.get_all("Content-Length") or []) != 1):
+            raise ValueError("请提交 JSON 格式的请求")
+        length = handler.headers["Content-Length"]
+        if not re.fullmatch("[0-9]{1,5}", length) or not 0 < int(length) <= 16384:
+            raise ValueError("请求长度无效")
+        handler.connection.settimeout(2)
+        change = json.loads(handler.rfile.read(int(length)))
+        if not isinstance(change, dict) or "path" in change:
+            raise ValueError("请求必须是有效的修改对象")
+        update_pool_entry(path, **change)
+    except (json.JSONDecodeError, UnicodeError, KeyError, TypeError, AttributeError, RecursionError):
+        return 400, dict(ok=False, error="模型池或请求格式无效")
+    except ValueError as exc:
+        return 400, dict(ok=False, error=str(exc))
+    except OSError:
+        return 400, dict(ok=False, error="模型池读写失败，请检查权限")
+    refresh()
+    return 200, dict(ok=True, updated=True, pools=pools_payload(path))
 
 
 def load_cooldowns(path: pathlib.Path) -> dict[str, dict[str, Any]]:
@@ -2864,6 +3047,9 @@ def select_candidate(
 
 def cmd_list(args: argparse.Namespace) -> int:
     pools_path = resolve_pools_path(args.pools)
+    if getattr(args, "schema", False):
+        print(json.dumps(pools_payload(pools_path), ensure_ascii=False))
+        return 0
     pools = load_pools(pools_path)
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
     use_quota = not getattr(args, "no_quota", False)
@@ -5138,6 +5324,7 @@ def main() -> int:
     p_list.add_argument("--window-min", type=float, default=ROTATION_DEFAULT_WINDOW_MIN, help="滑动统计窗口分钟数（默认 60）")
     p_list.add_argument("--no-quota", action="store_true", help="不读取实时余量")
     p_list.add_argument("--json", action="store_true", help="JSON 输出")
+    p_list.add_argument("--schema", action="store_true", help="输出含模型能力的模型池 JSON")
     p_list.set_defaults(func=cmd_list)
 
     p_pick = sub.add_parser("pick", help="按「能力 - 窗口使用 - 并发」轮转 + 同分余量最富裕优先抽取可用模型")

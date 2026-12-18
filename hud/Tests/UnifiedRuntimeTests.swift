@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import WebKit
 
@@ -230,6 +231,7 @@ struct UnifiedRuntimeTests {
         catch { check(error is CancellationError, "cancelled") }
         // Real WebKit, synthetic pages. No network requests, pasteboard use or user files.
         _ = NSApplication.shared
+        try await testPools(check)
         try await testLogin(temp, check: check)
         let quota = temp.appendingPathComponent("quota.json")
         let legacy = temp.appendingPathComponent("widget.json")
@@ -287,5 +289,110 @@ struct UnifiedRuntimeTests {
         for _ in 0..<100 where local.controller.loadError == nil { try await Task.sleep(for: .milliseconds(40)) }
         check(local.controller.loadError != nil, "missing entry returns 404")
         print("UNIFIED RUNTIME TESTS PASSED: \(count)")
+    }
+}
+
+private final class PoolProtocol: URLProtocol {
+    static let payload = #"""
+    {"ok":true,"revision":"v1","roles":{"worker":[
+      {"index":0,"channel":"alpha","model":"model_one","enabled":true,"weight":1.5,"fast":false,
+       "effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":"由模型决定"}
+    ],"planner":[],"reviewer":[]},"channels":[{"channel":"alpha","models":["model_one","two","three"]}],
+    "model_capabilities":{"alpha":{
+      "model_one":{"effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":"由模型决定"},
+      "two":{"effort_mode":"binary","allowed_efforts":["disabled","enabled"],"supports_fast":false,"effort_hint":""},
+      "three":{"effort_mode":"levels","allowed_efforts":["A","B","C"],"supports_fast":true,"effort_hint":""}
+    }}}
+    """#
+    static var status = 200
+    static var revision = "v1"
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let status = url.path.hasPrefix("/v1/pools") ? Self.status : 200
+        let body: String
+        switch (url.path, request.httpMethod) {
+        case ("/v1/pools/update", "POST") where status == 400:
+            body = #"{"ok":false,"error":"档位不支持"}"#
+        case ("/v1/pools/update", "POST"):
+            Self.revision = "v2"
+            body = #"{"ok":true,"pools":"# + Self.payload.replacingOccurrences(of: "v1", with: "v2") + "}"
+        case ("/v1/pools", "GET"):
+            body = Self.payload.replacingOccurrences(of: "v1", with: Self.revision)
+        case ("/health", "GET"), ("/v1/snapshot", "GET"):
+            body = #"{"ok":true,"rotation":{}}"#
+        default:
+            body = "{}"
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+extension UnifiedRuntimeTests {
+    @MainActor static func testPools(_ check: (Bool, String) -> Void) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PoolProtocol.self]
+        let loader = DataLoader(injectedSession: URLSession(configuration: config))
+        await loader.loadPools()
+        guard let pools = loader.pools, let row = pools.roles["worker"]?.first else {
+            check(false, "load optional pools")
+            return
+        }
+        check(row.index == 0 && row.weight == 1.5 && row.capability.effortMode == "none", "decode pool row")
+        check(pools.capability("alpha", "model_one")?.effortHint == "由模型决定", "no effort")
+        check(pools.capability("alpha", "two")?.allowedEfforts == ["disabled","enabled"], "binary options")
+        check(pools.capability("alpha", "three")?.supportsFast == true, "level fast")
+        check(pools.capability("alpha", "custom") == nil, "unknown model requires discovery")
+        var draft = AOPoolDraft(row: row, pools: pools)
+        draft.model = "three"
+        draft.adapt(to: pools.capability("alpha", "three"))
+        draft.fast = true
+        check(draft.effort == "A", "first valid option")
+        let request = draft.request(role: "worker")
+        let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as! [String: Any]
+        check(body["action"] as? String == "update" && body["index"] as? Int == 0 &&
+              body["fast"] as? Bool == true && body["revision"] as? String == "v1", "write payload")
+        draft.model = "model_one"
+        draft.adapt(to: row.capability)
+        check(!draft.fast && draft.effort == nil, "clear unsupported options")
+        let deletion = draft.request(role: "worker", delete: true)
+        let keys = try JSONSerialization.jsonObject(with: JSONEncoder().encode(deletion)) as! [String: Any]
+        check(Set(keys.keys) == ["role","action","index","revision"], "delete fields")
+        check(AOPoolDraft(row: nil, pools: pools).request(role: "planner").action == "add", "add action")
+        for scheme in [ColorScheme.light, .dark] {
+            let view = AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: {})
+                .environment(\.colorScheme, scheme).frame(width: 332)
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 332, height: 380)
+            host.layoutSubtreeIfNeeded()
+            check(host.fittingSize.width <= 332.5 && host.fittingSize.height > 90, "compact editor size")
+            for name in pools.channels[0].models {
+                draft.model = name
+                draft.adapt(to: pools.capability(draft.channel, name))
+                let form = AOPoolEntryForm(loader: loader, pools: pools, draft: .constant(draft),
+                                           error: "请刷新后重试", save: { _ in }, cancel: {})
+                    .controlSize(.small).font(.system(size: 11)).environment(\.colorScheme, scheme)
+                let measured = NSHostingController(rootView: form)
+                    .sizeThatFits(in: CGSize(width: 328, height: 380))
+                check(measured.width <= 328.5 && measured.height > 100 && measured.height <= 380,
+                      "expanded pool form fits in card")
+            }
+        }
+        PoolProtocol.status = 400
+        let error = await loader.updatePoolEntry(request)
+        check(error == "档位不支持" && loader.pools != nil, "inline server error")
+        PoolProtocol.status = 200
+        let success = await loader.updatePoolEntry(request)
+        check(success == nil && loader.pools?.revision == "v2", "POST returns new version")
+        for _ in 0..<100 where loader.ao == nil { try await Task.sleep(for: .milliseconds(10)) }
+        check(loader.ao != nil, "POST triggers routing refresh")
+        PoolProtocol.status = 404
+        await loader.loadPools()
+        check(loader.pools == nil && loader.ao != nil && loader.aoOnline, "legacy bridge stays read-only")
     }
 }

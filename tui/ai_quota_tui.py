@@ -1465,7 +1465,7 @@ def build_details_panel(ao: AOSnapshot, active_tab: int, selected_role: str = "w
     )
 
 
-def build_footer(status_msg: str | None = None, online: bool = True) -> Table:
+def build_footer(status_msg: str | None = None, online: bool = True, editable: bool = False) -> Table:
     hints = Text()
     pairs = [
         ("[r]", " 刷新快照  "),
@@ -1477,6 +1477,8 @@ def build_footer(status_msg: str | None = None, online: bool = True) -> Table:
         ("[s]", " 采集设置  "),
         ("[q]", " 退出"),
     ]
+    if editable and online:
+        pairs.insert(-1, ("[m]", " 模型池  "))
     for key, desc in pairs:
         if not online and key in ("[/]", "[Tab]", "[v]"):
             continue
@@ -2078,6 +2080,7 @@ def build_renderable(
     selected_role: str = "worker",
     status_msg: str | None = None,
     term_width: int = 108,
+    editable: bool = False,
 ) -> Group:
     items: list[Any] = [
         build_header_panel(widget, ao),
@@ -2085,7 +2088,7 @@ def build_renderable(
     ]
     if not compact and ao.online:
         items.append(build_details_panel(ao, active_tab=active_tab, selected_role=selected_role))
-    items.append(build_footer(status_msg=status_msg, online=ao.online))
+    items.append(build_footer(status_msg=status_msg, online=ao.online, editable=editable))
     return Group(*items)
 
 
@@ -2171,6 +2174,133 @@ def read_key(fd: int, timeout: float) -> str | None:
         return None
 
 
+# Optional loopback plugin. The service owns every model and effort choice.
+def load_pools(ao_url: str) -> dict | None:
+    snapshot, _ = ao_endpoints(ao_url)
+    if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):\d+/v1/snapshot", snapshot):
+        return None
+    data = fetch_json_no_proxy(snapshot.removesuffix("snapshot") + "pools", timeout=1.5)
+    if (data and data.get("ok") is True and isinstance(data.get("roles"), dict)
+            and isinstance(data.get("channels"), list) and isinstance(data.get("model_capabilities"), dict)):
+        return data
+    return None
+
+
+def save_pool(ao_url: str, change: dict) -> tuple[dict | None, str]:
+    endpoint = ao_endpoints(ao_url)[0].removesuffix("snapshot") + "pools/update"
+    request = urllib.request.Request(endpoint, data=json.dumps(change).encode(),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        try:
+            with _NO_PROXY_OPENER.open(request, timeout=10) as response:
+                result = json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                with exc:
+                    return None, json.load(exc).get("error", "提交失败")
+            raise
+        if result.get("ok") and isinstance(result.get("pools"), dict):
+            return result["pools"], "已保存"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None, "未确认保存结果，请刷新后检查"
+
+
+class PoolPanel:
+    roles = ("worker", "planner", "reviewer")
+
+    def __init__(self, data: dict):
+        self.data = data
+        self.role = self.roles[0]
+        self.index = 0
+        self.message = ""
+
+    @property
+    def rows(self) -> list[dict]:
+        return self.data["roles"].get(self.role, [])
+
+    @staticmethod
+    def cycle(items, current):
+        return items[(items.index(current) + 1) % len(items)] if current in items else items[0]
+
+    def handle(self, key: str, url: str) -> bool:
+        self.message = ""
+        if key in ("[", "]"):
+            step = 1 if key == "]" else -1
+            self.role = self.roles[(self.roles.index(self.role) + step) % len(self.roles)]
+            self.index = 0
+            return True
+        if not self.rows:
+            return True
+        if key in ("UP", "k", "DOWN", "j"):
+            self.index = (self.index + (1 if key in ("DOWN", "j") else -1)) % len(self.rows)
+            return True
+        row = self.rows[self.index]
+        change = dict(role=self.role, action="update", index=row["index"], revision=self.data.get("revision"))
+        if key == "e":
+            efforts = row["allowed_efforts"]
+            if row["effort_mode"] == "none" or not efforts:
+                self.message = row["effort_hint"]
+                return True
+            change["effort"] = self.cycle(efforts, row.get("effort"))
+        elif key == " ":
+            change["enabled"] = not row["enabled"]
+        elif key in ("-", "+"):
+            change["weight"] = min(10, max(0.5, row["weight"] + (0.5 if key == "+" else -0.5)))
+            if change["weight"] == row["weight"]:
+                self.message = "已到权重边界"
+                return True
+        elif key == "f":
+            if not row["supports_fast"]:
+                self.message = row.get("effort_hint") or "该模型不支持 Fast"
+                return True
+            change["fast"] = not row["fast"]
+        elif key in ("c", "n"):
+            channels = {item["channel"]: item["models"] for item in self.data["channels"] if item["models"]}
+            channel = row["channel"]
+            if key == "c" and channels:
+                channel = self.cycle(list(channels), channel)
+            models = channels.get(channel, [])
+            if not models or (key == "c" and channel == row["channel"]) or (key == "n" and len(models) == 1):
+                self.message = "暂无其他可选项"
+                return True
+            model = models[0] if key == "c" else self.cycle(models, row["model"])
+            cap = self.data["model_capabilities"][channel][model]
+            options = cap["allowed_efforts"]
+            change.update(channel=channel, model=model, fast=False)
+            if options and cap["effort_mode"] != "none":
+                change["effort"] = row.get("effort") if row.get("effort") in options else options[0]
+        else:
+            return True
+        data, self.message = save_pool(url, change)
+        self.data = data or load_pools(url)
+        if not self.data:
+            return False
+        self.index = min(self.index, max(0, len(self.rows) - 1))
+        return True
+
+    def render(self) -> Group:
+        table = Table.grid(expand=True, padding=(0, 1))
+        for name in ("状态", "来源", "模型", "强度", "权重", "Fast"):
+            table.add_column(ratio=3 if name == "模型" else (2 if name == "来源" else 1),
+                             no_wrap=True, overflow="ellipsis")
+        table.add_row("状态", "来源", "模型", "强度", "权重", "Fast", style="bold cyan")
+        height = max(1, shutil.get_terminal_size().lines - 9)
+        start = max(0, self.index - height + 1)
+        for i, row in enumerate(self.rows[start:start + height], start):
+            style = "reverse" if i == self.index else ("" if row["enabled"] else "dim")
+            table.add_row(("› " if i == self.index else "  ") + ("启用" if row["enabled"] else "停用"),
+                          Text(row["channel"]), Text(row["model"]), Text(row.get("effort") or "—"),
+                          f'{row["weight"]:g}', ("开" if row["fast"] else "关") if row["supports_fast"] else "—",
+                          style=style)
+        return Group(
+            Panel(table, title=f"模型池配置 · {self.role.title()} · {len(self.rows)}", border_style="cyan"),
+            Text(self.message or ("即时保存" if self.rows else "暂无候选"), style="yellow"),
+            Text("[ / ] 角色   ↑↓ 或 j/k 选择   空格 启停   -/+ 权重   e 思考强度"),
+            Text("c 来源   n 模型   f Fast   m / Esc / q 返回"),
+        )
+
+
 class TUIController:
     def __init__(
         self,
@@ -2201,6 +2331,8 @@ class TUIController:
         self.status_msg: str | None = None
         self.status_expires_at: float = 0.0
 
+        self.pools = load_pools(ao_url) if self.ao.online else None
+        self.pool_panel: PoolPanel | None = None
         self.settings_open = False
         self.settings_row = 0
         self.settings_status: str | None = None
@@ -2233,7 +2365,11 @@ class TUIController:
 
     def refresh_data(self) -> None:
         w, a = load_all_data(self.snapshot_path, self.ao_url, manual_snapshot_path=self.manual_snapshot_path)
+        pools = load_pools(self.ao_url) if a.online else None
         with self.lock:
+            self.pools = pools
+            if pools is None:
+                self.pool_panel = None
             self.widget = w
             self.ao = a
             if w.auto_refresh_enabled is not None and not self.toggling:
@@ -2401,6 +2537,21 @@ class TUIController:
         """Handles one keypress. Returns False when the TUI should exit."""
         if self.settings_open:
             return self._handle_settings_key(key)
+        panel = self.pool_panel
+        if panel is not None:
+            if key == "CTRL_C":
+                return False
+            if key in ("m", "ESC", "q"):
+                self.pool_panel = None
+                self.refresh_data()
+            elif not panel.handle(key, self.ao_url):
+                self.pool_panel = None
+                self.pools = None
+                self.set_status(panel.message)
+            return True
+        if key == "m" and self.pools:
+            self.pool_panel = PoolPanel(self.pools)
+            return True
         if key == "s":
             self.open_settings()
             return True
@@ -2526,6 +2677,8 @@ class TUIController:
 
     def snapshot_renderable(self, term_width: int) -> Group:
         with self.lock:
+            if self.pool_panel is not None:
+                return self.pool_panel.render()
             if self.settings_open:
                 return build_settings_renderable(
                     self.settings,
@@ -2547,6 +2700,7 @@ class TUIController:
             compact=compact,
             active_tab=tab,
             selected_role=role,
+            editable=self.pools is not None,
             status_msg=status,
             term_width=term_width,
         )
@@ -2679,6 +2833,7 @@ def main(argv: list[str] | None = None) -> int:
             widget,
             ao,
             compact=args.compact,
+            editable=ao.online and load_pools(args.ao_url) is not None,
             active_tab=1,
             term_width=console.width,
         )

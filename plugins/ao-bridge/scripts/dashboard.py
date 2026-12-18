@@ -1,7 +1,8 @@
-"""Read-only dashboard projection. No account sync or provider subprocesses."""
+"""Dashboard projection and optional pool editing. No account sync or provider subprocesses."""
 
 import concurrent.futures
 import http.client
+import importlib
 import json
 import math
 import os
@@ -283,10 +284,14 @@ def alignment():
         return "unknown"
 
 
-def snapshot():
-    path = Path(
+def pool_path():
+    return Path(
         os.environ.get("AI_QUOTA_POOLS", "~/.config/ai-quota-hud/MODEL-POOLS.json")
     ).expanduser()
+
+
+def snapshot():
+    path = pool_path()
     pools = json.loads(path.read_text())["pools"]
     allowed = {
         r["model"] for rows in pools.values() for r in rows if r.get("enabled", True)
@@ -337,10 +342,17 @@ class Handler(BaseHTTPRequestHandler):
             f"127.0.0.1:{self.server.server_port}",
             f"localhost:{self.server.server_port}",
         )
-        if self.headers.get("Host") not in hosts:
+        if len(self.headers.get_all("Host") or []) != 1 or self.headers.get("Host") not in hosts:
             self.send_error(403)
             return
-        if refresh:
+        status = 200
+        if (self.command, self.path.split("?", 1)[0]) in {
+            ("GET", "/v1/pools"), ("POST", "/v1/pools/update")
+        }:
+            editor = importlib.import_module("ao-pool")
+            status, result = editor.pool_http(self, pool_path(), self.server.refresh)
+            body = json.dumps(result, allow_nan=False).encode()
+        elif refresh:
             if self.path != "/v1/snapshot/refresh":
                 self.send_error(405)
                 return
@@ -356,7 +368,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")

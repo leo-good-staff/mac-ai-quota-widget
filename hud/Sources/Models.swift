@@ -1242,3 +1242,112 @@ enum QuotaSnapshotV2Parser {
                               providerRegistry: registry)
     }
 }
+
+// MARK: - Optional pool editor protocol
+
+struct AOModelCapability: Decodable, Equatable {
+    let effortMode: String
+    let allowedEfforts: [String]
+    let supportsFast: Bool
+    let effortHint: String
+
+    enum CodingKeys: String, CodingKey {
+        case effortMode = "effort_mode", allowedEfforts = "allowed_efforts"
+        case supportsFast = "supports_fast", effortHint = "effort_hint"
+    }
+}
+
+struct AOChannelSchema: Decodable {
+    let channel: String
+    let models: [String]
+}
+
+struct AOPoolRoleEntry: Decodable, Identifiable {
+    let index: Int
+    let channel, model: String
+    let effort, tier, note: String?
+    let weight: Double
+    let enabled, fast: Bool
+    let capability: AOModelCapability
+    var id: Int { index }
+
+    enum CodingKeys: String, CodingKey { case index, channel, model, effort, tier, note, weight, enabled, fast }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        index = try fields.decode(Int.self, forKey: .index)
+        channel = try fields.decode(String.self, forKey: .channel)
+        model = try fields.decode(String.self, forKey: .model)
+        effort = try fields.decodeIfPresent(String.self, forKey: .effort)
+        tier = try fields.decodeIfPresent(String.self, forKey: .tier)
+        note = try fields.decodeIfPresent(String.self, forKey: .note)
+        weight = try fields.decode(Double.self, forKey: .weight)
+        enabled = try fields.decode(Bool.self, forKey: .enabled)
+        fast = try fields.decode(Bool.self, forKey: .fast)
+        capability = try AOModelCapability(from: decoder)
+    }
+}
+
+struct AOPoolsPayload: Decodable {
+    let ok: Bool
+    let revision: String?
+    let roles: [String: [AOPoolRoleEntry]]
+    let channels: [AOChannelSchema]
+    let modelCapabilities: [String: [String: AOModelCapability]]
+    enum CodingKeys: String, CodingKey {
+        case ok, revision, roles, channels, modelCapabilities = "model_capabilities"
+    }
+
+    func capability(_ channel: String, _ model: String) -> AOModelCapability? {
+        modelCapabilities[channel]?[model]
+    }
+}
+
+struct AOPoolChange: Encodable {
+    let role, action: String
+    let revision: String?
+    let index: Int?
+    var channel, model, effort: String?
+    var enabled, fast: Bool?
+    var weight: Double?
+}
+
+struct AOPoolDraft {
+    let index: Int?
+    let revision: String?
+    var channel, model: String
+    var weight: Double
+    var enabled, fast: Bool
+    var effort: String?
+
+    init(row: AOPoolRoleEntry?, pools: AOPoolsPayload) {
+        index = row?.index
+        revision = pools.revision
+        channel = row?.channel ?? pools.channels.first?.channel ?? ""
+        model = row?.model ?? pools.channels.first?.models.first ?? ""
+        weight = row?.weight ?? 1
+        enabled = row?.enabled ?? true
+        fast = row?.fast ?? false
+        effort = row?.effort
+        if row == nil { adapt(to: pools.capability(channel, model)) }
+    }
+
+    mutating func adapt(to cap: AOModelCapability?) {
+        if cap?.supportsFast != true { fast = false }
+        let choices = cap?.effortMode == "none" ? [] : cap?.allowedEfforts ?? []
+        if !choices.contains(effort ?? "") { effort = choices.first }
+    }
+
+    func request(role: String, delete: Bool = false) -> AOPoolChange {
+        var change = AOPoolChange(role: role, action: delete ? "delete" : index == nil ? "add" : "update",
+                                  revision: revision, index: index)
+        if !delete {
+            change.channel = channel
+            change.model = model
+            change.effort = effort
+            change.enabled = enabled
+            change.fast = fast
+            change.weight = weight
+        }
+        return change
+    }
+}

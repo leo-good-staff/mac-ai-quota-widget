@@ -14,7 +14,7 @@ Watchdog 状态和 Codex 对齐状态。点击进入「AO 路由 · 升降档 & 
 ## 安装与配置
 
 需要 macOS 14+、Python 3.11+、本机 AO 和已安装的核心组件。Watchdog 需由用户在 AO
-侧独立管理。插件只提供预览，不启动 AO、不派发任务、不切换账号，也不替换系统的 ao-pool。
+侧独立管理。插件提供路由预览和本地池编辑，不启动 AO、不派发任务、不切换账号，也不替换系统的 ao-pool。
 
 在本目录运行以下命令。首次安装会从 [示例](MODEL-POOLS.example.json) 初始化
 `~/.config/ai-quota-hud/MODEL-POOLS.json`。已存在的配置不会被覆盖。
@@ -54,6 +54,15 @@ curl --noproxy '*' --fail http://127.0.0.1:17786/health
 curl --noproxy '*' --fail http://127.0.0.1:17786/v1/snapshot
 ```
 
+### 模型池编辑（可选）
+
+- `GET /v1/pools` 返回 `ok`、`revision`、`roles`（worker、planner、reviewer，含禁用项）、`channels`（每项含 channel 和 models）和 `model_capabilities[channel][model]`。CLI 可用 `list --schema` 查看相同数据。自定义模型可附加 `?channel=…&model=…` 查询能力。
+- 条目包含从 0 开始的 index、channel、model、enabled、weight、effort、fast、tier 和 note。按条目或能力表中的 effort_mode、allowed_efforts、effort_hint 和 supports_fast 渲染。none 不传档位，binary 和 levels 只选返回的值。目录超时回退到已有模型。
+- `POST /v1/pools/update` 使用 application/json，例如 `{"action":"update","role":"worker","index":0,"weight":2.5,"enabled":true}`。建议带上最新 revision 避免覆盖其他编辑。update 支持部分字段，add 传 channel 和 model 并省略 index，delete 只传角色、索引、操作及版本。权重范围 0.5–10。成功返回 `{"ok":true,"updated":true,"pools":…}` 并刷新快照。校验失败返回 400 和中文 error。离线或 404 时隐藏编辑入口。
+- HUD 在路由详情点击「配置池」。终端按 m 进入，方括号切角色，上下选择，c/n 切来源和模型，e 切强度，空格切启用，+/- 改权重，f 切 Fast。终端修改立即保存。
+
+### 路由快照
+
 仅监听 IPv4 回环。GET /health 返回 200 和 `{"ok":true}`，仅表示服务可达。
 GET /v1/snapshot 返回 200、application/json、Cache-Control: no-store。服务检测到余量快照、配速、路由或 Watchdog 状态文件变化时重新计算，输入不变时每 30 秒更新。
 rotation 是 worker 视图，rotation_roles 按角色索引。每个视图含 state、candidates、
@@ -65,7 +74,7 @@ aligned、drift、unverified 或 unknown。未知路径返回 404，非本机 Ho
 
 - 看不到卡片时检查端口占用、LaunchAgent 和上述两个地址。遇到已有其他安装时，脚本会拒绝覆盖，先确认其归属。
 - 空候选时用 `python3 -m json.tool ~/.config/ai-quota-hud/MODEL-POOLS.json` 校验配置，检查 enabled 和本机 AO 状态。额度缺失时检查核心 daemon 快照。
-- 服务读取本机模型池、路由状态和 daemon 快照，向本机 AO 查询活动任务与 Codex 对齐状态。输出限定为状态字段。本机其他进程可能访问路由信息，不要对外代理端口。
+- 服务读取本机模型池、路由状态和 daemon 快照，向本机 AO 查询活动任务与 Codex 对齐状态。本机其他进程可能查看或编辑模型池（包括读取备注），不要对外代理端口。
 - scripts/ 内模型池管理命令有独立权限和副作用，服务仅调用 rotation --dashboard 与 watchdog daemon status。不要把脚本作为远程执行入口。独立测试需 pytest、jsonschema，在本目录运行 `python3 -m pytest -q`。
 
 ## 余量来源

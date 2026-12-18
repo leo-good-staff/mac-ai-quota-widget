@@ -16,7 +16,7 @@ TOTP_SOURCES=(Sources/TOTP.swift Sources/QRImport.swift Sources/AccountStore.swi
 TOOLBOX_SOURCES=(Sources/ToolboxStore.swift Sources/ToolboxView.swift Sources/WebRuntime.swift Sources/CommandToolView.swift)
 DAEMON_CONFIG_SOURCES=(Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
 
-HUD_SOURCES=(Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
+HUD_SOURCES=(Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
 
 run_tests() (
     local test_home

@@ -671,6 +671,7 @@ struct DeficitGuardGrid: View {
 struct AORoutingPacingView: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
+    @State private var editingPools = false
     @State private var showDeficitControls = false
     @State private var selectedRole: String = "worker"
 
@@ -698,31 +699,39 @@ struct AORoutingPacingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
-            HStack(spacing: 6) {
-                toggleChip("配速路由", enabled: loader.pacingSettings.enabled,
-                           color: HUDPalette.pacingEnabled, action: state.onTogglePacing)
-                toggleChip("盈余升档", enabled: loader.pacingSettings.surplusBoostEnabled,
-                           color: HUDPalette.hourlyReset, action: state.onToggleSurplusBoost)
+            if editingPools, loader.aoOnline, let pools = loader.pools {
+                AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: state.onLayoutChange)
+            } else {
+                HStack(spacing: 6) {
+                    toggleChip("配速路由", enabled: loader.pacingSettings.enabled,
+                               color: HUDPalette.pacingEnabled, action: state.onTogglePacing)
+                    toggleChip("盈余升档", enabled: loader.pacingSettings.surplusBoostEnabled,
+                               color: HUDPalette.hourlyReset, action: state.onToggleSurplusBoost)
+                }
+                if !guardProviders.isEmpty {
+                    deficitControls
+                }
+                roleSelector
+                if selectedRole != "worker" {
+                    Text("顶档池：生效配速加减权，不触发额外升档")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let error = loader.pacingConfigError {
+                    Text(error)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(HUDPalette.pacingProtection)
+                }
+                candidateList
+                footer
             }
-            if !guardProviders.isEmpty {
-                deficitControls
-            }
-            roleSelector
-            if selectedRole != "worker" {
-                Text("顶档池：生效配速加减权，不触发额外升档")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            if let error = loader.pacingConfigError {
-                Text(error)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(HUDPalette.pacingProtection)
-            }
-            candidateList
-            footer
         }
         .modifier(ExpandedHUDSurface())
+        .onChange(of: editingPools) { _, _ in state.onLayoutChange() }
+        .onChange(of: loader.pools != nil) { _, available in
+            if !available { editingPools = false }
+        }
         .onChange(of: showDeficitControls) { _, _ in state.onLayoutChange() }
         .onChange(of: guardProviders) { _, _ in state.onLayoutChange() }
         .onChange(of: selectedRole) { _, _ in
@@ -815,9 +824,18 @@ struct AORoutingPacingView: View {
             }
             .buttonStyle(.plain)
             .help("返回主面板")
-            Text("AO 路由 · 升降档")
+            Text(editingPools ? "AO 路由 · 模型池" : "AO 路由 · 升降档")
                 .font(.system(size: 13, weight: .semibold))
             Spacer(minLength: 0)
+            if loader.aoOnline && loader.pools != nil {
+                Button { editingPools.toggle() } label: {
+                    Image(systemName: editingPools ? "list.bullet" : "slider.horizontal.3")
+                        .font(.system(size: 12)).frame(width: 20, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help(editingPools ? "返回配速" : "配置池")
+                .accessibilityLabel(editingPools ? "返回配速" : "配置池")
+            }
             Button(action: state.onOpenPacingConfig) {
                 Image(systemName: "doc.text")
                     .font(.system(size: 11, weight: .medium))

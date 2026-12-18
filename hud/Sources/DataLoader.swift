@@ -16,6 +16,10 @@ final class DataLoader: ObservableObject {
     @Published private(set) var pacingSettings = AOPacingSettings(enabled: true, surplusBoostEnabled: true)
     @Published private(set) var pacingConfigError: String?
 
+    @Published private(set) var pools: AOPoolsPayload?
+    private let poolSession: URLSession
+    private var poolGeneration = 0
+
     let pacingConfigURL: URL
     static let daemonPath = NSHomeDirectory() + "/.local/bin/ai-quota-daemon"
     static let bridgePath = NSHomeDirectory() + "/.local/bin/ao-quota-bridge"
@@ -41,7 +45,8 @@ final class DataLoader: ObservableObject {
         manualSnapshotURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ao/state/quota-bridge/manual-widget-snapshot.json"),
         aoURL: URL = URL(string: "http://127.0.0.1:17786/v1/snapshot")!,
-        pacingConfigURL: URL = PacingConfigStore.defaultURL
+        pacingConfigURL: URL = PacingConfigStore.defaultURL,
+        injectedSession: URLSession? = nil
     ) {
         self.quotaURL = quotaURL
         self.snapshotURL = snapshotURL
@@ -53,7 +58,10 @@ final class DataLoader: ObservableObject {
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 6
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = URLSession(configuration: config)
+        self.session = injectedSession ?? URLSession(configuration: config)
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 12
+        self.poolSession = injectedSession ?? URLSession(configuration: config)
     }
 
     func start() {
@@ -271,6 +279,59 @@ final class DataLoader: ObservableObject {
 
     // MARK: - AO bridge
 
+    private var poolsURL: URL { aoURL.deletingLastPathComponent().appendingPathComponent("pools") }
+
+    @MainActor func loadPools() async {
+        let generation = poolGeneration
+        let loaded = await fetchPools(poolsURL)
+        if generation == poolGeneration { pools = loaded }
+    }
+
+    private func fetchPools(_ url: URL) async -> AOPoolsPayload? {
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 2
+            let (data, response) = try await poolSession.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            let result = try JSONDecoder().decode(AOPoolsPayload.self, from: data)
+            return result.ok ? result : nil
+        } catch { return nil }
+    }
+
+    func customCapability(channel: String, model: String) async -> AOModelCapability? {
+        let url = poolsURL.appending(queryItems: [URLQueryItem(name: "channel", value: channel),
+                                                  URLQueryItem(name: "model", value: model)])
+        return await fetchPools(url)?.capability(channel, model)
+    }
+
+    private struct PoolResponse: Decodable {
+        let ok: Bool
+        let error: String?
+        let pools: AOPoolsPayload?
+    }
+
+    @MainActor func updatePoolEntry(_ change: AOPoolChange) async -> String? {
+        do {
+            var request = URLRequest(url: poolsURL.appendingPathComponent("update"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(change)
+            let (data, response) = try await poolSession.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 404 { pools = nil; return nil }
+            let result = try JSONDecoder().decode(PoolResponse.self, from: data)
+            guard status == 200, result.ok, let updated = result.pools else {
+                return result.error ?? "模型池更新失败"
+            }
+            poolGeneration += 1
+            pools = updated
+            loadAOSnapshot()
+            return nil
+        } catch {
+            return "未确认保存结果，请刷新后检查"
+        }
+    }
+
     func loadAOSnapshot() {
         // Callers run on the main thread. Coalesce updates that arrive during a probe.
         let settings = PacingConfigStore.read(from: pacingConfigURL)
@@ -311,10 +372,12 @@ final class DataLoader: ObservableObject {
                 let parsed = AOSnapshotParser.parse(root)
                 self.ao = parsed
                 self.recordAOResult(success: true)
+                await self.loadPools()
                 if self.widget?.autoRefreshEnabled == nil && !self.togglingAutoRefresh {
                     self.autoRefreshEnabled = parsed.autoRefreshEnabled
                 }
             } catch {
+                self.pools = nil
                 self.aoAvailable = false
                 self.ao = nil
                 self.recordAOResult(success: false)
