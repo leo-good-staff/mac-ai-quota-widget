@@ -125,41 +125,57 @@ struct AOPoolEntryForm: View {
     let error: String?
     let save: (Bool) -> Void
     let cancel: () -> Void
-    @State private var custom: AOModelCapability?
+    @State private var custom: (channel: String, model: String, capability: AOModelCapability)?
     @State private var querying = false
     @State private var confirming = false
 
-    private var models: [String] {
-        pools.channels.first { $0.channel == draft.channel }?.models ?? []
+    private var capability: AOModelCapability? {
+        if let cap = pools.capability(draft.channel, draft.model) { return cap }
+        guard let custom, custom.channel == draft.channel, custom.model == draft.model else { return nil }
+        return custom.capability
     }
 
-    private var capability: AOModelCapability? {
-        pools.capability(draft.channel, draft.model) ?? custom
+    private var modelSelection: Binding<String> {
+        Binding(get: { draft.model }, set: { draft.selectModel($0, in: pools) })
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Toggle("启用", isOn: $draft.enabled).toggleStyle(.switch)
-                Spacer()
-                Picker("来源", selection: $draft.channel) {
+            HStack(spacing: 6) {
+                Text("来源").fixedSize()
+                Picker("来源", selection: Binding(get: { draft.channel }, set: { draft.selectChannel($0, in: pools) })) {
                     ForEach(pools.channels, id: \.channel) { Text($0.channel).tag($0.channel) }
                 }
-                .fixedSize()
+                .labelsHidden().pickerStyle(.menu)
             }
-            HStack(spacing: 4) {
-                TextField("选择或输入模型", text: $draft.model)
-                Menu("模型") {
-                    ForEach(models, id: \.self) { name in
-                        Button(name) { draft.model = name }
+            HStack(spacing: 6) {
+                Text("模型").fixedSize()
+                if draft.isCustomModel {
+                    TextField("输入模型名", text: modelSelection)
+                    Button("返回列表") { draft.setCustomModel(false, in: pools) }
+                        .fixedSize()
+                } else {
+                    Menu {
+                        ForEach(draft.modelChoices(in: pools), id: \.self) { name in
+                            Button { draft.selectModel(name, in: pools) } label: {
+                                if name == draft.model { Label(name, systemImage: "checkmark") }
+                                else { Text(name) }
+                            }
+                        }
+                        Divider()
+                        Button("自定义模型…") { draft.setCustomModel(true, in: pools) }
+                    } label: {
+                        Text(draft.model.isEmpty ? "选择模型" : draft.model)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .help(draft.model)
                 }
-                .fixedSize().disabled(models.isEmpty)
             }
             if let cap = capability {
                 effortControls(cap)
             } else {
-                Text(querying ? "正在查询思考选项…" : "请输入有效的模型名以查询能力")
+                Text(querying ? "正在查询思考选项…" : "请选择模型或输入有效的自定义模型名")
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: 6) {
@@ -176,6 +192,7 @@ struct AOPoolEntryForm: View {
                 Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
+                Toggle("启用", isOn: $draft.enabled).toggleStyle(.switch).fixedSize()
                 if draft.index != nil {
                     Button(confirming ? "确认删除" : "删除", role: .destructive) {
                         if confirming { save(true) } else { confirming = true }
@@ -190,23 +207,16 @@ struct AOPoolEntryForm: View {
         }
         .padding(8)
         .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
-        .onChange(of: draft.channel) { _, _ in
-            draft.model = models.first ?? ""
-            custom = nil
-            draft.adapt(to: capability)
-        }
-        .onChange(of: draft.model) { _, _ in
-            custom = nil
-            draft.adapt(to: capability)
-        }
         .task(id: [draft.channel, draft.model]) {
+            let channel = draft.channel, model = draft.model
+            custom = nil
             querying = false
-            guard !draft.model.isEmpty, pools.capability(draft.channel, draft.model) == nil else { return }
+            guard !model.isEmpty, pools.capability(channel, model) == nil else { return }
             querying = true
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            let cap = await loader.customCapability(channel: draft.channel, model: draft.model)
-            guard !Task.isCancelled else { return }
-            custom = cap
+            let cap = await loader.customCapability(channel: channel, model: model)
+            guard !Task.isCancelled, draft.channel == channel, draft.model == model else { return }
+            if let cap { custom = (channel, model, cap) }
             draft.adapt(to: cap)
             querying = false
         }

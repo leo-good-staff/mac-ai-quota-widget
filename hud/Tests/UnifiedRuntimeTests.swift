@@ -297,11 +297,15 @@ private final class PoolProtocol: URLProtocol {
     {"ok":true,"revision":"v1","roles":{"worker":[
       {"index":0,"channel":"alpha","model":"model_one","enabled":true,"weight":1.5,"fast":false,
        "effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":"由模型决定"}
-    ],"planner":[],"reviewer":[]},"channels":[{"channel":"alpha","models":["model_one","two","three"]}],
+    ],"planner":[],"reviewer":[]},"channels":[{"channel":"alpha","models":["model_one","two","three"]},
+      {"channel":"beta","models":["four","two"]},{"channel":"empty","models":[]}],
     "model_capabilities":{"alpha":{
       "model_one":{"effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":"由模型决定"},
       "two":{"effort_mode":"binary","allowed_efforts":["disabled","enabled"],"supports_fast":false,"effort_hint":""},
       "three":{"effort_mode":"levels","allowed_efforts":["A","B","C"],"supports_fast":true,"effort_hint":""}
+    },"beta":{
+      "four":{"effort_mode":"binary","allowed_efforts":["off","on"],"supports_fast":false,"effort_hint":""},
+      "two":{"effort_mode":"levels","allowed_efforts":["X","Y"],"supports_fast":true,"effort_hint":""}
     }}}
     """#
     static var status = 200
@@ -348,6 +352,43 @@ extension UnifiedRuntimeTests {
         check(pools.capability("alpha", "two")?.allowedEfforts == ["disabled","enabled"], "binary options")
         check(pools.capability("alpha", "three")?.supportsFast == true, "level fast")
         check(pools.capability("alpha", "custom") == nil, "unknown model requires discovery")
+        var picker = AOPoolDraft(row: nil, pools: pools)
+        check(!picker.isCustomModel && picker.model == "model_one" &&
+              picker.modelChoices(in: pools) == ["model_one", "two", "three"], "dynamic add picker")
+        let missing = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(PoolProtocol.payload
+            .replacingOccurrences(of: #""models":["model_one","#, with: #""models":["#).utf8))
+        picker = AOPoolDraft(row: row, pools: missing)
+        check(!picker.isCustomModel && picker.modelChoices(in: missing) == ["model_one", "two", "three"],
+              "keep missing original first in edit picker")
+        picker.selectModel("three", in: missing)
+        check(picker.modelChoices(in: missing).first == "model_one" && picker.effort == "A",
+              "original is still selectable after changing model")
+        picker.fast = true
+        picker.selectChannel("beta", in: pools)
+        check(picker.model == "four" && picker.modelChoices(in: pools) == ["four", "two"] &&
+              picker.effort == "off" && !picker.fast, "new channel picks first and resets effort and Fast")
+        picker.selectModel("two", in: pools)
+        check(picker.effort == "X", "level effort after model change")
+        picker.fast = true
+        picker.selectChannel("alpha", in: pools)
+        check(picker.model == "two" && picker.effort == "disabled" && !picker.fast,
+              "same model name uses new channel capabilities")
+        picker.setCustomModel(true, in: pools)
+        check(picker.isCustomModel && picker.model == "two", "custom input starts with current value")
+        picker.selectModel("typed", in: pools)
+        picker.selectChannel("beta", in: pools)
+        check(picker.isCustomModel && picker.model == "typed" && picker.effort == nil,
+              "changing channel preserves custom input")
+        picker.setCustomModel(false, in: pools)
+        check(!picker.isCustomModel && picker.modelChoices(in: pools) == ["typed", "four", "two"],
+              "return to list preserves custom choice")
+        picker.selectChannel("empty", in: pools)
+        check(picker.model.isEmpty && picker.modelChoices(in: pools).isEmpty && !picker.isCustomModel,
+              "empty channel leaves custom input opt-in")
+        picker.setCustomModel(true, in: pools)
+        picker.selectChannel("alpha", in: pools)
+        picker.setCustomModel(false, in: pools)
+        check(picker.model == "model_one" && !picker.isCustomModel, "empty input returns to first model")
         var draft = AOPoolDraft(row: row, pools: pools)
         draft.model = "three"
         draft.adapt(to: pools.capability("alpha", "three"))

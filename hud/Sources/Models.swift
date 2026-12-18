@@ -1314,12 +1314,15 @@ struct AOPoolChange: Encodable {
 struct AOPoolDraft {
     let index: Int?
     let revision: String?
+    private let original: AOPoolRoleEntry?
+    private(set) var isCustomModel = false
     var channel, model: String
     var weight: Double
     var enabled, fast: Bool
     var effort: String?
 
     init(row: AOPoolRoleEntry?, pools: AOPoolsPayload) {
+        original = row
         index = row?.index
         revision = pools.revision
         channel = row?.channel ?? pools.channels.first?.channel ?? ""
@@ -1329,6 +1332,40 @@ struct AOPoolDraft {
         fast = row?.fast ?? false
         effort = row?.effort
         if row == nil { adapt(to: pools.capability(channel, model)) }
+    }
+
+    private func listedModels(in pools: AOPoolsPayload) -> [String] {
+        pools.channels.first { $0.channel == channel }?.models ?? []
+    }
+
+    func modelChoices(in pools: AOPoolsPayload) -> [String] {
+        var names = listedModels(in: pools)
+        if !model.isEmpty && !names.contains(model) { names.insert(model, at: 0) }
+        if let original, original.channel == channel, !names.contains(original.model) {
+            names.insert(original.model, at: 0)
+        }
+        return names
+    }
+
+    mutating func selectChannel(_ name: String, in pools: AOPoolsPayload) {
+        guard name != channel else { return }
+        channel = name
+        let models = listedModels(in: pools)
+        if !isCustomModel && !models.contains(model) { model = models.first ?? "" }
+        adapt(to: pools.capability(channel, model))
+    }
+
+    mutating func selectModel(_ name: String, in pools: AOPoolsPayload) {
+        guard name != model else { return }
+        model = name
+        adapt(to: pools.capability(channel, model))
+    }
+
+    mutating func setCustomModel(_ active: Bool, in pools: AOPoolsPayload) {
+        isCustomModel = active
+        if !active && model.isEmpty {
+            selectModel(modelChoices(in: pools).first ?? "", in: pools)
+        }
     }
 
     mutating func adapt(to cap: AOModelCapability?) {
