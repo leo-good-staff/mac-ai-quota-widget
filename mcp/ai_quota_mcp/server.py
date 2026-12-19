@@ -69,6 +69,37 @@ def timestamp(value):
     )
 
 
+def declared_periods(snapshot, row):
+    # Only the channel's own short labels may cross this redaction boundary.
+    registry = snapshot.get("provider_registry")
+    for provider in registry if isinstance(registry, list) else []:
+        if not isinstance(provider, dict) or provider.get("id") != row.get("provider"):
+            continue
+        ids, channels = provider.get("channel_ids"), provider.get("channels")
+        if not isinstance(ids, list) or row["id"] not in ids or not isinstance(channels, list):
+            continue
+        for channel in channels:
+            if not isinstance(channel, dict) or channel.get("id") != row["id"]:
+                continue
+            periods = channel.get("periods")
+            if not isinstance(periods, list) or not 1 <= len(periods) <= 8:
+                return {}
+            labels = {}
+            for period in periods:
+                if not isinstance(period, dict):
+                    return {}
+                key, label = period.get("id"), period.get("label")
+                if (not isinstance(key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", key)
+                        or not isinstance(label, str) or len(label) > 6 or not label.isalnum()
+                        or label in labels or key in labels.values()):
+                    return {}
+                labels[label] = key
+            return labels
+    # Legacy snapshots used the label as their only period identifier.
+    return {"周": "week", "月": "month", "日": "day", "5h": "5h",
+            "week": "week", "month": "month", "day": "day"}
+
+
 def summary(root, channel):
     raw = tb.read_json(root / "quota-snapshot.json")
     tb.require(
@@ -82,15 +113,12 @@ def summary(root, channel):
         if channel and channel not in (row["id"], row.get("provider")):
             continue
         gauges = []
-        for g in row.get("gauges") or []:
-            if not isinstance(g, dict) or g.get("period") not in (
-                "周",
-                "月",
-                "5h",
-                "week",
-                "month",
-                "day",
-            ):
+        periods = declared_periods(raw, row)
+        readings = row.get("gauges")
+        for g in readings if isinstance(readings, list) else []:
+            if not isinstance(g, dict) or not isinstance(label := g.get("period"), str):
+                continue
+            if label not in periods or g.get("period_id", periods[label]) != periods[label]:
                 continue
             pct = g.get("remaining_pct")
             if type(pct) in (float, int) and 0 <= pct <= 100:

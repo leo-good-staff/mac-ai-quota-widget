@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-from ..base import ChannelResult, ProviderPlugin
+from ..base import MONTH, WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import find_executable, sanitize_error_text
 from ..schema import CreditsInfo, GaugeWindow, clamp_pct, to_utc_iso
 
@@ -86,7 +86,15 @@ def _parse_credits(node: dict[str, Any]) -> CreditsInfo | None:
 
 class BailianProvider(ProviderPlugin):
     provider_id = "alibabatokenplan"
-    channel_ids = ("alibabatokenplan",)
+    order = 40
+    aliases = ('bailian',)
+    channels = (
+        Channel("alibabatokenplan", "百炼", (MONTH, WEEK, FIVE_HOURS),
+                "M 5.9 2.6;L 4.7 4.6;L 2.3 5;L 2.3 11;L 4.7 11.4;L 5.9 13.4;L 1.6 13.4;Q 0 13.4 0 11.8;"
+                "L 0 4.2;Q 0 2.6 1.6 2.6;Z;M 10.1 13.4;L 11.3 11.4;L 13.7 11;L 13.7 5;L 11.3 4.6;"
+                "L 10.1 2.6;L 14.4 2.6;Q 16 2.6 16 4.2;L 16 11.8;Q 16 13.4 14.4 13.4;Z;M 5 7;L 11 7;"
+                "L 11 9;L 5 9;Z"),
+    )
     display_name = "百炼"
     slow = False
     default_timeout = 30.0

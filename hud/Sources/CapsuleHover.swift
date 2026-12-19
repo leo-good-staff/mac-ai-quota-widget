@@ -2,18 +2,20 @@ import SwiftUI
 
 struct CapsuleHover: NSViewRepresentable {
     let rings: [CapsuleRing]
+    var icons: ChannelIconStore? = nil
 
     func makeNSView(context: Context) -> CapsuleHoverView { CapsuleHoverView() }
-    func updateNSView(_ view: CapsuleHoverView, context: Context) { view.update(rings) }
+    func updateNSView(_ view: CapsuleHoverView, context: Context) { view.icons = icons; view.update(rings) }
     static func dismantleNSView(_ view: CapsuleHoverView, coordinator: ()) { view.dismiss() }
 }
 
 // One continuous tracking area. A stationary pointer belongs to a window position,
 // even when a snapshot removes or reorders channels underneath it.
 final class CapsuleHoverView: NSView {
+    weak var icons: ChannelIconStore?
     private var rings: [CapsuleRing] = []
     private var priorMouseMoved = false
-    private var pointer: CGPoint?
+    private var pointer: (screen: CGPoint, topLeft: CGPoint)?
     private var slot: Int?
     private var pending: Task<Void, Never>?
     private var card: CapsuleCardPanel?
@@ -57,8 +59,9 @@ final class CapsuleHoverView: NSView {
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) { dismiss() }
     override func mouseMoved(with event: NSEvent) {
-        guard event.window === window else { return }
-        pointer = event.locationInWindow
+        guard let window, event.window === window else { return }
+        pointer = (window.convertPoint(toScreen: event.locationInWindow),
+                   CGPoint(x: window.frame.minX, y: window.frame.maxY))
         reconcile(moved: true)
     }
 
@@ -70,10 +73,20 @@ final class CapsuleHoverView: NSView {
 
     override func layout() {
         super.layout()
-        reconcile()
+        // SwiftUI may still be centering the strip in a newly resized window.
+        // Hit-test the final origin, not the intermediate one from this layout pass.
+        if pointer != nil { DispatchQueue.main.async { [weak self] in self?.reconcile() } }
     }
 
-    @objc private func windowChanged(_ notification: Notification) { dismiss() }
+    @objc private func windowChanged(_ notification: Notification) {
+        // Adding/removing the clock row moves the bottom edge, not the pointer.
+        if notification.name == NSWindow.didMoveNotification, let window,
+           pointer?.topLeft == CGPoint(x: window.frame.minX, y: window.frame.maxY) {
+            reconcile()
+        } else {
+            dismiss()
+        }
+    }
 
     func dismiss() {
         pointer = nil
@@ -86,7 +99,7 @@ final class CapsuleHoverView: NSView {
     private func reconcile(moved: Bool = false, afterDelay: Bool = false) {
         guard let pointer else { return }
         guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { dismiss(); return }
-        let point = convert(pointer, from: nil)
+        let point = convert(window.convertPoint(fromScreen: pointer.screen), from: nil)
         var x = bounds.minX
         for (index, ring) in rings.enumerated() {
             let rect = CGRect(x: x, y: bounds.minY, width: ring.width, height: bounds.height)
@@ -105,6 +118,7 @@ final class CapsuleHoverView: NSView {
                 let deadline = ContinuousClock.now + .milliseconds(100)
                 if card == nil {
                     card = CapsuleCardPanel()
+                    card?.icons = icons
                     card?.prepare(ring, at: screenX, owner: window)
                 }
                 pending = Task { [weak self] in
@@ -123,6 +137,7 @@ final class CapsuleHoverView: NSView {
 final class CapsuleCardPanel: NSPanel {
     override var canBecomeMain: Bool { false }
     override var canBecomeKey: Bool { false }
+    weak var icons: ChannelIconStore?
     private let host = NSHostingView(rootView: CapsuleCard(ring: nil))
 
     init() {
@@ -142,7 +157,7 @@ final class CapsuleCardPanel: NSPanel {
     func prepare(_ ring: CapsuleRing, at x: CGFloat, owner: NSWindow) {
         guard let screen = owner.screen ?? NSScreen.main else { return }
         let changed = host.rootView.ring != ring
-        if changed { host.rootView = CapsuleCard(ring: ring) }
+        if changed { host.rootView = CapsuleCard(ring: ring, icons: icons) }
         let size = changed ? host.fittingSize : frame.size
         let target = Self.placement(size: size, anchor: x, owner: owner.frame, safe: screen.visibleFrame)
         if target != frame { setFrame(target, display: false) }
@@ -172,6 +187,7 @@ final class CapsuleCardPanel: NSPanel {
 
 struct CapsuleCard: View {
     let ring: CapsuleRing?
+    var icons: ChannelIconStore? = nil
 
     var body: some View {
         if let ring {
@@ -182,6 +198,9 @@ struct CapsuleCard: View {
                 }
                 ForEach(ring.channels) { item in
                     HStack(spacing: 5) {
+                        if let icons, let icon = item.icon {
+                            ChannelIcon(channelID: item.id, icons: icons, defaultIcon: icon).frame(width: 12, height: 12)
+                        }
                         marker(item.remaining)
                         Text(verbatim: item.name).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)
                         Spacer(minLength: 2)
@@ -189,8 +208,13 @@ struct CapsuleCard: View {
                         if ring.overflow > 0, let alert = item.alert {
                             badge(alert.badge, alert.isError ? HUDPalette.pacingProtection : HUDPalette.credits)
                         }
-                        Text(item.value).font(.system(size: ring.overflow > 0 ? 12 : 15, weight: .semibold,
-                                                     design: .rounded)).fixedSize()
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(item.value).font(.system(size: ring.overflow > 0 ? 12 : 15, weight: .semibold,
+                                                         design: .rounded)).fixedSize()
+                            if ring.overflow > 0, let reset = item.limitingPeriod?.resetLabel {
+                                Text(verbatim: reset).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+                            }
+                        }
                     }
                     if ring.overflow == 0 { details(item) }
                 }
@@ -198,7 +222,7 @@ struct CapsuleCard: View {
             .font(.system(size: 12))
             .monospacedDigit()
             .padding(.horizontal, 11).padding(.vertical, 9)
-            .frame(width: ring.overflow > 0 ? 246 : 204)
+            .frame(width: ring.overflow > 0 ? 288 : 228)
             .fixedSize(horizontal: false, vertical: true)
             .background { ZStack { VisualEffectBackground(); HUDPalette.backingTint } }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -226,12 +250,12 @@ struct CapsuleCard: View {
         ForEach(item.periods.indices, id: \.self) { index in
             let period = item.periods[index]
             HStack(spacing: 6) {
-                Text(period.title).foregroundStyle(.secondary).frame(width: 20, alignment: .leading)
+                Text(verbatim: period.title).foregroundStyle(.secondary).frame(minWidth: 20, alignment: .leading)
                 marker(period.remaining)
                 Text(period.value).fontWeight(.medium)
                 Spacer(minLength: 2)
-                if let reset = period.reset {
-                    Text("\(reset) 重置").font(.system(size: 11))
+                if let reset = period.resetLabel {
+                    Text(verbatim: reset).font(.system(size: 11)).fixedSize()
                         .foregroundStyle(period.hourly ? HUDPalette.hourlyReset : Color.secondary)
                 }
             }

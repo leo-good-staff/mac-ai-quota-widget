@@ -377,7 +377,9 @@ struct DaemonSettingsView: View {
                     Text(provider.displayName).font(.system(size: 11, weight: .medium)).lineLimit(1)
                 }
                 ForEach(channels, id: \.self) { id in
-                    iconControl(id, title: channels.count == 1 ? provider.displayName : id)
+                    let info = provider.channels.first { $0.id == id }
+                    iconControl(id, title: info?.name ?? (channels.count == 1 ? provider.displayName : id),
+                                icon: info?.icon)
                 }
             }
             .frame(width: 110, alignment: .leading)
@@ -394,7 +396,7 @@ struct DaemonSettingsView: View {
         }
     }
 
-    private func iconControl(_ id: String, title: String) -> some View {
+    private func iconControl(_ id: String, title: String, icon: String?) -> some View {
         let customized = icons.image(for: id) != nil || icons.isDamaged(id)
         let action = customized ? "替换" : "选择"
         return HStack(spacing: 2) {
@@ -402,7 +404,7 @@ struct DaemonSettingsView: View {
                 chooseIcon(id)
             } label: {
                 HStack(spacing: 4) {
-                    ChannelIcon(channelID: id, icons: icons)
+                    ChannelIcon(channelID: id, icons: icons, defaultIcon: icon)
                         .frame(width: 16, height: 16)
                         .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))

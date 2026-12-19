@@ -612,6 +612,9 @@ def test_builtin_plugin_metadata_and_legacy_snapshot_compat() -> None:
     assert DEFAULT_PROVIDER_LANES["codex"] == "fast"
 
     entry = by_id["antigravity"].to_registry_entry(detected=True)
+    assert entry.pop("aliases") == ["agy"]
+    assert entry.pop("order") == 20
+    assert [c["name"] for c in entry.pop("channels")] == ["Gemini", "Claude"]
     assert entry == {
         "id": "antigravity",
         "display_name": "Antigravity",

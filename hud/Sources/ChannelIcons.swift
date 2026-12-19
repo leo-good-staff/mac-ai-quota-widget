@@ -101,98 +101,57 @@ struct ChannelIcon: View {
     let channelID: String?
     @ObservedObject var icons: ChannelIconStore
     var isStale = false
+    var defaultIcon: String? = nil
 
     var body: some View {
         if let channelID, let image = icons.image(for: channelID) {
             Image(decorative: image, scale: 1).resizable().scaledToFit()
                 .opacity(isStale ? 0.55 : 1)
         } else {
-            CapsuleMark(channelID: channelID.flatMap { icons.isDamaged($0) ? nil : $0 })
+            CapsuleMark(channelID: channelID, icon: defaultIcon)
                 .fill(Color.primary.opacity(isStale ? 0.55 : 0.82), style: FillStyle(eoFill: true))
         }
     }
 }
 
-// Small monochrome silhouettes on a 16 pt grid. Cutouts use even-odd fill.
-enum CapsuleMark: String, Shape {
-    case codex, claude = "agy-claude", gemini = "agy-gemini", kimi, workbuddy, minimax
-    case bailian = "alibabatokenplan", other
+// Fixed 16pt grid, even-odd fill. No SVG, URLs, resource names or file paths.
+struct CapsuleMark: Shape, Equatable {
+    private let mark: Path?
+    static let other = CapsuleMark(channelID: nil)
 
-    init(channelID: String?) {
-        self = channelID.flatMap(Self.init(rawValue:)) ?? .other
+    init(channelID: String?, icon: String? = nil) {
+        let data = icon ?? DaemonProviderMeta.builtInDefaults.lazy.flatMap(\.channels)
+            .first { $0.id == channelID }?.icon
+        mark = data.flatMap(Self.parse)
+    }
+
+    private static func parse(_ data: String) -> Path? {
+        guard data.utf8.count <= 4096, data.hasPrefix("M ") else { return nil }
+        let commands = data.split(separator: ";", omittingEmptySubsequences: false)
+        guard (2...128).contains(commands.count) else { return nil }
+        var result = Path()
+        for command in commands {
+            let parts = command.split(separator: " ")
+            guard let op = parts.first else { return nil }
+            let nums = parts.dropFirst().compactMap { Double($0) }
+            guard nums.count == parts.count - 1, nums.allSatisfy({ (-2...18).contains($0) }) else { return nil }
+            func point(_ i: Int) -> CGPoint { CGPoint(x: nums[i], y: nums[i+1]) }
+            switch (op, nums.count) {
+            case ("M", 2): result.move(to: point(0))
+            case ("L", 2): result.addLine(to: point(0))
+            case ("Q", 4): result.addQuadCurve(to: point(2), control: point(0))
+            case ("C", 6): result.addCurve(to: point(4), control1: point(0), control2: point(2))
+            case ("Z", 0): result.closeSubpath()
+            default: return nil
+            }
+        }
+        let box = CGRect(x: 0, y: 0, width: 16, height: 16)
+        return !result.boundingRect.isEmpty && box.contains(result.boundingRect) ? result : nil
     }
 
     func path(in rect: CGRect) -> Path {
-        var p = Path()
-        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
-        func turn(_ radians: CGFloat) -> CGAffineTransform {
-            CGAffineTransform(translationX: 8, y: 8).rotated(by: radians).translatedBy(x: -8, y: -8)
-        }
-        switch self {
-        case .codex:
-            // Scalloped cloud and terminal prompt.
-            p.move(to: point(3.5, 3.5))
-            p.addCurve(to: point(9.8, 1.9), control1: point(4.3, 0.5), control2: point(7.7, 0.1))
-            p.addCurve(to: point(14.1, 6.2), control1: point(12.6, 1.2), control2: point(14.8, 3.4))
-            p.addCurve(to: point(12.5, 12.5), control1: point(15.9, 8.3), control2: point(15.5, 11.7))
-            p.addCurve(to: point(6.2, 14.1), control1: point(11.7, 15.5), control2: point(8.3, 15.9))
-            p.addCurve(to: point(1.9, 9.8), control1: point(3.4, 14.8), control2: point(1.2, 12.6))
-            p.addCurve(to: point(3.5, 3.5), control1: point(0.1, 7.7), control2: point(0.5, 4.3))
-            p.closeSubpath()
-            p.addLines([point(5.1, 6), point(6.5, 8), point(5.1, 10)])
-            p.addLines([point(8.6, 10), point(11, 10)])
-            p = p.strokedPath(StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
-        case .claude:
-            var ray = Path()
-            ray.addLines([point(7.4, 0.3), point(9.2, 0.7), point(8.6, 5.7), point(7.4, 5.7)])
-            ray.closeSubpath()
-            for i in 0..<12 { p.addPath(ray, transform: turn(CGFloat(i) * .pi / 6)) }
-            p.addEllipse(in: CGRect(x: 5.7, y: 5.7, width: 4.6, height: 4.6))
-        case .gemini:
-            p.move(to: point(8, 0))
-            p.addCurve(to: point(16, 8), control1: point(8.9, 5), control2: point(11, 7.1))
-            p.addCurve(to: point(8, 16), control1: point(11, 8.9), control2: point(8.9, 11))
-            p.addCurve(to: point(0, 8), control1: point(7.1, 11), control2: point(5, 8.9))
-            p.addCurve(to: point(8, 0), control1: point(5, 7.1), control2: point(7.1, 5))
-        case .kimi:
-            p.addLines([point(2, 2), point(4.6, 2), point(4.6, 7.2), point(9.8, 2), point(13, 2),
-                        point(7.1, 8), point(13.9, 13.9), point(10.2, 13.9), point(5.4, 9.7),
-                        point(4.6, 10.5), point(4.6, 14), point(2, 14)])
-            p.closeSubpath()
-            p.addEllipse(in: CGRect(x: 13, y: 0, width: 3, height: 3))
-            p = p.offsetBy(dx: -0.6, dy: 0.7)
-        case .workbuddy:
-            // Tilted cat mask with two eye cutouts.
-            p.addLines([point(1.5, 9), point(1.4, 3), point(5.1, 5)])
-            p.addQuadCurve(to: point(10.9, 5), control: point(8, 4))
-            p.addLine(to: point(14.6, 3))
-            p.addLine(to: point(14.5, 9))
-            p.addCurve(to: point(1.5, 9), control1: point(14.5, 16), control2: point(1.5, 16))
-            for x in [CGFloat(4.7), 9.4] {
-                p.addRoundedRect(in: CGRect(x: x, y: 7.2, width: 1.9, height: 3.7),
-                                 cornerSize: CGSize(width: 0.95, height: 0.95))
-            }
-            p = p.applying(turn(-0.28)).offsetBy(dx: 0.55, dy: 0)
-        case .minimax:
-            p.move(to: point(1, 10))
-            p.addCurve(to: point(5.6, 8), control1: point(3.4, 10), control2: point(3.2, 1))
-            p.addCurve(to: point(10.4, 8), control1: point(8.1, 16), control2: point(7.9, 0))
-            p.addCurve(to: point(15, 6), control1: point(12.8, 15), control2: point(12.6, 6))
-            p = p.applying(CGAffineTransform(a: 1, b: 0, c: 0, d: 1.5, tx: 0, ty: -4))
-                .strokedPath(StrokeStyle(lineWidth: 2, lineCap: .round))
-        case .bailian:
-            // Alibaba Cloud brackets.
-            var bracket = Path()
-            bracket.addLines([point(5.9, 2.6), point(4.7, 4.6), point(2.3, 5), point(2.3, 11),
-                              point(4.7, 11.4), point(5.9, 13.4), point(1.6, 13.4)])
-            bracket.addQuadCurve(to: point(0, 11.8), control: point(0, 13.4))
-            bracket.addLine(to: point(0, 4.2))
-            bracket.addQuadCurve(to: point(1.6, 2.6), control: point(0, 2.6))
-            bracket.closeSubpath()
-            p.addPath(bracket)
-            p.addPath(bracket, transform: turn(.pi))
-            p.addRect(CGRect(x: 5, y: 7, width: 6, height: 2))
-        case .other:
+        var p = mark ?? Path()
+        if mark == nil {
             for x in [CGFloat(2), 9] {
                 for y in [CGFloat(2), 9] {
                     p.addRoundedRect(in: CGRect(x: x, y: y, width: 5, height: 5),

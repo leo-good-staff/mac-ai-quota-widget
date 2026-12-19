@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from ..base import ChannelResult, ProviderPlugin
+from ..base import MONTH, WEEK, DAY, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import (
     atomic_write_json,
     ensure_private_dir,
@@ -227,6 +227,8 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
             minutes = int(round(float(dur) * (1440 if "DAY" in unit else 60 if "HOUR" in unit else 1)))
             if minutes <= 360:
                 period = "5h"
+            elif minutes == 1440:
+                period = "日"
             elif minutes <= 14400:
                 period = "周"
             else:
@@ -266,7 +268,7 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
                 if (a and b and abs(a - b) > 2) or (not usages and not (a and b)):
                     by_period["月"] = GaugeWindow("月", 43200, clamp_pct(remaining / limit * 100), reset)
 
-    return sort_and_dedupe_gauges(list(by_period.values()))
+    return sort_and_dedupe_gauges(list(by_period.values()), "kimi")
 
 
 def _local_monthly_supplement(home: Path, gauges: list[GaugeWindow]) -> GaugeWindow | None:
@@ -387,7 +389,15 @@ def _call_kimi_usage_api(access_token: str, timeout: float) -> dict[str, Any]:
 
 class KimiProvider(ProviderPlugin):
     provider_id = "kimi"
-    channel_ids = ("kimi",)
+    order = 30
+    aliases = ('kimi-code',)
+    channels = (
+        Channel("kimi", "Kimi", (MONTH, WEEK, DAY, FIVE_HOURS),
+                "M 1.4 2.7;L 4 2.7;L 4 7.9;L 9.2 2.7;L 12.4 2.7;L 6.5 8.7;L 13.3 14.6;L 9.6 14.6;"
+                "L 4.8 10.4;L 4 11.2;L 4 14.7;L 1.4 14.7;Z;M 15.4 2.2;C 15.4 3.028 14.728 3.7 13.9 3.7;"
+                "C 13.072 3.7 12.4 3.028 12.4 2.2;C 12.4 1.372 13.072 0.7 13.9 0.7;"
+                "C 14.728 0.7 15.4 1.372 15.4 2.2;Z"),
+    )
     display_name = "Kimi"
     slow = False
     default_timeout = 15.0

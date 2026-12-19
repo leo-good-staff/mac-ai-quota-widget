@@ -11,7 +11,7 @@ import signal
 import subprocess
 from typing import Any
 
-from ..base import ChannelResult, ProviderPlugin
+from ..base import WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import find_executable, sanitize_error_text
 from ..schema import GaugeWindow, clamp_pct, to_utc_iso
 
@@ -148,7 +148,23 @@ def _build_channel_from_buckets(
 
 class AntigravityProvider(ProviderPlugin):
     provider_id = "antigravity"
-    channel_ids = ("agy-gemini", "agy-claude")
+    order = 20
+    aliases = ('agy',)
+    channels = (
+        Channel("agy-gemini", "Gemini", (WEEK, FIVE_HOURS),
+                "M 8 0;C 8.9 5 11 7.1 16 8;C 11 8.9 8.9 11 8 16;C 7.1 11 5 8.9 0 8;C 5 7.1 7.1 5 8 0"),
+        Channel("agy-claude", "Claude", (WEEK, FIVE_HOURS),
+                "M 7.4 0.3;L 9.2 0.7;L 8.6 5.7;L 7.4 5.7;Z;M 11.33 1.032;L 12.689 2.278;L 9.67 6.308;"
+                "L 8.63 5.708;Z;M 14.368 3.63;L 14.922 5.389;L 10.292 7.37;L 9.692 6.33;Z;M 15.7 7.4;"
+                "L 15.3 9.2;L 10.3 8.6;L 10.3 7.4;Z;M 14.968 11.33;L 13.722 12.689;L 9.692 9.67;"
+                "L 10.292 8.63;Z;M 12.37 14.368;L 10.611 14.922;L 8.63 10.292;L 9.67 9.692;Z;M 8.6 15.7;"
+                "L 6.8 15.3;L 7.4 10.3;L 8.6 10.3;Z;M 4.67 14.968;L 3.311 13.722;L 6.33 9.692;"
+                "L 7.37 10.292;Z;M 1.632 12.37;L 1.078 10.611;L 5.708 8.63;L 6.308 9.67;Z;M 0.3 8.6;"
+                "L 0.7 6.8;L 5.7 7.4;L 5.7 8.6;Z;M 1.032 4.67;L 2.278 3.311;L 6.308 6.33;L 5.708 7.37;Z;"
+                "M 3.63 1.632;L 5.389 1.078;L 7.37 5.708;L 6.33 6.308;Z;M 10.3 8;"
+                "C 10.3 9.27 9.27 10.3 8 10.3;C 6.73 10.3 5.7 9.27 5.7 8;C 5.7 6.73 6.73 5.7 8 5.7;"
+                "C 9.27 5.7 10.3 6.73 10.3 8;Z"),
+    )
     display_name = "Antigravity"
     slow = True
     default_timeout = 45.0

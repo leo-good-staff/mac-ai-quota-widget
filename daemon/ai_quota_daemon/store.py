@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from .base import ChannelResult
+from .providers import catalog
 from .credentials import (
     atomic_write_json,
     ensure_private_dir,
@@ -21,12 +22,10 @@ from .credentials import (
     read_json_dict,
 )
 from .schema import (
-    CHANNEL_ORDER,
     ChannelQuota,
     GaugeWindow,
     SnapshotV2,
     parse_iso_or_epoch,
-    sort_and_dedupe_gauges,
     utc_iso,
 )
 
@@ -178,7 +177,7 @@ def merge_channel_results(
 
     prev_map, prev_registry = _coerce_existing(existing_snapshot)
     new_map = {res.id: res for res in new_results}
-    ordered_ids: list[str] = list(CHANNEL_ORDER)
+    ordered_ids: list[str] = list(catalog())
     seen_ids = set(ordered_ids)
     for cid in (*prev_map.keys(), *new_map.keys()):
         if cid not in seen_ids:
@@ -229,7 +228,7 @@ def merge_channel_results(
                     status="ok",
                     error_code=None,
                     updated_at=res.updated_at or now_iso,
-                    gauges=sort_and_dedupe_gauges(gauges),
+                    gauges=gauges,
                     credits=res.credits,
                 )
             )

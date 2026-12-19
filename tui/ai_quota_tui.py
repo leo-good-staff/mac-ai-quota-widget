@@ -77,6 +77,7 @@ class ChannelQuota:
     credits_text: str | None = None
     is_stale: bool = False
     badge: str | None = None
+    symbol: str = ""
 
 
 @dataclass(frozen=True)
@@ -255,9 +256,10 @@ def reset_label(
     dt: datetime | None,
     remaining: float | None,
     now: datetime | None = None,
+    period_id: str | None = None,
 ) -> tuple[str, str]:
     now_dt = now or datetime.now(timezone.utc)
-    hourly = period.endswith("h")
+    hourly = period_id == "5h" if period_id else period.endswith("h")
     valid = valid_reset_date(dt)
     if valid is None:
         if hourly and remaining is not None and remaining >= 99.95:
@@ -320,31 +322,69 @@ def _entry_dicts(root: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _text(raw: Any, limit: int = 48) -> str:
+    return raw if (isinstance(raw, str) and len(raw) <= limit and raw.isprintable() and raw.strip() == raw) else ""
+
+
+def _array(raw: Any) -> list:
+    return raw if isinstance(raw, list) else []
+
+
+def _gauges(raw: Any, spec: ChannelMeta | None, now: datetime) -> list[GaugeDatum]:
+    # Labels on pre-declaration v2 snapshots were themselves the wire keys.
+    periods = spec.periods if spec else {"月": "month", "周": "week", "日": "day", "5h": "5h"}
+    gauges = {}
+    for row in _array(raw):
+        if not isinstance(row, dict):
+            continue
+        label = _text(row.get("period"), 6)
+        key = periods.get(label)
+        if not key or label in gauges or row.get("period_id", key) != key:
+            continue
+        pct, minutes = row.get("remaining_pct"), row.get("window_minutes")
+        if type(pct) not in (int, float) or not 0 <= pct <= 100:
+            continue
+        if minutes is not None and (type(minutes) is not int or not 1 <= minutes <= 5256000):
+            continue
+        reset = parse_iso(_text(row.get("resets_at"), 64))
+        text, style = reset_label(label, reset, pct, now, period_id=key)
+        gauges[label] = GaugeDatum(label, pct, text, style)
+    return [gauges[k] for k in periods if k in gauges] if spec else list(gauges.values())
+
+
 def parse_v2(root: dict[str, Any], now: datetime) -> WidgetSnapshot:
     cards = []
     badges = {"timeout": "刷新超时", "auth_required": "需重登", "error": "同步异常",
               "network": "同步异常", "parse": "同步异常"}
+    registry = parse_provider_registry(root)
+    owners = {cid: p for p in (*DEFAULT_DAEMON_REGISTRY, *registry) for cid in p.channel_ids or (p.id,)}
+    declared = {p.id for p in registry if p.channels}
+    seen = set()
     for ch in root["channels"]:
-        if not isinstance(ch, dict) or ch.get("detected") is not True or not isinstance(ch.get("id"), str):
+        if not isinstance(ch, dict) or ch.get("detected") is not True:
             continue
-        gauges = []
-        for g in ch.get("gauges") or []:
-            if not isinstance(g, dict) or g.get("period") not in ("月", "周", "5h"):
-                continue
-            pct = as_float(g.get("remaining_pct"))
-            if pct is None or not 0 <= pct <= 100:
-                continue
-            label, style = reset_label(g["period"], parse_iso(g.get("resets_at")), pct, now)
-            gauges.append(GaugeDatum(g["period"], pct, label, style))
+        cid = _text(ch.get("id"))
+        if not _VALID_PROVIDER_ID_RE.fullmatch(cid) or cid in seen:
+            continue
+        owner = owners.get(cid)
+        pid = ch.get("provider", owner.id if owner else cid)
+        if not isinstance(pid, str) or not _VALID_PROVIDER_ID_RE.fullmatch(pid):
+            continue
+        if (owner and pid not in (owner.id, *owner.aliases)) or (not owner and pid in declared):
+            continue
+        seen.add(cid)
+        spec = owner.channels.get(cid) if owner and owner.id in declared else None
+        gauges = _gauges(ch.get("gauges"), spec, now)
         credits = ch.get("credits")
         text = None
         if isinstance(credits, dict):
-            left, total = as_float(credits.get("remaining")), as_float(credits.get("total"))
-            if left is not None and total is not None and left >= 0 and total > 0:
+            left, total = credits.get("remaining"), credits.get("total")
+            if (type(left) in (int, float) and type(total) in (int, float)
+                    and 0 <= left < 2**63 and 0 < total < 2**63):
                 text = format_full_credits(left, total)
-        badge = badges.get(ch.get("error_code")) or badges.get(ch.get("status"))
-        cards.append(ChannelQuota(ch["id"], ch.get("name") or ch["id"], gauges, text,
-                                  ch.get("status") == "stale", badge))
+        badge = badges.get(_text(ch.get("error_code"))) or badges.get(_text(ch.get("status")))
+        cards.append(ChannelQuota(cid, spec.name if spec else _text(ch.get("name")) or cid, gauges, text,
+                                  ch.get("status") == "stale", badge, spec.symbol if spec else ""))
     auto = root.get("auto_refresh")
     return WidgetSnapshot(parse_iso(root.get("generated_at")), cards,
                           not isinstance(auto, dict) or auto.get("enabled") is not False)
@@ -1034,7 +1074,12 @@ def _render_provider_card(
 
     title_line = Text()
     title_style = "bold grey62" if channel.is_stale else "bold"
+    if channel.symbol:
+        title_line.append(channel.symbol + " ", style=title_style)
     title_line.append(channel.name, style=title_style)
+    if channel.symbol and channel.gauges:
+        lowest = min(channel.gauges, key=lambda g: g.remaining)
+        title_line.append(f" · {lowest.period} {format_percent(lowest.remaining).strip()}", style=title_style)
     if channel.badge:
         title_line.append(" " + channel.badge, style="#F2A626")
     elif channel.is_stale:
@@ -1066,11 +1111,11 @@ def _render_provider_card(
 
     border = "grey30" if channel.is_stale else "grey46"
     return Panel(
-        Group(*lines[:4]),
+        Group(*lines),
         box=box.ROUNDED,
         border_style=border,
         padding=(0, 1) if use_panel_pad else (0, 0),
-        height=6,
+        height=len(lines) + 2,
     )
 
 
@@ -1513,53 +1558,23 @@ _VALID_PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
 @dataclass(frozen=True)
+class ChannelMeta:
+    name: str
+    periods: dict[str, str]
+    symbol: str
+
+
+@dataclass(frozen=True)
 class DaemonProviderMeta:
     id: str
     display_name: str
     default_lane: str = "fast"
     default_timeout: float = 15.0
     default_retries: int = 0
+    aliases: tuple[str, ...] = ()
+    channel_ids: tuple[str, ...] = ()
+    channels: dict[str, ChannelMeta] = field(default_factory=dict)
 
-
-DEFAULT_DAEMON_REGISTRY: tuple[DaemonProviderMeta, ...] = (
-    DaemonProviderMeta("codex", "Codex", "fast", 15.0, 0),
-    DaemonProviderMeta("antigravity", "Antigravity", "slow", 45.0, 1),
-    DaemonProviderMeta("kimi", "Kimi", "fast", 15.0, 0),
-    DaemonProviderMeta("alibabatokenplan", "百炼", "fast", 30.0, 0),
-    DaemonProviderMeta("minimax", "MiniMax", "fast", 15.0, 0),
-    DaemonProviderMeta("workbuddy", "WorkBuddy", "fast", 15.0, 0),
-)
-
-DAEMON_PROVIDERS: tuple[tuple[str, str], ...] = tuple(
-    (m.id, m.display_name) for m in DEFAULT_DAEMON_REGISTRY
-)
-
-DAEMON_PROVIDER_ALIASES: dict[str, str] = {
-    "codex": "codex",
-    "antigravity": "antigravity",
-    "agy": "antigravity",
-    "agy-gemini": "antigravity",
-    "agy-claude": "antigravity",
-    "kimi": "kimi",
-    "kimi-code": "kimi",
-    "alibabatokenplan": "alibabatokenplan",
-    "bailian": "alibabatokenplan",
-    "minimax": "minimax",
-    "workbuddy": "workbuddy",
-    "codebuddy": "workbuddy",
-}
-
-DEFAULT_DAEMON_TIMEOUTS: dict[str, float] = {
-    m.id: m.default_timeout for m in DEFAULT_DAEMON_REGISTRY
-}
-
-DEFAULT_DAEMON_RETRIES: dict[str, int] = {
-    m.id: m.default_retries for m in DEFAULT_DAEMON_REGISTRY
-}
-
-DEFAULT_DAEMON_LANES: dict[str, str] = {
-    m.id: m.default_lane for m in DEFAULT_DAEMON_REGISTRY
-}
 
 SETTINGS_SAVED_HINT = "已保存 · 守护进程自动热生效（无需重启）"
 
@@ -1622,49 +1637,70 @@ def daemon_config_path() -> Path:
     return daemon_config_dir() / DAEMON_CONFIG_FILENAME
 
 
-def _canonical_provider(raw: str) -> str | None:
-    cleaned = str(raw or "").strip().casefold()
-    aliased = DAEMON_PROVIDER_ALIASES.get(cleaned)
-    if aliased is not None:
-        return aliased
-    if _VALID_PROVIDER_ID_RE.match(cleaned):
-        return cleaned
-    return None
+def _canonical_provider(raw: str, registry=None) -> str | None:
+    key = raw.strip().casefold()
+    if not _VALID_PROVIDER_ID_RE.fullmatch(key):
+        return None
+    providers = registry or DEFAULT_DAEMON_REGISTRY
+    for provider in providers:
+        if provider.id == key or key in provider.channel_ids:
+            return provider.id
+    matches = [p.id for p in providers if key in p.aliases]
+    return matches[0] if len(matches) == 1 else key
+
+
+def _channel_meta(row: dict) -> ChannelMeta | None:
+    name = _text(row.get("name"))
+    periods = {}
+    values = _array(row.get("periods"))
+    if not name or not 1 <= len(values) <= 8:
+        return None
+    for p in values:
+        if not isinstance(p, dict):
+            return None
+        key, label = _text(p.get("id")), _text(p.get("label"), 6)
+        if not _VALID_PROVIDER_ID_RE.fullmatch(key) or not label.isalnum() or label in periods or key in periods.values():
+            return None
+        periods[label] = key
+    return ChannelMeta(name, periods, _text(row.get("symbol"), 1))
 
 
 def parse_provider_registry(root: dict[str, Any] | None) -> list[DaemonProviderMeta]:
     if not isinstance(root, dict):
         return []
-    raw_list = root.get("provider_registry")
-    if not isinstance(raw_list, list):
-        return []
-    seen: set[str] = set()
-    result: list[DaemonProviderMeta] = []
-    for item in raw_list:
-        if not isinstance(item, dict):
+    base = {p.id: p for p in DEFAULT_DAEMON_REGISTRY}
+    owners = {key: p.id for p in base.values() for key in (p.id, *p.channel_ids, *p.aliases)}
+    result = []
+    seen = set()
+    for row in _array(root.get("provider_registry")):
+        if not isinstance(row, dict):
             continue
-        pid_raw = item.get("id")
-        if not isinstance(pid_raw, str):
+        pid = _text(row.get("id"))
+        if not _VALID_PROVIDER_ID_RE.fullmatch(pid) or pid in seen or owners.get(pid, pid) != pid:
             continue
-        pid = _canonical_provider(pid_raw)
-        if not pid or pid in seen:
+        old = base.get(pid)
+        fallback = list(old.channel_ids) if old and old.channel_ids else [pid]
+        ids = tuple(dict.fromkeys(cid for cid in _array(row.get("channel_ids", fallback))[:16]
+                                  if isinstance(cid, str) and _VALID_PROVIDER_ID_RE.fullmatch(cid)
+                                  and owners.get(cid, pid) == pid))
+        if not ids:
             continue
         seen.add(pid)
-        raw_name = item.get("display_name")
-        display_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else pid.title()
-        raw_lane = str(item.get("default_lane") or "fast").strip().casefold()
-        default_lane = "slow" if raw_lane == "slow" else "fast"
-        default_timeout = _tolerant_float(item.get("default_timeout"), DAEMON_TIMEOUT_RANGE, 15.0)
-        default_retries = _tolerant_int(item.get("default_retries"), DAEMON_RETRY_RANGE, 0)
-        result.append(
-            DaemonProviderMeta(
-                id=pid,
-                display_name=display_name,
-                default_lane=default_lane,
-                default_timeout=default_timeout,
-                default_retries=default_retries,
-            )
-        )
+        owners.update(dict.fromkeys((pid, *ids), pid))
+        aliases = _array(row.get("aliases", list(old.aliases) if old else []))
+        channels = {}
+        for ch in _array(row.get("channels")):
+            if isinstance(ch, dict) and ch.get("id") in ids and (meta := _channel_meta(ch)):
+                channels.setdefault(ch["id"], meta)
+        result.append(DaemonProviderMeta(
+            id=pid, display_name=_text(row.get("display_name")) or (old.display_name if old else pid.title()),
+            default_lane="slow" if row.get("default_lane") == "slow" else "fast",
+            default_timeout=_tolerant_float(row.get("default_timeout"), DAEMON_TIMEOUT_RANGE, 15.0),
+            default_retries=_tolerant_int(row.get("default_retries"), DAEMON_RETRY_RANGE, 0),
+            aliases=tuple(a for a in aliases[:16] if isinstance(a, str) and _VALID_PROVIDER_ID_RE.fullmatch(a)
+                          and owners.get(a, pid) == pid),
+            channel_ids=ids, channels=channels,
+        ))
     return result
 
 
@@ -1710,10 +1746,7 @@ def effective_daemon_providers(
 def _tolerant_float(raw: Any, bounds: tuple[float, float], fallback: float) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return fallback
-    value = float(raw)
-    if value != value or value in (float("inf"), float("-inf")):
-        return fallback
-    return value if bounds[0] <= value <= bounds[1] else fallback
+    return float(raw) if bounds[0] <= raw <= bounds[1] else fallback
 
 
 def _tolerant_int(raw: Any, bounds: tuple[int, int], fallback: int) -> int:
@@ -1724,6 +1757,43 @@ def _tolerant_int(raw: Any, bounds: tuple[int, int], fallback: int) -> int:
     value = int(raw)
     return value if bounds[0] <= value <= bounds[1] else fallback
 
+
+DEFAULT_DAEMON_REGISTRY: tuple[DaemonProviderMeta, ...] = ()
+
+
+def _installed_registry() -> tuple[DaemonProviderMeta, ...]:
+    path = Path(__file__).resolve().with_name("provider-registry.json")
+    try:
+        if path.is_file() and not path.is_symlink():
+            return tuple(parse_provider_registry(json.loads(path.read_text(encoding="utf-8"))))
+    except (OSError, ValueError):
+        pass
+    return ()
+
+
+# Compatibility for the standalone script without a registry or companion files.
+DEFAULT_DAEMON_REGISTRY = _installed_registry() or (
+    DaemonProviderMeta("codex", "Codex"),
+    DaemonProviderMeta("antigravity", "Antigravity", "slow", 45, 1, ("agy",), ("agy-gemini", "agy-claude")),
+    DaemonProviderMeta("kimi", "Kimi", aliases=("kimi-code",)),
+    DaemonProviderMeta("alibabatokenplan", "百炼", default_timeout=30, aliases=("bailian",)),
+    DaemonProviderMeta("minimax", "MiniMax"),
+    DaemonProviderMeta("workbuddy", "WorkBuddy", aliases=("codebuddy",)),
+)
+
+DAEMON_PROVIDERS = tuple((m.id, m.display_name) for m in DEFAULT_DAEMON_REGISTRY)
+
+DEFAULT_DAEMON_TIMEOUTS: dict[str, float] = {
+    m.id: m.default_timeout for m in DEFAULT_DAEMON_REGISTRY
+}
+
+DEFAULT_DAEMON_RETRIES: dict[str, int] = {
+    m.id: m.default_retries for m in DEFAULT_DAEMON_REGISTRY
+}
+
+DEFAULT_DAEMON_LANES: dict[str, str] = {
+    m.id: m.default_lane for m in DEFAULT_DAEMON_REGISTRY
+}
 
 def _read_daemon_document(path: Path) -> dict[str, Any]:
     if not path.is_file():
@@ -1770,7 +1840,7 @@ def load_daemon_settings(
     raw_timeouts = doc.get("provider_timeouts")
     if isinstance(raw_timeouts, dict):
         for key, value in raw_timeouts.items():
-            canonical = _canonical_provider(key)
+            canonical = _canonical_provider(key, registry)
             if canonical is None:
                 continue
             settings.timeouts[canonical] = _tolerant_float(
@@ -1780,7 +1850,7 @@ def load_daemon_settings(
     raw_retries = doc.get("provider_retries")
     if isinstance(raw_retries, dict):
         for key, value in raw_retries.items():
-            canonical = _canonical_provider(key)
+            canonical = _canonical_provider(key, registry)
             if canonical is None:
                 continue
             settings.retries[canonical] = _tolerant_int(
@@ -1790,7 +1860,7 @@ def load_daemon_settings(
     raw_lanes = doc.get("provider_lanes")
     if isinstance(raw_lanes, dict):
         for key, value in raw_lanes.items():
-            canonical = _canonical_provider(key)
+            canonical = _canonical_provider(key, registry)
             if canonical is None or not isinstance(value, str):
                 continue
             lane = value.strip().casefold()
@@ -1863,7 +1933,7 @@ def save_daemon_settings(
     providers = effective_daemon_providers(registry, settings)
     norm_timeouts: dict[str, float] = {}
     for key, value in settings.timeouts.items():
-        canonical = _canonical_provider(key)
+        canonical = _canonical_provider(key, registry)
         if canonical is None:
             raise DaemonConfigError(f"无效渠道 ID: {key}")
         checked = _tolerant_float(value, DAEMON_TIMEOUT_RANGE, -1.0)
@@ -1873,7 +1943,7 @@ def save_daemon_settings(
 
     norm_retries: dict[str, int] = {}
     for key, value in settings.retries.items():
-        canonical = _canonical_provider(key)
+        canonical = _canonical_provider(key, registry)
         if canonical is None:
             raise DaemonConfigError(f"无效渠道 ID: {key}")
         checked = _tolerant_int(value, DAEMON_RETRY_RANGE, -1)
@@ -1883,7 +1953,7 @@ def save_daemon_settings(
 
     norm_lanes: dict[str, str] = {}
     for key, value in settings.lanes.items():
-        canonical = _canonical_provider(key)
+        canonical = _canonical_provider(key, registry)
         if canonical is None:
             raise DaemonConfigError(f"无效渠道 ID: {key}")
         if not isinstance(value, str) or value.strip().casefold() not in VALID_DAEMON_LANES:

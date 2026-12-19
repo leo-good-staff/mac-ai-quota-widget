@@ -66,7 +66,10 @@ struct CapsuleRingsTests {
               "alerts keep their colors at zero")
         let ids = ["codex", "agy-claude", "agy-gemini", "kimi", "workbuddy", "minimax", "alibabatokenplan"]
         let marks = ids.map { CapsuleMark(channelID: $0) }
-        check(marks == [.codex, .claude, .gemini, .kimi, .workbuddy, .minimax, .bailian], "stable channel marks")
+        check(marks.allSatisfy { $0 != .other }, "all installed plugin marks")
+        for bad in ["file:///tmp", "https://invalid", "M 0 0;C 4", "M 0 0;L nan 3", "M 0 0;L 17 3"] {
+            check(CapsuleMark(channelID: "north", icon: bad) == .other, "malformed icon")
+        }
         check(CapsuleMark(channelID: "new-channel") == .other, "unknown channel fallback")
         let box = CGRect(x: 0, y: 0, width: 16, height: 16)
         var paths: [Path] = []
@@ -82,15 +85,22 @@ struct CapsuleRingsTests {
             paths.append(path)
         }
 
-        let a = card("a", [gauge(82), gauge(0.5, "满额"), gauge(40, "12-31", .normal)])
+        var dated = gauge(40, "12-31", .normal)
+        dated.resetAt = Calendar.current.date(from: DateComponents(year: 2030, month: 12, day: 31, hour: 23, minute: 57))
+        let a = card("a", [gauge(82), gauge(0.5, "满额"), dated])
         let b = card("b", [gauge(0)])
         let c = card("ao-bridge", [gauge(.nan), gauge(.infinity), gauge(-1, " — ", .normal), gauge(101, " ", .hourly)])
         let raw = rings([a, b, c, card(" "), card("b", [gauge(56)])])
         check(raw.compactMap(\.id) == ["a", "b", "ao-bridge"], "channel IDs distinct from plugin, blank/duplicate removed")
         guard raw.count == 3 else { return }
         check(raw.map(\.remaining) == [0.5, 0, nil], "finite minimum, first duplicate, invalid values")
-        check(raw[0].help.contains("0.5%") && raw[0].help.contains("12-31 重置") && !raw[0].help.contains("满额"),
+        check(raw[0].help.contains("0.5%") && raw[0].help.contains("12-31 23:57 重置") && !raw[0].help.contains("满额"),
               "precision and meaningful resets")
+        check(raw[0].resetTime == nil && rings([card("none", [gauge(25, "12-31", .normal)])])[0].help == "none · 25%\n月 25%",
+              "no non-limiting or date-only fallback")
+        var unknown = gauge(nil)
+        unknown.resetAt = dated.resetAt
+        check(rings([card("unknown", [unknown])])[0].resetTime == nil, "no outer reset without a value")
         check(!raw[2].help.contains("重置") && raw[2].help.contains("未知"), "invalid resets and values")
         func period(_ title: String, _ value: Double?) -> GaugeDatum {
             GaugeDatum(period: title, remaining: value, resetText: nil, resetStyle: .muted)
@@ -151,6 +161,44 @@ struct CapsuleRingsTests {
               == [.secondary, red, orange, green], "periods retain independent colors")
     }
 
+    static func resetTests() {
+        let original = NSTimeZone.default
+        defer { NSTimeZone.default = original }
+        NSTimeZone.default = TimeZone(secondsFromGMT: 8 * 3600)!
+        let midnight = "2030-12-31T16:00:00.000Z"
+        func sample(_ date: Any, second: Double = 17) -> CapsuleRing {
+            let root: [String: Any] = [
+                "provider_registry": [["id": "orbit", "channel_ids": ["north"], "channels": [
+                    ["id": "north", "name": "北星", "periods": [
+                        ["id": "quarter", "label": "季"], ["id": "5h", "label": "5h"]]]]]],
+                "channels": [["id": "north", "detected": true, "provider": "orbit", "gauges": [
+                    ["period": "5h", "remaining_pct": second, "resets_at": "2031-01-01T02:07:20+09:00"],
+                    ["period": "季", "remaining_pct": 17, "resets_at": date]]]]
+            ]
+            let widget = QuotaSnapshotV2Parser.parse(root, now: ParserUtil.parseISO(midnight)!)
+            return CapsuleRing.project(widget: widget, layout: OverviewLayout(), ao: nil, aoOnline: false)[0]
+        }
+        let tied = sample(midnight)
+        check(tied.resetTime == "00:00" && sample(midnight, second: 16).resetTime == "01:07",
+              "outer time belongs to the limiting period, first wins ties")
+        check(tied.title == "季" && tied.help == "北星 · 17%\n季 17% · 01-01 00:00 重置\n5h 17% · 01-01 01:07 重置",
+              "local year boundary, real midnight, plugin tie in declaration order, short reset exactly once")
+        check(tied != sample("2030-12-31T16:01:00Z"), "minute-only change invalidates a stationary hover")
+        for bad: Any in [NSNull(), 0, "1970-01-01T00:00:00Z", "2030-12-31", "invalid",
+                         "2030-02-30T00:00:00Z", "2030-12-31T16:00:00Zjunk"] as [Any] {
+            let invalid = sample(bad)
+            check(invalid.resetTime == nil && invalid.help == "北星 · 17%\n季 17%\n5h 17% · 01-01 01:07 重置",
+                  "invalid first reset never borrows another period: \(bad)")
+        }
+        let legacy = WidgetSnapshotParser.parse(["entries": [["provider": "codex",
+            "secondary": ["resetsAt": midnight, "usedPercent": 22, "windowMinutes": 10080],
+            "usageRows": [["id": "weekly", "percentLeft": 18, "window": ["resetsAt": "1970-01-01T00:00:00Z"]]]]]])
+        let old = CapsuleRing.project(widget: legacy, layout: OverviewLayout(), ao: nil, aoOnline: false)
+        check(old.first?.help.contains("周 18% · 01-01 00:00 重置") == true, "legacy valid window fallback")
+        NSTimeZone.default = TimeZone(secondsFromGMT: -7 * 3600)!
+        check(sample(midnight).help.contains("季 17% · 12-31 09:00 重置"), "same instant in a western zone")
+    }
+
     struct EmptyAccounts: TOTPAccountStoring {
         func list() async throws -> [SavedTOTPAccountSummary] { [] }
         func load(id: UUID) async throws -> SavedTOTPAccount? { nil }
@@ -195,7 +243,7 @@ struct CapsuleRingsTests {
             totpModel: TOTPModel(store: EmptyAccounts()),
             daemonSettingsModel: DaemonSettingsModel(
                 store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil), icons: icons)
-        let size = CGSize(width: 346, height: 52)
+        let size = CGSize(width: 368, height: 52)
         check(CapsuleLayout.hitHeight >= 42 && CapsuleLayout.slot >= 40 &&
               CapsuleLayout.diameter == 26 && CapsuleLayout.icon == 16,
               "reserve room for a one-line quota caption in every hit target without resizing icons")
@@ -204,7 +252,7 @@ struct CapsuleRingsTests {
         var position = HUDWindowPosition()
         position.top = CGPoint(x: -50, y: 115)
         check(position.frame(size: HUDWindowLayout.collapsedSize, safe: safe) ==
-              CGRect(x: -354, y: 104, width: 346, height: 52), "capsule fits bottom right")
+              CGRect(x: -376, y: 104, width: 368, height: 52), "capsule fits bottom right")
         position.top = CGPoint(x: -690, y: 880)
         position.persist(CGRect(x: -690, y: 836, width: 304, height: 44), defaults: defaults)
         let restored = HUDWindowPosition(defaults: defaults).frame(size: size, safe: safe)
@@ -222,6 +270,16 @@ struct CapsuleRingsTests {
         panel.isMovableByWindowBackground = true
         panel.becomesKeyOnlyIfNeeded = true
         panel.contentView = host
+        // Like AppMain, use a saved anchor, independent of AppKit's automatic content resizing.
+        var anchor = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
+        state.onLayoutChange = { [weak panel, weak host] in
+            DispatchQueue.main.async {
+                guard let panel, let host else { return }
+                let target = host.fittingSize
+                panel.setFrame(CGRect(x: anchor.x, y: anchor.y - target.height,
+                                      width: target.width, height: target.height), display: true)
+            }
+        }
         OverviewInput(session: state.overview, viewport: state.viewport).attach(to: panel)
         defer { panel.contentView = nil }
 
@@ -236,9 +294,11 @@ struct CapsuleRingsTests {
             let gauges: [[String: Any]] = pct.map { [["period": period, "remaining_pct": $0]] } ?? []
             return ["id": id, "detected": true, "gauges": gauges, "status": status]
         }
-        func render(_ rows: [[String: Any]], _ name: String) async throws -> [String] {
-            let data = try JSONSerialization.data(withJSONObject: ["schema_version": 2, "channels": rows])
-            let expected = QuotaSnapshotV2Parser.parse(["channels": rows])
+        func render(_ rows: [[String: Any]], _ name: String, timed: Bool = false, paused: Bool = false) async throws -> [String] {
+            anchor = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
+            let snapshot: [String: Any] = ["schema_version": 2, "channels": rows, "auto_refresh": ["enabled": !paused]]
+            let data = try JSONSerialization.data(withJSONObject: snapshot)
+            let expected = QuotaSnapshotV2Parser.parse(snapshot)
             try data.write(to: url)
             loader.refresh()
             for _ in 0..<100 where loader.widget != expected || loader.ao == nil {
@@ -247,10 +307,12 @@ struct CapsuleRingsTests {
             try await Task.sleep(for: .milliseconds(80))
             let ax = nodes()
             check(loader.widget == expected && loader.aoAvailable, "fixture \(name)")
-            check(host.fittingSize == size, "fixed size \(name)")
+            let target = CGSize(width: 368, height: timed ? 60 : 52)
+            check(host.fittingSize == target && panel.frame.size == target &&
+                  anchor == CGPoint(x: panel.frame.minX, y: panel.frame.maxY), "size and anchor \(name) \(panel.frame)")
             check(panel.allowsToolTipsWhenApplicationIsInactive == prior && !panel.isKeyWindow && !NSApp.isActive,
                   "unchanged window help policy, no activation \(name)")
-            let items = ax.filter { $0.accessibilityFrame?().height == 44 }
+            let items = ax.filter { $0.accessibilityFrame?().height == (timed ? 52 : 44) }
             check(items.count == min(7, rows.count), "slots \(name)")
             var widths = Array(repeating: CGFloat(40), count: min(7, rows.count))
             if rows.count > 7 { widths[6] = 44 }
@@ -276,7 +338,7 @@ struct CapsuleRingsTests {
         let multi: [String: Any] = ["id": "b", "detected": true, "gauges": [
             ["period": "周", "remaining_pct": 80], ["period": "5h", "remaining_pct": 22, "resets_at": reset]]]
         let rows = [row("a", 0), multi, row("c", nil)]
-        let labels = try await render(rows, "three")
+        let labels = try await render(rows, "three", timed: true)
         check(labels.map { String($0.prefix(1)) } == ["b", "c", "a"], "saved order and per-channel rings")
         check(labels.first?.contains("周 80%") == true && labels.first?.contains("5h 22%") == true &&
               labels.first?.contains("重置") == true, "periods with reset")
@@ -404,15 +466,15 @@ struct CapsuleRingsTests {
         check(recovered.first == "b · 91%\n周 91%", "same ID cleared alert without value change")
         state.overview.cancel()
         let seven = rows + [row("d", 85), row("e", 53, "stale"), row("f", 0.5), row("g", 66, "timeout")]
-        let all = try await render(seven, "seven")
+        let all = try await render(seven, "seven", timed: true)
         check(all.count == 7 && all[4].contains("数据已过期") && all[6].contains("刷新超时"), "stale and warning")
         let eight = seven + [row("h", 16)]
-        let two = try await render(eight, "eight")
+        let two = try await render(eight, "eight", timed: true)
         check(two.last == "g · 66% · 刷新超时\nh · 16%", "6 plus two")
-        let nine = try await render(eight + (1...7).map { row("more\($0)", 73) }, "fifteen")
+        let nine = try await render(eight + (1...7).map { row("more\($0)", 73) }, "fifteen", timed: true)
         check(nine.last?.split(separator: "\n").count == 9 && nine.last?.contains("more7 · 73%") == true, "all nine")
-        _ = try await render(eight, "two-again")
-        let back = try await render(Array(seven.reversed()), "back")
+        _ = try await render(eight, "two-again", timed: true)
+        let back = try await render(Array(seven.reversed()), "back", timed: true)
         check(back == all, "saved order preserved through reordering and removal")
         let deleted = try await render(seven.filter { $0["id"] as? String != "b" }, "deleted")
         check(deleted.first == "c · 未知", "new owner of first slot")
@@ -439,13 +501,14 @@ struct CapsuleRingsTests {
         let last = NSScreen.screens.last!.visibleFrame
         panel.hidesOnDeactivate = false
         panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
         panel.setFrameOrigin(CGPoint(x: first.minX, y: first.maxY - size.height))
         panel.isReleasedWhenClosed = false
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         panel.orderFrontRegardless()
         defer { panel.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(40))
-        _ = try await render(seven, "mounted")
+        _ = try await render(seven, "mounted", timed: true)
         guard let hover = panel.capsuleHover, let area = hover.trackingAreas.first,
               let owner = area.owner as? NSView else {
             check(false, "mounted tracking area")
@@ -454,15 +517,83 @@ struct CapsuleRingsTests {
         check(panel.acceptsMouseMovedEvents &&
               area.options.contains([.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect]),
               "continuous, inactive tracking")
-        check(hover.hitTest(.zero) == nil && hover.bounds.size == CGSize(width: 284, height: 44), "passive tracking size")
+        check(hover.hitTest(.zero) == nil && hover.bounds.size == CGSize(width: 284, height: 52), "passive tracking size")
         let strip = panel.convertToScreen(hover.convert(hover.bounds, to: nil))
-        let frames = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.height == 44 }
+        let frames = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.height == 52 }
         check(panel.frame.contains(strip) && hover.visibleRect.contains(hover.bounds) && frames.count == 7,
               "tracking area is fully reachable")
         for (index, frame) in frames.enumerated() {
-            check(frame == CGRect(x: strip.minX + CGFloat(index * 40), y: strip.minY, width: 40, height: 44),
+            check(frame == CGRect(x: strip.minX + CGFloat(index * 40), y: strip.minY, width: 40, height: 52),
                   "slot and tracking area coincide at \(index)")
         }
+        // Only run refreshNow against a freshly created stand-in in build.sh's temporary HOME.
+        let daemon = URL(fileURLWithPath: DataLoader.daemonPath)
+        let sandbox = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        guard daemon.resolvingSymlinksInPath().path.hasPrefix(sandbox.path + "/") else {
+            check(false, "run with a temporary HOME under TMPDIR")
+            return
+        }
+        try FileManager.default.createDirectory(at: daemon.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n/bin/sleep 1\n".utf8).write(to: daemon, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: daemon) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: daemon.path)
+        var refreshes = 0, expansions = 0
+        state.onRefresh = { refreshes += 1; loader.refreshNow() }
+        state.onToggleCollapse = { expansions += 1 }
+        guard let button = nodes().first(where: { $0.accessibilityLabel?() == "刷新全部渠道" }),
+              let refresh = button.accessibilityFrame?(),
+              let arrow = nodes().first(where: { $0.accessibilityHelp?() == "展开" })?.accessibilityFrame?() else {
+            check(false, "collapsed refresh and expand buttons")
+            return
+        }
+        check(button.accessibilityHelp?() == "真实刷新全部渠道" && refresh.size == CGSize(width: 18, height: 18)
+              && strip.maxX < refresh.minX && refresh.maxX < arrow.minX && panel.frame.contains(arrow),
+              "refresh fits between overflow and arrow")
+        // Local synthetic times with distinct first, last and missing resets.
+        func stamp(_ hour: Int, _ minute: Int) -> String {
+            let day = DateComponents(year: 2031, month: 1, day: 2, hour: hour, minute: minute)
+            return ISO8601DateFormatter().string(from: Calendar(identifier: .gregorian).date(from: day)!)
+        }
+        var timedRows = reference
+        for (i, hour) in [0, 7, 15, 20, 9, 11, 23].enumerated() where i != 4 {
+            var gauges = timedRows[i]["gauges"] as! [[String: Any]]
+            gauges[0]["resets_at"] = stamp(hour, i * 9)
+            timedRows[i]["gauges"] = gauges
+        }
+        timedRows[0]["name"] = "北星"
+        timedRows[0]["gauges"] = [
+            ["period": "周", "remaining_pct": 28, "resets_at": stamp(0, 0)],
+            ["period": "日", "remaining_pct": 32, "resets_at": stamp(8, 23)],
+            ["period": "5h", "remaining_pct": 100]]
+        let originalFrame = panel.frame
+        let point = panel.convertPoint(fromScreen: CGPoint(x: refresh.midX, y: refresh.midY))
+        func click() {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSApp.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!)
+            }
+        }
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            let paused = mode == .darkAqua
+            _ = try await render(timedRows, "ready-" + suffix, timed: true, paused: paused)
+            let count = refreshes
+            click()
+            check(refreshes == count + 1 && loader.manualRefreshing, "first inactive click refreshes once")
+            _ = try await render(timedRows, "busy-" + suffix, timed: true, paused: paused)
+            check(nodes().contains { $0.accessibilityHelp?() == "刷新中…" && $0.accessibilityFrame?() == refresh },
+                  "refreshing in place")
+            click()
+            for _ in 0..<120 where loader.manualRefreshing { try await Task.sleep(for: .milliseconds(20)) }
+            check(refreshes == count + 1 && !loader.manualRefreshing && loader.autoRefreshEnabled == !paused &&
+                  nodes().contains { $0.accessibilityHelp?() == "真实刷新全部渠道" }, "no repeat, reset, preserve pause")
+            check(expansions == 0 && state.collapsed && panel.frame == originalFrame && !panel.isKeyWindow &&
+                  !NSApp.isActive, "refresh without expanding, moving or taking focus")
+            print("refresh \(suffix) paused=\(paused) calls=\(refreshes - count) expansions=\(expansions) key=\(panel.isKeyWindow) frame=\(panel.frame)")
+        }
+        panel.appearance = nil
+        _ = try await render(seven, "after-refresh", timed: true)
         func event(_ x: CGFloat, _ type: NSEvent.EventType = .mouseMoved,
                    _ flags: NSEvent.ModifierFlags = [], y: CGFloat = 18) -> NSEvent {
             let point = hover.convert(CGPoint(x: x, y: y), to: nil)
@@ -484,7 +615,7 @@ struct CapsuleRingsTests {
             check(showing() != nil && delay >= 95 && delay < 300, "delayed reveal \(name)")
         }
         try await open(17, "desktop")
-        for outside in [event(280), event(17, y: -1), event(17, y: 44), event(-1)] {
+        for outside in [event(280), event(17, y: -1), event(17, y: 52), event(-1)] {
             if showing() == nil { try await open(17, "edge") }
             panel.sendEvent(outside)
             check(showing() == nil, "out of ring strip")
@@ -544,6 +675,38 @@ struct CapsuleRingsTests {
             check(matches(all[index]) && delay < 80, "immediate switch \(index)")
             if index == 4 { try capture("stale") }
         }
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            card.appearance = panel.appearance
+            let slots = try await render(timedRows, "times-" + suffix, timed: true)
+            guard slots.count == 7 else { check(false, "seven timed slots"); return }
+            check(matches(slots[0]) && slots[0] == "北星 · 28%\n周 28% · 01-02 00:00 重置\n日 32% · 01-02 08:23 重置\n5h 100%",
+                  "mounted multi-period resets, no missing reset suffix")
+            try capture("times-card-" + suffix)
+            for x: CGFloat in [279, 165, 1] {
+                panel.sendEvent(event(x, y: hover.isFlipped ? 47 : 5))
+                check(matches(slots[Int(x / 40)]), "time row hit at \(x)")
+            }
+        }
+        panel.appearance = nil
+        card.appearance = nil
+        var minute = timedRows
+        var gauges = minute[0]["gauges"] as! [[String: Any]]
+        gauges[0]["resets_at"] = stamp(0, 1)
+        minute[0]["gauges"] = gauges
+        let changedTime = try await render(minute, "minute", timed: true)
+        check(matches(changedTime[0]) && changedTime[0].contains("01-02 00:01 重置") &&
+              !changedTime[0].contains("00:00"), "stationary minute replacement")
+        panel.sendEvent(event(17))
+        let emptyTime = try await render(reference, "no-times")
+        check(matches(emptyTime[0]) && !emptyTime[0].contains("重置"), "stationary removal of all times")
+        var invalidRows = reference
+        invalidRows[0]["gauges"] = [["period": "5h", "remaining_pct": 100, "resets_at": "1970-01-01T00:00:00Z"],
+                                    ["period": "周", "remaining_pct": 28, "resets_at": "2031-01-02"]]
+        let invalid = try await render(invalidRows, "invalid")
+        check(matches(invalid[0]) && !invalid[0].contains("重置") && !invalid[0].contains("满额"),
+              "invalid resets leave no clock row or placeholders")
+        try capture("invalid-card")
         let original = try await render([row("a", 0), row("b", 91, "auth_required"), row("c", nil)], "stationary")
         check(matches(original[0]), "same ID value and alert on open card")
         var bailian = row("b", 0)
@@ -551,7 +714,7 @@ struct CapsuleRingsTests {
         bailian["gauges"] = [["period": "月", "remaining_pct": 0, "resets_at":
             ISO8601DateFormatter().string(from: Date().addingTimeInterval(864000))]]
         bailian["credits"] = ["remaining": 0, "total": 171200]
-        let cleared = try await render([bailian], "credits")
+        let cleared = try await render([bailian], "credits", timed: true)
         check(matches(cleared[0]) && cleared[0].contains("0/171.2k分") && !cleared[0].contains("需重登"), "credits and clear")
         try capture("bailian")
         card.appearance = NSAppearance(named: .darkAqua)
@@ -566,24 +729,36 @@ struct CapsuleRingsTests {
         try capture("daily-card")
         let removed = try await render([row("a", 0), row("c", nil)], "removed")
         check(matches(removed[0]) && removed[0].contains("未知"), "stationary deletion")
-        _ = try await render(seven, "seven-mounted")
+        _ = try await render(seven, "seven-mounted", timed: true)
         owner.mouseMoved(with: event(260, y: labelY))
         check(matches(all[6]), "seventh")
-        _ = try await render(eight, "eight-mounted")
+        _ = try await render(eight, "eight-mounted", timed: true)
         check(matches(two[6]), "stationary 7 to 8")
         check(hover.visibleRect.contains(hover.bounds), "overflow fully reachable")
         try capture("overflow")
+        var extra = timedRows
+        extra.append(["id": "south", "name": "南星", "detected": true, "gauges": [
+            ["period": "周", "remaining_pct": 23, "resets_at": stamp(17, 21)],
+            ["period": "日", "remaining_pct": 15, "resets_at": stamp(6, 19)]]])
+        let folded = try await render(extra, "times-more", timed: true)
+        check(matches(folded[6]) && content.rootView.ring?.resetTime == nil &&
+              folded[6] == "alibabatokenplan · 0% · 01-02 23:54 重置\n南星 · 15% · 01-02 06:19 重置",
+              "folded resets belong only to each channel minimum")
+        try capture("times-overflow")
+        let onlyFolded = try await render(Array(reference.prefix(6)) + extra.suffix(2), "folded-only")
+        check(matches(onlyFolded[6]) && onlyFolded[6] == folded[6], "folded-only times do not add an outer row")
+        _ = try await render(eight, "overflow-cleared", timed: true)
         owner.mouseMoved(with: event(283, y: labelY))
         check(matches(two[6]), "last four pt of +N")
-        _ = try await render(seven, "shrink")
+        _ = try await render(seven, "shrink", timed: true)
         check(showing() == nil, "44pt slot shrinks to 40pt")
         try await open(260, "seventh")
-        _ = try await render(eight + (1...7).map { row("more\($0)", 73) }, "many-mounted")
+        _ = try await render(eight + (1...7).map { row("more\($0)", 73) }, "many-mounted", timed: true)
         check(matches(nine[6]), "stationary overflow count")
         try capture("nine-more")
-        _ = try await render(Array(seven.reversed()), "seven-back")
+        _ = try await render(Array(seven.reversed()), "seven-back", timed: true)
         check(matches(all[6]), "stationary 8+ to 7")
-        _ = try await render(rows, "three-mounted")
+        _ = try await render(rows, "three-mounted", timed: true)
         check(showing() == nil, "stationary slot disappeared")
         panel.level = .floating
         panel.setFrameOrigin(CGPoint(x: last.maxX - size.width, y: last.minY))
@@ -604,8 +779,10 @@ struct CapsuleRingsTests {
                 arrived = incoming.type == type && incoming.modifierFlags == flags && showing() == nil
                 return true // keep the test from actually starting a drag or opening a menu
             }
-            panel.sendEvent(event(17, type, flags))
-            check(arrived && showing() == nil, "dismiss before passthrough \(type)")
+            let context = type == .rightMouseDown || flags.contains(.control)
+            let x = context ? hover.convert(point, from: nil).x : 17
+            panel.sendEvent(event(x, type, flags))
+            check(arrived && showing() == nil && refreshes == 2, "dismiss before passthrough \(type)")
         }
         panel.intercept = oldIntercept
         try await open(17, "move")
@@ -623,8 +800,8 @@ struct CapsuleRingsTests {
         panel.orderFrontRegardless()
         try await open(17, "expand")
         state.onToggleCollapse = { [weak state] in state?.collapsed = false }
-        let arrow = nodes().first { $0.accessibilityHelp?() == "展开" }
-        check(arrow?.accessibilityPerformPress?() == true, "press arrow")
+        let expand = nodes().first { $0.accessibilityHelp?() == "展开" }
+        check(expand?.accessibilityPerformPress?() == true && refreshes == 2, "press arrow without refreshing")
         try await Task.sleep(for: .milliseconds(180))
         host.layoutSubtreeIfNeeded()
         check(panel.acceptsMouseMovedEvents == priorMoved, "restore mouse movement policy")
@@ -635,6 +812,7 @@ struct CapsuleRingsTests {
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         modelTests()
+        resetTests()
         try await renderTests()
         print("CapsuleRings: \(checks - failures)/\(checks)")
         if failures > 0 { exit(1) }

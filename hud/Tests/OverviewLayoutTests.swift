@@ -646,7 +646,7 @@ struct OverviewLayoutTests {
         state.overview.change(.columns(2))
         try await measure("editing",356,452)
         state.collapsed = true
-        try await measure("capsule",346,52)
+        try await measure("capsule with reset times",368,60)
         state.collapsed = false
         try await measure("back",526,344)
         for page in [HUDPage.aoPacing,.toolbox,.totp,.daemonSettings] {

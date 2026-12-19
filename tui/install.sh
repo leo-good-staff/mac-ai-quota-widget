@@ -14,6 +14,11 @@ if [ ! -f "$SRC" ]; then
 fi
 
 mkdir -p "$SHARE_DIR" "$BIN_DIR"
+daemon="$SCRIPT_DIR/../ai-quota-daemon"
+[[ -d "$daemon" ]] || daemon="$SCRIPT_DIR/../daemon"
+if [[ -f "$daemon/export_registry.py" ]]; then
+    "${PYTHON_BIN:-python3}" -B "$daemon/export_registry.py" > "$SHARE_DIR/provider-registry.json"
+fi
 cp "$SRC" "$DEST"
 chmod 0755 "$DEST"
 ln -sf "$DEST" "$LINK"

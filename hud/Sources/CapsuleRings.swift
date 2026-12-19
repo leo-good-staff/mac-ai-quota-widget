@@ -1,13 +1,14 @@
 import SwiftUI
 
 enum CapsuleLayout {
-    static let size = CGSize(width: stripWidth + 62, height: 52)
+    static let size = CGSize(width: stripWidth + 62 + 18 + 4, height: 52) // Refresh button + spacing
     static let radius = size.height / 2
     static let capacity = 7
     static let slot: CGFloat = 40
     static let overflowSlot = slot + 4
     static let stripWidth = CGFloat(capacity - 1) * slot + overflowSlot
     static let hitHeight = size.height - 8
+    static let timedHitHeight = hitHeight + 8
     static let diameter: CGFloat = 26
     static let line: CGFloat = 2.5
     static let icon: CGFloat = 16
@@ -16,15 +17,24 @@ enum CapsuleLayout {
 struct CapsuleRing: Identifiable, Equatable {
     struct Period: Equatable {
         let title: String
+        let id: String?
         let remaining: Double?
-        let reset: String?
+        let resetTime: String?
+        let resetLabel: String?
         let hourly: Bool
 
         init(_ gauge: GaugeDatum) {
             title = gauge.period
+            id = gauge.periodID
             remaining = QuotaDisplay(gauge.remaining).remaining
-            let text = gauge.resetText?.trimmingCharacters(in: .whitespacesAndNewlines)
-            reset = gauge.resetStyle != .muted && text != "—" && text != "" ? text : nil
+            if let date = ParserUtil.validResetDate(gauge.resetAt), let day = ParserUtil.mmdd(date) {
+                let time = ParserUtil.hhmm(date)
+                resetTime = time
+                resetLabel = "\(day) \(time) 重置"
+            } else {
+                resetTime = nil
+                resetLabel = nil
+            }
             hourly = gauge.resetStyle == .hourly
         }
 
@@ -35,6 +45,7 @@ struct CapsuleRing: Identifiable, Equatable {
         let id: String
         let name: String
         let periods: [Period]
+        let icon: String?
         let credits: String?
         let isStale: Bool
         let alert: ChannelAlert?
@@ -53,9 +64,11 @@ struct CapsuleRing: Identifiable, Equatable {
 
         func help(folded: Bool) -> String {
             var lines = ["\(name) · \(value)"]
-            if !folded {
+            if folded {
+                if let reset = limitingPeriod?.resetLabel { lines.append(reset) }
+            } else {
                 lines += periods.map { period in
-                    "\(period.title) \(period.value)" + (period.reset.map { " · \($0) 重置" } ?? "")
+                    "\(period.title) \(period.value)" + (period.resetLabel.map { " · \($0)" } ?? "")
                 }
                 if let credits { lines.append(credits) }
             }
@@ -70,8 +83,12 @@ struct CapsuleRing: Identifiable, Equatable {
     var overflow: Int { channels.count > 1 ? channels.count : 0 }
     var width: CGFloat { overflow > 0 ? CapsuleLayout.overflowSlot : CapsuleLayout.slot }
     var remaining: Double? { channels.compactMap(\.remaining).min() }
+    var resetTime: String? { overflow == 0 ? channels.first?.limitingPeriod?.resetTime : nil }
     var title: String? {
-        guard overflow == 0, let title = channels.first?.limitingPeriod?.title else { return nil }
+        guard overflow == 0, let period = channels.first?.limitingPeriod else { return nil }
+        let title = period.title
+        if period.id != nil { return title }
+        // Legacy cards may use a non-period caption, e.g. "剩".
         switch title {
         case "月", "周", "日": return title
         default: return title.hasSuffix("h") && Int(title.dropLast()) != nil ? title : "—"
@@ -92,7 +109,7 @@ struct CapsuleRing: Identifiable, Equatable {
             let reading = OverviewCards.resolve(channel: channel, widget: widget, ao: ao, aoOnline: aoOnline)
             let card = reading.channel
             let credits = reading.credits?.compactText ?? card.subText
-            return Channel(id: key, name: card.name, periods: card.gauges.map(Period.init),
+            return Channel(id: key, name: card.name, periods: card.gauges.map(Period.init), icon: card.defaultIcon,
                            credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
         }
         let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
@@ -105,6 +122,7 @@ struct CapsuleRing: Identifiable, Equatable {
 struct CapsuleCaption: View {
     let title: String?
     let percent: String?
+    var periodID: String? = nil
 
     var body: some View {
         // Compare intrinsic widths, never a truncated string. Two-digit legacy hours
@@ -122,12 +140,12 @@ struct CapsuleCaption: View {
     private var label: Text {
         guard let title, let percent else { return Text("—") }
         let color: Color
-        switch title {
-        case "月": color = HUDPalette.capsuleMonth
-        case "周": color = HUDPalette.capsuleWeek
-        case "日": color = HUDPalette.capsuleDay
-        case "—": color = .secondary
-        default: color = HUDPalette.capsuleHours
+        switch periodID ?? title {
+        case "month", "月": color = HUDPalette.capsuleMonth
+        case "week", "周": color = HUDPalette.capsuleWeek
+        case "day", "日": color = HUDPalette.capsuleDay
+        case "5h": color = HUDPalette.capsuleHours
+        default: color = periodID == nil && title.hasSuffix("h") ? HUDPalette.capsuleHours : .secondary
         }
         return Text("\(Text(verbatim: title).foregroundColor(color)) \(percent)")
     }
@@ -141,6 +159,8 @@ struct CapsuleRings: View {
     var body: some View {
         let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
                                         ao: loader.ao, aoOnline: loader.aoOnline)
+        let timed = rings.contains { $0.resetTime != nil }
+        let height = timed ? CapsuleLayout.timedHitHeight : CapsuleLayout.hitHeight
         HStack(spacing: 0) {
             if rings.isEmpty {
                 Text(loader.widget == nil ? "加载中…" : "暂无渠道")
@@ -148,7 +168,7 @@ struct CapsuleRings: View {
             }
             ForEach(rings) { ring in
                 let reading = QuotaDisplay(ring.remaining)
-                VStack(spacing: 2) {
+                VStack(spacing: timed ? 1 : 2) {
                     symbol(ring, reading)
                         .overlay(alignment: .topTrailing) {
                             if let alert = ring.alert {
@@ -159,11 +179,19 @@ struct CapsuleRings: View {
                             }
                         }
                     if ring.overflow == 0 {
-                        CapsuleCaption(title: ring.title, percent: reading.percent)
-                            .frame(width: ring.width - 2, height: 14)
+                        CapsuleCaption(title: ring.title, percent: reading.percent,
+                                       periodID: ring.channels.first?.limitingPeriod?.id)
+                            .frame(width: ring.width - 2, height: timed ? 12 : 14)
+                        if timed {
+                            Text(verbatim: ring.resetTime ?? "")
+                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(height: 12)
+                        }
                     }
                 }
-                .frame(width: ring.width, height: CapsuleLayout.hitHeight)
+                .frame(width: ring.width, height: height)
                 .contentShape(Rectangle())
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: ring.help))
@@ -172,8 +200,8 @@ struct CapsuleRings: View {
         }
         .background(alignment: .leading) {
             // Keep the tracking area stable across 7 ↔ 8. Only occupied slots respond.
-            CapsuleHover(rings: rings)
-                .frame(width: CapsuleLayout.stripWidth, height: CapsuleLayout.hitHeight)
+            CapsuleHover(rings: rings, icons: icons)
+                .frame(width: CapsuleLayout.stripWidth, height: height)
                 .accessibilityHidden(true)
         }
     }
@@ -193,7 +221,8 @@ struct CapsuleRings: View {
                     .padding(line / 2)
                     .rotationEffect(.degrees(-90))
                     .opacity(ring.isStale ? 0.48 : 1)
-                ChannelIcon(channelID: ring.id, icons: icons, isStale: ring.isStale)
+                ChannelIcon(channelID: ring.id, icons: icons, isStale: ring.isStale,
+                            defaultIcon: ring.channels.first?.icon)
                     .frame(width: CapsuleLayout.icon, height: CapsuleLayout.icon)
             }
             .frame(width: CapsuleLayout.diameter, height: CapsuleLayout.diameter)

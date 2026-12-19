@@ -912,3 +912,37 @@ def test_route_title_visible_for_long_model():
     widget = tui.parse_widget_snapshot(make_full_widget_payload(), now=FIXED_NOW)
     output = render_to_str(tui.build_renderable(widget, ao, compact=True, term_width=126), width=126)
     assert "AO 路由" in output
+
+
+def test_installed_provider(tmp_path):
+    daemon = next(p for p in [TUI_DIR.parent / "ai-quota-daemon", TUI_DIR.parent / "daemon"] if p.is_dir())
+    path = subprocess.check_output([sys.executable, str(daemon / "tests/test_plugin_metadata.py"),
+                                    str(tmp_path)], text=True).strip()
+    widget = tui.load_widget_snapshot(Path(path))
+    assert [(c.name, [g.period for g in c.gauges]) for c in widget.channels] == [
+        ("北星", ["季", "日"]), ("南星", ["日", "季"])]
+    text = render_to_str(tui.build_cards_grid(widget, tui.AOSnapshot(online=False), 108))
+    for label in ["△", "◆", "季", "日", "37%", "17%"]:
+        assert label in text
+    registry = tui.load_provider_registry(Path(path))
+    settings = tmp_path / "config.json"
+    settings.write_text('{"provider_timeouts":{"orb":28}}')
+    assert tui.load_daemon_settings(settings, registry=registry).timeouts["orbit"] == 28
+
+
+def test_plugin_conflicts_and_bounds():
+    root = {"schema_version": 2, "provider_registry": [
+        7, {"id": "fake", "aliases": ["agy"], "channel_ids": ["codex", "custom"], "channels": [
+            {"id": "custom", "name": "Same", "periods": [{"id": "month", "label": "Xh"}]},
+            {"id": "codex", "name": "Fake", "periods": [{"id": "month", "label": "Xh"}]}]},
+        {"id": "also", "channel_ids": ["custom", "twin"]}],
+        "channels": [[], {"id": "codex", "provider": "fake", "detected": True},
+                     {"id": "custom", "provider": "fake", "detected": True, "gauges": [
+                         {"period": "Xh", "remaining_pct": True}, {"period": "月", "remaining_pct": 2},
+                         {"period": "Xh", "remaining_pct": 10, "window_minutes": -1},
+                         {"period": "Xh", "remaining_pct": 100}]},
+                     {"id": "custom", "name": "fake", "detected": True},
+                     {"id": "twin", "name": "Same", "detected": True, "error_code": []}]}
+    cards = tui.parse_widget_snapshot(root).channels
+    assert [c.name for c in cards] == ["Same", "Same"]
+    assert [(g.period, g.remaining, g.reset_text) for g in cards[0].gauges] == [("Xh", 100, "—")]

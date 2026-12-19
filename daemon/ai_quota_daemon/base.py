@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .schema import CHANNEL_META, CreditsInfo, GaugeWindow, sort_and_dedupe_gauges, utc_iso
+from .schema import CreditsInfo, GaugeWindow, sort_and_dedupe_gauges, utc_iso, valid_id, valid_text
 
 
 def _resolve_channel_meta(
@@ -15,10 +15,65 @@ def _resolve_channel_meta(
     provider: str | None = None,
     name: str | None = None,
 ) -> tuple[str, str]:
-    default_provider, default_name = CHANNEL_META.get(
-        channel_id, (channel_id, channel_id.title())
-    )
-    return (provider or default_provider, name or default_name)
+    from .providers import catalog
+    owner, channel = catalog().get(channel_id, (channel_id, None))
+    return provider or owner, name or (channel.name if channel else channel_id.title())
+
+
+@dataclass(frozen=True)
+class Period:
+    id: str
+    label: str
+
+    def __post_init__(self):
+        if not valid_id(self.id) or not valid_text(self.label, 6) or not self.label.isalnum():
+            raise ValueError("invalid period")
+
+
+MONTH = Period("month", "月")
+WEEK = Period("week", "周")
+DAY = Period("day", "日")
+FIVE_HOURS = Period("5h", "5h")
+
+
+@dataclass(frozen=True)
+class Channel:
+    id: str
+    name: str
+    periods: tuple[Period, ...]
+    icon: str = ""
+    symbol: str = ""
+
+    def __post_init__(self):
+        if not valid_id(self.id) or not valid_text(self.name, 48):
+            raise ValueError("invalid channel")
+        if not 1 <= len(self.periods) <= 8 or not all(isinstance(p, Period) for p in self.periods):
+            raise ValueError("invalid periods")
+        if any(len(set(keys)) != len(self.periods) for keys in (
+            [p.id for p in self.periods], [p.label for p in self.periods]
+        )):
+            raise ValueError("duplicate period")
+        if self.symbol != "" and not valid_text(self.symbol, 1):
+            raise ValueError("invalid terminal symbol")
+        if not self._valid_icon():
+            object.__setattr__(self, "icon", "")
+
+    def _valid_icon(self) -> bool:
+        if not isinstance(self.icon, str) or len(self.icon) > 4096 or not self.icon.startswith("M "):
+            return False
+        commands = self.icon.split(";")
+        if not 2 <= len(commands) <= 128:
+            return False
+        try:
+            for command in commands:
+                op, *args = command.split()
+                if len(args) != {"M": 2, "L": 2, "Q": 4, "C": 6, "Z": 0}.get(op):
+                    return False
+                if not all(-2 <= float(n) <= 18 for n in args):
+                    return False
+        except ValueError:
+            return False
+        return True
 
 
 class _DefaultDisplayName:
@@ -46,7 +101,7 @@ class ChannelResult:
     detail: str | None = None
 
     def __post_init__(self) -> None:
-        self.gauges = sort_and_dedupe_gauges(list(self.gauges))
+        self.gauges = sort_and_dedupe_gauges(list(self.gauges), self.id)
 
     @classmethod
     def ok(
@@ -126,18 +181,46 @@ class ProviderPlugin(ABC):
     """Orthogonal provider plugin contract."""
 
     provider_id: str
-    channel_ids: tuple[str, ...]
+    channels: tuple[Channel, ...] = ()
+    aliases: tuple[str, ...] = ()
+    order: int = 1000
     display_name: Any = _DefaultDisplayName()
     slow: bool = False
     default_timeout: float = 15.0
     default_retries: int = 0
+
+    def __init_subclass__(cls):
+        if cls.channels:
+            cls.channel_ids = tuple(c.id for c in cls.channels)
+
+    def validate(self):
+        if not valid_id(self.provider_id) or not valid_text(self.display_name, 48):
+            raise ValueError("invalid provider")
+        if (type(self.order) is not int or not 0 <= self.order <= 65535
+                or type(self.slow) is not bool or type(self.default_retries) is not int
+                or not 0 <= self.default_retries <= 3 or type(self.default_timeout) not in (float, int)
+                or not 5 <= self.default_timeout <= 180):
+            raise ValueError("invalid provider defaults")
+        if not 1 <= len(self.channels) <= 16 or not all(isinstance(c, Channel) for c in self.channels):
+            raise ValueError("invalid channels")
+        if len(self.channel_ids) != len(set(self.channel_ids)):
+            raise ValueError("duplicate channel")
+        if (not isinstance(self.aliases, tuple) or len(self.aliases) > 16
+                or not all(valid_id(a) for a in self.aliases) or len(set(self.aliases)) != len(self.aliases)):
+            raise ValueError("invalid provider aliases")
+
+    def channel_name(self, channel_id: str) -> str:
+        for channel in self.channels:
+            if channel.id == channel_id:
+                return channel.name
+        return str(self.display_name) if len(self.channel_ids) == 1 else _resolve_channel_meta(channel_id)[1]
 
     @property
     def default_lane(self) -> str:
         return "slow" if self.slow else "fast"
 
     def to_registry_entry(self, detected: bool) -> dict[str, Any]:
-        return {
+        entry = {
             "id": self.provider_id,
             "display_name": str(self.display_name),
             "channel_ids": list(self.channel_ids),
@@ -146,6 +229,14 @@ class ProviderPlugin(ABC):
             "default_retries": int(self.default_retries),
             "detected": bool(detected),
         }
+
+        if self.channels:
+            entry.update(
+                aliases=list(self.aliases), order=self.order,
+                channels=[{"id": c.id, "name": c.name, "icon": c.icon, "symbol": c.symbol,
+                           "periods": [asdict(p) for p in c.periods]} for c in self.channels],
+            )
+        return entry
 
     @abstractmethod
     def detect(self, home: Path) -> bool:

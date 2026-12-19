@@ -222,8 +222,10 @@ final class DataLoader: ObservableObject {
         guard !manualRefreshing else { return }
         manualRefreshing = true
         refreshDone = 0
-        refreshTotal = RefreshStreamParser.allProviders.count
-        pendingChannels = Set(RefreshStreamParser.allChannelIDs)
+        let live = widget?.providerRegistry ?? []
+        let registry = live.isEmpty ? DaemonProviderMeta.builtInDefaults : live
+        refreshTotal = registry.count
+        pendingChannels = Set(registry.flatMap(\.channelIDs))
         let daemon = FileManager.default.isExecutableFile(atPath: Self.daemonPath)
         let tool = daemon ? Self.daemonPath : Self.bridgePath
         Task { @MainActor in
@@ -259,9 +261,9 @@ final class DataLoader: ObservableObject {
                         if let done = event.done { self.refreshDone = done }
                         else if event.event == "provider" { self.refreshDone += 1 }
                         if let pending = event.pending {
-                            self.pendingChannels = RefreshStreamParser.pendingChannelIDs(fromProviders: pending)
+                            self.pendingChannels = RefreshStreamParser.pendingChannelIDs(fromProviders: pending, registry: registry)
                         } else if let provider = event.provider {
-                            self.pendingChannels.subtract(RefreshStreamParser.channelIDs(forProvider: provider))
+                            self.pendingChannels.subtract(RefreshStreamParser.channelIDs(forProvider: provider, registry: registry))
                         }
                         if event.event == "provider" { self.loadWidgetSnapshot() }
                         if event.event == "done" { completed = event.ok != false }

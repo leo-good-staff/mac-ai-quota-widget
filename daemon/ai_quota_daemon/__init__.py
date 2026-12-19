@@ -1,8 +1,6 @@
 """Standalone orthogonal AI quota collection daemon."""
 
 from .schema import (
-    CHANNEL_ORDER,
-    PERIOD_ORDER,
     SCHEMA_VERSION,
     ChannelQuota,
     CreditsInfo,
@@ -11,8 +9,6 @@ from .schema import (
 )
 
 __all__ = [
-    "CHANNEL_ORDER",
-    "PERIOD_ORDER",
     "SCHEMA_VERSION",
     "ChannelQuota",
     "CreditsInfo",

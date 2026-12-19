@@ -69,20 +69,11 @@ DEFAULT_PROVIDER_TIMEOUTS, DEFAULT_PROVIDER_RETRIES, DEFAULT_PROVIDER_LANES = de
 
 PROVIDER_IDS: tuple[str, ...] = tuple(DEFAULT_PROVIDER_TIMEOUTS)
 
-PROVIDER_ALIASES: dict[str, str] = {
-    "codex": "codex",
-    "antigravity": "antigravity",
-    "agy": "antigravity",
-    "agy-gemini": "antigravity",
-    "agy-claude": "antigravity",
-    "kimi": "kimi",
-    "kimi-code": "kimi",
-    "alibabatokenplan": "alibabatokenplan",
-    "bailian": "alibabatokenplan",
-    "minimax": "minimax",
-    "workbuddy": "workbuddy",
-    "codebuddy": "workbuddy",
-}
+def provider_aliases(plugins: Sequence[ProviderPlugin]) -> dict[str, str]:
+    return {key: p.provider_id for p in plugins for key in (p.provider_id, *p.channel_ids, *p.aliases)}
+
+
+PROVIDER_ALIASES = provider_aliases(builtin_plugins())
 
 
 class DaemonConfigError(ValueError):
@@ -191,7 +182,10 @@ def _normalize_provider_or_none(name: str) -> str | None:
 def _check_float(value: Any, label: str, bounds: tuple[float, float]) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DaemonConfigError(f"{label} must be a number, got {value!r}")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise DaemonConfigError("number out of range") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise DaemonConfigError(f"{label} must be a finite number")
     low, high = bounds

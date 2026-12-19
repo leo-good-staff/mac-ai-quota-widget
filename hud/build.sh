@@ -23,6 +23,13 @@ OVERVIEW_SOURCES=(
 )
 HUD_SOURCES=(Sources/HUDPanel.swift "${OVERVIEW_SOURCES[@]}" Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/CapsuleRings.swift Sources/CapsuleHover.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
 
+export_registry() {
+    local daemon="../ai-quota-daemon"
+    [[ -d "$daemon" ]] || daemon="../daemon"
+    mkdir -p "$1"
+    "${PYTHON_BIN:-python3}" -B "$daemon/export_registry.py" > "$1/provider-registry.json"
+}
+
 run_tests() (
     local test_home
     test_home="$(mktemp -d "${TMPDIR:-/tmp}/aiquota-tests.XXXXXXXX")"
@@ -30,6 +37,7 @@ run_tests() (
     export HOME="$test_home" CFFIXED_USER_HOME="$test_home"
     export AI_QUOTA_HOME="$test_home/.config/ai-quota-hud" AI_QUOTA_CONFIG_DIR="$test_home/.config/ai-quota-hud"
 
+    export_registry "$BUILD_DIR"
     echo "== building parser tests =="
     mkdir -p "$BUILD_DIR"
     swiftc -O -target "$TARGET_TRIPLE" \
@@ -210,6 +218,7 @@ build_app() {
     rm -rf "$APP_DIR"
     mkdir -p "$APP_DIR/Contents/MacOS"
     cp "$BUILD_DIR/$APP_NAME" "$APP_DIR/Contents/MacOS/$APP_NAME"
+    export_registry "$APP_DIR/Contents/Resources"
     cp Info.plist "$APP_DIR/Contents/Info.plist"
 
     local sign_id

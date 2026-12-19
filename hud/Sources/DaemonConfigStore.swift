@@ -1,22 +1,8 @@
 import Foundation
+import CoreFoundation
 import Darwin
 
 enum DaemonProvider {
-    static let aliases: [String: String] = [
-        "codex": "codex",
-        "antigravity": "antigravity",
-        "agy": "antigravity",
-        "agy-gemini": "antigravity",
-        "agy-claude": "antigravity",
-        "kimi": "kimi",
-        "kimi-code": "kimi",
-        "alibabatokenplan": "alibabatokenplan",
-        "bailian": "alibabatokenplan",
-        "minimax": "minimax",
-        "workbuddy": "workbuddy",
-        "codebuddy": "workbuddy"
-    ]
-
     static func isValidID(_ raw: String) -> Bool {
         let chars = Array(raw)
         guard !chars.isEmpty, chars.count <= 48 else { return false }
@@ -28,10 +14,9 @@ enum DaemonProvider {
         }
     }
 
-    static func canonical(_ raw: String) -> String? {
+    static func canonical(_ raw: String, registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) -> String? {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let aliased = aliases[cleaned] { return aliased }
-        return isValidID(cleaned) ? cleaned : nil
+        return isValidID(cleaned) ? DaemonProviderMeta.canonical(cleaned, in: registry) : nil
     }
 }
 
@@ -124,7 +109,7 @@ struct DaemonSettings: Equatable {
 
         var normalizedTimeouts: [String: Double] = [:]
         for (rawKey, timeout) in result.timeouts {
-            guard let key = DaemonProvider.canonical(rawKey) else {
+            guard let key = DaemonProvider.canonical(rawKey, registry: active) else {
                 throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
             }
             let label = names[key] ?? key.capitalized
@@ -136,7 +121,7 @@ struct DaemonSettings: Equatable {
 
         var normalizedRetries: [String: Int] = [:]
         for (rawKey, retry) in result.retries {
-            guard let key = DaemonProvider.canonical(rawKey) else {
+            guard let key = DaemonProvider.canonical(rawKey, registry: active) else {
                 throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
             }
             let label = names[key] ?? key.capitalized
@@ -148,7 +133,7 @@ struct DaemonSettings: Equatable {
 
         var normalizedLanes: [String: String] = [:]
         for (rawKey, rawLane) in result.providerLanes {
-            guard let key = DaemonProvider.canonical(rawKey) else {
+            guard let key = DaemonProvider.canonical(rawKey, registry: active) else {
                 throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
             }
             let lane = rawLane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -328,7 +313,7 @@ final class DaemonConfigStore {
         }
         if let raw = document["provider_timeouts"] as? [String: Any] {
             for (key, value) in raw {
-                guard let provider = DaemonProvider.canonical(key),
+                guard let provider = DaemonProvider.canonical(key, registry: registry),
                       let seconds = number(value),
                       DaemonSettings.timeoutRange.contains(seconds) else { continue }
                 settings.timeouts[provider] = seconds
@@ -336,15 +321,15 @@ final class DaemonConfigStore {
         }
         if let raw = document["provider_retries"] as? [String: Any] {
             for (key, value) in raw {
-                guard let provider = DaemonProvider.canonical(key),
+                guard let provider = DaemonProvider.canonical(key, registry: registry),
                       let count = number(value), count == count.rounded(),
-                      DaemonSettings.retryRange.contains(Int(count)) else { continue }
+                      (0...3).contains(count) else { continue }
                 settings.retries[provider] = Int(count)
             }
         }
         if let raw = document["provider_lanes"] as? [String: Any] {
             for (key, value) in raw {
-                guard let provider = DaemonProvider.canonical(key),
+                guard let provider = DaemonProvider.canonical(key, registry: registry),
                       let rawLane = value as? String else { continue }
                 let lane = rawLane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard DaemonSettings.validLanes.contains(lane) else { continue }
@@ -355,7 +340,7 @@ final class DaemonConfigStore {
     }
 
     private static func number(_ raw: Any?) -> Double? {
-        guard let value = raw as? NSNumber, !(raw is Bool) else { return nil }
+        guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
         let number = value.doubleValue
         return number.isFinite ? number : nil
     }

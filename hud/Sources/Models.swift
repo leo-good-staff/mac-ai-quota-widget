@@ -17,6 +17,8 @@ struct GaugeDatum: Equatable {
     let remaining: Double?    // 0...100, nil = unknown
     let resetText: String?    // reset time shown under the ring
     let resetStyle: ResetStyle
+    var periodID: String? = nil
+    var resetAt: Date? = nil  // Preserve the instant independently of the overview's compact label.
 }
 
 struct ChannelQuota: Equatable {
@@ -29,6 +31,7 @@ struct ChannelQuota: Equatable {
     fileprivate(set) var isDegradedAntigravity = false
     fileprivate(set) var antigravityUpdatedAt: Date? = nil
 
+    var defaultIcon: String? = nil
     var alert: ChannelAlert? = nil
     var minRemaining: Double? { gauges.compactMap(\.remaining).min() }
     var needsAntigravityBackup: Bool {
@@ -40,7 +43,8 @@ struct ChannelQuota: Equatable {
               let pct = fallbackPct, (0...100).contains(pct),
               let week = gauges.first, isDegradedAntigravity || week.remaining == nil else { return self }
         var updated = gauges
-        updated[0] = GaugeDatum(period: "周", remaining: pct, resetText: week.resetText, resetStyle: week.resetStyle)
+        updated[0] = GaugeDatum(period: "周", remaining: pct, resetText: week.resetText,
+                                resetStyle: week.resetStyle, periodID: week.periodID, resetAt: week.resetAt)
         return ChannelQuota(id: id, name: name, gauges: updated, subText: subText,
                             detailTooltip: detailTooltip, isStale: isStale,
                             isDegradedAntigravity: isDegradedAntigravity, antigravityUpdatedAt: antigravityUpdatedAt)
@@ -60,7 +64,7 @@ struct ChannelQuota: Equatable {
                 return g
             }
             return GaugeDatum(period: g.period, remaining: g.remaining,
-                              resetText: mmdd, resetStyle: .normal)
+                              resetText: mmdd, resetStyle: .normal, periodID: g.periodID, resetAt: valid)
         }
         return ChannelQuota(id: id, name: name, gauges: updated,
                             subText: subText, detailTooltip: detailTooltip, isStale: isStale)
@@ -76,53 +80,105 @@ struct DaemonProviderMeta: Equatable, Identifiable {
     let defaultRetries: Int
     let detected: Bool
 
-    static let builtInDefaults: [DaemonProviderMeta] = [
-        DaemonProviderMeta(id: "codex", displayName: "Codex", channelIDs: ["codex"],
-                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
-        DaemonProviderMeta(id: "antigravity", displayName: "Antigravity", channelIDs: ["agy-gemini", "agy-claude"],
-                           defaultLane: "slow", defaultTimeout: 45, defaultRetries: 1, detected: false),
-        DaemonProviderMeta(id: "kimi", displayName: "Kimi", channelIDs: ["kimi"],
-                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
-        DaemonProviderMeta(id: "alibabatokenplan", displayName: "百炼", channelIDs: ["alibabatokenplan"],
-                           defaultLane: "fast", defaultTimeout: 30, defaultRetries: 0, detected: false),
-        DaemonProviderMeta(id: "minimax", displayName: "MiniMax", channelIDs: ["minimax"],
-                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
-        DaemonProviderMeta(id: "workbuddy", displayName: "WorkBuddy", channelIDs: ["workbuddy"],
-                           defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: false),
-    ]
+    struct Period: Equatable {
+        let id: String
+        let label: String
+    }
+    struct Channel: Equatable {
+        let id: String
+        let name: String
+        let periods: [Period]
+        let icon: String
+    }
+    var aliases: [String] = []
+    var channels: [Channel] = []
 
-    static func parseList(from root: [String: Any]) -> [DaemonProviderMeta] {
-        guard let rawList = root["provider_registry"] as? [[String: Any]] else { return [] }
-        var seen = Set<String>()
-        var result: [DaemonProviderMeta] = []
-        for item in rawList {
-            guard let rawID = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !rawID.isEmpty,
-                  seen.insert(rawID).inserted else { continue }
-            let rawName = (item["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let displayName = (rawName?.isEmpty == false) ? rawName! : rawID.capitalized
-            let rawChannels = (item["channel_ids"] as? [String])?.filter { !$0.isEmpty }
-            let channelIDs = (rawChannels?.isEmpty == false) ? rawChannels! : [rawID]
-            let rawLane = (item["default_lane"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let defaultLane = (rawLane == "slow") ? "slow" : "fast"
-            let rawTimeout = ParserUtil.num(item["default_timeout"]) ?? 15
-            let defaultTimeout = (rawTimeout.isFinite && (5...180).contains(rawTimeout)) ? rawTimeout : 15
-            let rawRetries = ParserUtil.num(item["default_retries"]).map { Int($0.rounded()) } ?? 0
-            let defaultRetries = (0...3).contains(rawRetries) ? rawRetries : 0
-            let detected: Bool
-            if let detNum = item["detected"] as? NSNumber, CFGetTypeID(detNum) == CFBooleanGetTypeID() {
-                detected = detNum.boolValue
-            } else {
-                detected = false
+    // Build-time projection of the installed providers for old or missing snapshots.
+    static let builtInDefaults: [Self] = {
+        guard let url = Bundle.main.url(forResource: "provider-registry", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return parseList(from: root, defaults: [])
+    }()
+
+    static func number(_ any: Any?) -> Double? {
+        guard let value = any as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.doubleValue.isFinite else { return nil }
+        return value.doubleValue
+    }
+
+    static func text(_ any: Any?, limit: Int = 48) -> String? {
+        guard let s = any as? String, (1...limit).contains(s.unicodeScalars.count),
+              s.trimmingCharacters(in: .whitespacesAndNewlines) == s,
+              s.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
+        return s
+    }
+
+    static func key(_ any: Any?) -> String? {
+        guard let s = any as? String, s.utf8.count <= 48,
+              s.range(of: #"\A[a-z0-9][a-z0-9_-]*\z"#, options: .regularExpression) != nil else { return nil }
+        return s
+    }
+
+    static func canonical(_ key: String, in providers: [Self]) -> String {
+        if providers.contains(where: { $0.id == key }) { return key }
+        if let channel = providers.first(where: { $0.channelIDs.contains(key) }) { return channel.id }
+        let matches = providers.filter { $0.aliases.contains(key) }
+        return matches.count == 1 ? matches[0].id : key
+    }
+
+    private static func channel(_ row: [String: Any]) -> Channel? {
+        guard let id = key(row["id"]), let name = text(row["name"]),
+              let raw = row["periods"] as? [[String: Any]], (1...8).contains(raw.count) else { return nil }
+        var periods: [Period] = []
+        for period in raw {
+            guard let key = key(period["id"]), let label = text(period["label"], limit: 6),
+                  label.unicodeScalars.allSatisfy(CharacterSet.alphanumerics.contains),
+                  !periods.contains(where: { $0.id == key || $0.label == label }) else { return nil }
+            periods.append(Period(id: key, label: label))
+        }
+        let icon = row["icon"] as? String ?? ""
+        return Channel(id: id, name: name, periods: periods, icon: icon.utf8.count <= 4096 ? icon : "")
+    }
+
+    static func parseList(from root: [String: Any], defaults: [Self] = builtInDefaults) -> [Self] {
+        guard let list = root["provider_registry"] as? [Any] else { return [] }
+        var result: [Self] = []
+        var owners: [String: String] = [:]
+        for p in defaults {
+            for key in [p.id] + p.channelIDs + p.aliases { owners[key] = p.id }
+        }
+        for case let row as [String: Any] in list {
+            guard let id = key(row["id"]), owners[id] == nil || owners[id] == id,
+                  !result.contains(where: { $0.id == id }) else { continue }
+            let fallback = defaults.first { $0.id == id }
+            let rawIDs = row["channel_ids"] as? [String] ?? fallback?.channelIDs ?? [id]
+            var ids: [String] = []
+            for cid in rawIDs.prefix(16) {
+                guard key(cid.lowercased()) != nil, !ids.contains(cid),
+                      owners[cid.lowercased()] == nil || owners[cid.lowercased()] == id else { continue }
+                ids.append(cid)
             }
-            result.append(DaemonProviderMeta(
-                id: rawID,
-                displayName: displayName,
-                channelIDs: channelIDs,
-                defaultLane: defaultLane,
-                defaultTimeout: defaultTimeout,
-                defaultRetries: defaultRetries,
-                detected: detected
+            guard !ids.isEmpty else { continue }
+            for cid in ids + [id] { owners[cid.lowercased()] = id }
+            var channels: [Channel] = []
+            for case let detail as [String: Any] in row["channels"] as? [Any] ?? [] {
+                if let ch = channel(detail), ids.contains(ch.id), !channels.contains(where: { $0.id == ch.id }) {
+                    channels.append(ch)
+                }
+            }
+            let timeout = number(row["default_timeout"]) ?? 15
+            let retries = number(row["default_retries"]) ?? 0
+            let det = row["detected"] as? NSNumber
+            let aliases = row["aliases"] as? [String] ?? fallback?.aliases ?? []
+            result.append(Self(
+                id: id, displayName: text(row["display_name"]) ?? fallback?.displayName ?? id.capitalized,
+                channelIDs: ids, defaultLane: row["default_lane"] as? String == "slow" ? "slow" : "fast",
+                defaultTimeout: (5...180).contains(timeout) ? timeout : 15,
+                defaultRetries: (0...3).contains(retries) && retries.rounded() == retries ? Int(retries) : 0,
+                detected: det.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false,
+                aliases: aliases.prefix(16).compactMap(key).filter { owners[$0] == nil || owners[$0] == id },
+                channels: channels
             ))
         }
         return result
@@ -603,17 +659,33 @@ enum ParserUtil {
     /// Drops placeholder reset times: anything before 2000-01-01 is not a real
     /// reset (e.g. Antigravity reports 1970-01-01T00:00:00Z while the 5h window is full).
     static func validResetDate(_ date: Date?) -> Date? {
-        guard let date, date.timeIntervalSince1970 >= 946_684_800 else { return nil }
+        guard let date, date.timeIntervalSince1970.isFinite, date.timeIntervalSince1970 >= 946_684_800 else { return nil }
         return date
+    }
+
+    // ISO8601DateFormatter alone accepts trailing garbage and rolls February 30 into March.
+    private static func resetParser(_ format: String) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = format
+        return f
+    }
+    private static let wholeSeconds = resetParser("yyyy-MM-dd'T'HH:mm:ssXXXXX")
+    private static let fractionalSeconds = resetParser("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX")
+
+    static func parseReset(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        let parser = text.contains(".") ? fractionalSeconds : wholeSeconds
+        return validResetDate(parser.date(from: text))
     }
 
     /// Reset line under a ring.
     /// - Hourly windows (period ends in "h"): HH:mm when the reset is within 24h, else MM-dd;
     ///   without a valid time, a full window reads 满额 and anything else reads "—".
     /// - Weekly / monthly windows: MM-dd when the reset time is known, else "—".
-    static func resetLabel(period: String, date: Date?, remaining: Double?, now: Date = Date())
-        -> (text: String, style: ResetStyle) {
-        let hourly = period.hasSuffix("h")
+    static func resetLabel(period: String, date: Date?, remaining: Double?, now: Date = Date(),
+                           periodID: String? = nil) -> (text: String, style: ResetStyle) {
+        let hourly = periodID.map { $0 == "5h" } ?? period.hasSuffix("h")
         guard let date = validResetDate(date) else {
             if hourly, let remaining, remaining >= 99.95 { return ("满额", .muted) }
             return ("—", .muted)
@@ -676,9 +748,8 @@ enum WidgetSnapshotParser {
         // Reset time: the row's own window wins, then the provider window.
         func gauge(_ period: String, row r: [String: Any]?, fallbackWin win: [String: Any]?,
                    fixedPeriod: Bool = false) -> GaugeDatum {
-            let rowReset = (r?["window"] as? [String: Any]).flatMap { ParserUtil.parseISO($0["resetsAt"]) }
-            let reset = ParserUtil.validResetDate(rowReset)
-                ?? ParserUtil.validResetDate(ParserUtil.parseISO(win?["resetsAt"]))
+            let reset = ParserUtil.parseReset((r?["window"] as? [String: Any])?["resetsAt"])
+                ?? ParserUtil.parseReset(win?["resetsAt"])
             if let p = ParserUtil.num(r?["percentLeft"]) {
                 let remaining = max(0, min(100, p))
                 return makeGauge(period: period, remaining: remaining, reset: reset, now: now)
@@ -689,7 +760,7 @@ enum WidgetSnapshotParser {
         func makeGauge(period: String, remaining: Double?, reset: Date?, now: Date) -> GaugeDatum {
             let label = ParserUtil.resetLabel(period: period, date: reset, remaining: remaining, now: now)
             return GaugeDatum(period: period, remaining: remaining,
-                              resetText: label.text, resetStyle: label.style)
+                              resetText: label.text, resetStyle: label.style, resetAt: reset)
         }
         func sortedGauges(_ gs: [GaugeDatum]) -> [GaugeDatum] {
             func rank(_ period: String) -> Int {
@@ -771,7 +842,7 @@ enum WidgetSnapshotParser {
         // 7. WorkBuddy — credit pack
         let wb = byProvider["workbuddy"]
         let wbWin = wb.flatMap { window($0, "primary") }
-        let wbResetsAt = ParserUtil.validResetDate(ParserUtil.parseISO(wbWin?["resetsAt"]))
+        let wbResetsAt = ParserUtil.parseReset(wbWin?["resetsAt"])
         let credits = creditParts(wbWin?["resetDescription"] as? String)
         channels.append(ChannelQuota(
             id: "workbuddy", name: "WorkBuddy",
@@ -877,13 +948,8 @@ struct RefreshStreamEvent: Equatable {
 }
 
 enum RefreshStreamParser {
-    /// refresh-now 并发刷新的 6 家快照 provider（与 bridge 侧顺序一致）。
-    static let allProviders: [String] = [
-        "codex", "alibabatokenplan", "antigravity", "minimax", "kimi", "workbuddy",
-    ]
-
-    /// HUD 全部 7 张卡片的 channel id（刷新开始时的 pending 初值）。
-    static let allChannelIDs: [String] = allProviders.flatMap { channelIDs(forProvider: $0) }
+    static let allProviders = DaemonProviderMeta.builtInDefaults.map(\.id)
+    static let allChannelIDs = DaemonProviderMeta.builtInDefaults.flatMap(\.channelIDs)
 
     /// 解析单行 NDJSON；非 JSON、缺 event 字段一律返回 nil（调用方直接忽略）。
     static func parse(line: String) -> RefreshStreamEvent? {
@@ -903,19 +969,15 @@ enum RefreshStreamParser {
             pending: root["pending"] as? [String] ?? providers)
     }
 
-    /// 快照 provider -> HUD 卡片 channel id；antigravity 对应两张 agy 卡，其余 1 对 1。
-    static func channelIDs(forProvider provider: String) -> [String] {
-        switch provider {
-        case "bailian": return ["alibabatokenplan"]
-        case "antigravity": return ["agy-gemini", "agy-claude"]
-        case "codex", "alibabatokenplan", "minimax", "kimi", "workbuddy": return [provider]
-        default: return []
-        }
+    static func channelIDs(forProvider provider: String,
+                           registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) -> [String] {
+        let key = DaemonProviderMeta.canonical(provider, in: registry)
+        return registry.first { $0.id == key }?.channelIDs ?? []
     }
 
-    /// 事件里的 pending provider 列表 -> 仍在等待刷新的 HUD channel id 集合。
-    static func pendingChannelIDs(fromProviders pending: [String]) -> Set<String> {
-        Set(pending.flatMap { channelIDs(forProvider: $0) })
+    static func pendingChannelIDs(fromProviders pending: [String],
+                                  registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults) -> Set<String> {
+        Set(pending.flatMap { channelIDs(forProvider: $0, registry: registry) })
     }
 
     /// 顶栏进度文字：「刷新 3/6…」；total 未知时「刷新中…」。
@@ -1016,7 +1078,7 @@ enum AOSnapshotParser {
         }
 
         let providerResets = root["provider_resets"] as? [String: Any]
-        let kimiMonthlyResetAt = ParserUtil.validResetDate(ParserUtil.parseISO(providerResets?["kimi_monthly"]))
+        let kimiMonthlyResetAt = ParserUtil.parseReset(providerResets?["kimi_monthly"])
 
         return AOSnapshot(
             nextModel: nextModel,
@@ -1204,28 +1266,61 @@ enum MenuBarAnchorLayout {
 
 enum QuotaSnapshotV2Parser {
     static func parse(_ root: [String: Any], now: Date = Date()) -> WidgetSnapshot {
-        let channels = (root["channels"] as? [[String: Any]] ?? []).compactMap { row -> ChannelQuota? in
-            guard let detected = row["detected"] as? NSNumber,
+        typealias Meta = DaemonProviderMeta
+        let registry = Meta.parseList(from: root)
+        var seen = Set<String>()
+        let channels = (root["channels"] as? [Any] ?? []).compactMap { item -> ChannelQuota? in
+            guard let row = item as? [String: Any], let detected = row["detected"] as? NSNumber,
                   CFGetTypeID(detected) == CFBooleanGetTypeID(), detected.boolValue,
-                  let id = row["id"] as? String else { return nil }
-            let gauges = (row["gauges"] as? [[String: Any]] ?? []).compactMap { g -> GaugeDatum? in
-                guard let period = g["period"] as? String, ["月", "周", "日", "5h"].contains(period),
-                      let pct = ParserUtil.num(g["remaining_pct"]), (0...100).contains(pct) else { return nil }
-                let reset = ParserUtil.resetLabel(period: period, date: ParserUtil.parseISO(g["resets_at"]),
-                                                  remaining: pct, now: now)
-                return GaugeDatum(period: period, remaining: pct, resetText: reset.text, resetStyle: reset.style)
+                  let id = row["id"] as? String, Meta.key(id.lowercased()) != nil else { return nil }
+            let owner = registry.first { $0.channelIDs.contains(id) }
+            let fallback = Meta.builtInDefaults.first { $0.channelIDs.contains(id) }
+            if let provider = row["provider"] {
+                guard let pid = Meta.key(provider) else { return nil }
+                if let expected = owner ?? fallback, pid != expected.id && !expected.aliases.contains(pid) { return nil }
+                if owner == nil && registry.contains(where: { $0.id == pid && !$0.channels.isEmpty }) { return nil }
             }
+            guard seen.insert(id).inserted else { return nil }
+            let spec = owner?.channels.first { $0.id == id }
+            var values: [String: GaugeDatum] = [:]
+            var order: [String] = []
+            for case let g as [String: Any] in row["gauges"] as? [Any] ?? [] {
+                guard let label = Meta.text(g["period"], limit: 6),
+                      let pct = Meta.number(g["remaining_pct"]), (0...100).contains(pct) else { continue }
+                if let raw = g["window_minutes"], !(raw is NSNull) {
+                    guard let m = Meta.number(raw), (1...5256000).contains(m), m.rounded() == m else { continue }
+                }
+                let pid: String
+                if let spec {
+                    guard let p = spec.periods.first(where: { $0.label == label }),
+                          g["period_id"] == nil || g["period_id"] as? String == p.id else { continue }
+                    pid = p.id
+                } else {
+                    // Original v2 wire labels, only when declarations are absent.
+                    guard let old = ["月": "month", "周": "week", "日": "day", "5h": "5h"][label],
+                          g["period_id"] == nil || g["period_id"] as? String == old else { continue }
+                    pid = old
+                }
+                guard values[pid] == nil else { continue }
+                let date = ParserUtil.parseReset(Meta.text(g["resets_at"], limit: 64))
+                let reset = ParserUtil.resetLabel(period: label, date: date, remaining: pct, now: now, periodID: pid)
+                values[pid] = GaugeDatum(period: label, remaining: pct, resetText: reset.text,
+                                         resetStyle: reset.style, periodID: pid, resetAt: date)
+                order.append(pid)
+            }
+            let gauges = (spec?.periods.map(\.id) ?? order).compactMap { values[$0] }
             var credits: ProviderCredits?
             if let raw = row["credits"] as? [String: Any],
-               let left = ParserUtil.num(raw["remaining"]), left >= 0, left < Double(Int.max),
-               let total = ParserUtil.num(raw["total"]), total > 0, total < Double(Int.max) {
+               let left = DaemonProviderMeta.number(raw["remaining"]), left >= 0, left < Double(Int.max),
+               let total = DaemonProviderMeta.number(raw["total"]), total > 0, total < Double(Int.max) {
                 credits = ProviderCredits(remaining: left, total: total)
             }
             let status = row["status"] as? String
             let error = row["error_code"] as? String
-            var card = ChannelQuota(id: id, name: row["name"] as? String ?? id, gauges: gauges,
+            var card = ChannelQuota(id: id, name: spec?.name ?? Meta.text(row["name"]) ?? id, gauges: gauges,
                                     subText: credits?.compactText, detailTooltip: credits?.tooltipText,
                                     isStale: status == "stale")
+            card.defaultIcon = spec?.icon
             if status == "auth_required" || error == "auth_required" {
                 card.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
             } else if status == "timeout" || error == "timeout" {
@@ -1236,7 +1331,6 @@ enum QuotaSnapshotV2Parser {
             return card
         }
         let auto = root["auto_refresh"] as? [String: Any]
-        let registry = DaemonProviderMeta.parseList(from: root)
         return WidgetSnapshot(generatedAt: ParserUtil.parseISO(root["generated_at"]), channels: channels,
                               autoRefreshEnabled: auto?["enabled"] as? Bool ?? true,
                               providerRegistry: registry)

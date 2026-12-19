@@ -11,7 +11,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from ..base import ChannelResult, ProviderPlugin
+from ..base import MONTH, WEEK, DAY, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import (
     codex_auth_path,
     find_ao_api_base,
@@ -30,6 +30,8 @@ def _classify_window(limit_window_seconds: Any, default_period: str, default_min
             minutes = max(1, int(round(secs / 60.0)))
             if secs <= 21600:
                 return "5h", minutes
+            if secs == 86400:
+                return "日", minutes
             if secs <= 86400 * 10:
                 return "周", minutes
             return "月", minutes
@@ -183,7 +185,29 @@ def _fetch_ao_fallback(base_url: str, timeout: float) -> tuple[list[GaugeWindow]
 
 class CodexProvider(ProviderPlugin):
     provider_id = "codex"
-    channel_ids = ("codex",)
+    order = 10
+    channels = (
+        Channel("codex", "Codex", (MONTH, WEEK, DAY, FIVE_HOURS),
+                "M 4.201 3.687;C 4.81 1.402 7.466 0.854 9.328 2.45;C 9.507 2.603 9.748 2.66 9.976 2.603;"
+                "C 12.245 2.036 13.964 3.755 13.397 6.024;C 13.34 6.252 13.397 6.493 13.55 6.672;"
+                "C 15.146 8.534 14.598 11.19 12.313 11.799;C 12.062 11.866 11.866 12.062 11.799 12.313;"
+                "C 11.19 14.598 8.534 15.146 6.672 13.55;C 6.493 13.397 6.252 13.34 6.024 13.397;"
+                "C 3.755 13.964 2.036 12.245 2.603 9.976;C 2.66 9.748 2.603 9.507 2.45 9.328;"
+                "C 0.854 7.466 1.402 4.81 3.687 4.201;C 3.938 4.134 4.134 3.938 4.201 3.687;Z;"
+                "M 2.799 3.313;L 3.313 2.799;C -0.083 3.705 -0.897 7.651 1.35 10.272;L 1.197 9.624;"
+                "C 0.364 12.955 3.045 15.636 6.376 14.803;L 5.728 14.65;"
+                "C 8.349 16.897 12.295 16.083 13.201 12.687;L 12.687 13.201;"
+                "C 16.083 12.295 16.897 8.349 14.65 5.728;L 14.803 6.376;"
+                "C 15.636 3.045 12.955 0.364 9.624 1.197;L 10.272 1.35;"
+                "C 7.651 -0.897 3.705 -0.083 2.799 3.313;Z;M 4.506 6.416;L 5.906 8.416;L 5.906 7.584;"
+                "L 4.506 9.584;C 4.276 9.912 4.356 10.364 4.684 10.594;"
+                "C 5.012 10.824 5.464 10.744 5.694 10.416;L 7.094 8.416;"
+                "C 7.269 8.166 7.269 7.834 7.094 7.584;L 5.694 5.584;"
+                "C 5.464 5.256 5.012 5.176 4.684 5.406;C 4.356 5.636 4.276 6.088 4.506 6.416;Z;"
+                "M 8.6 10.725;L 11 10.725;C 11.4 10.725 11.725 10.4 11.725 10;"
+                "C 11.725 9.6 11.4 9.275 11 9.275;L 8.6 9.275;C 8.2 9.275 7.875 9.6 7.875 10;"
+                "C 7.875 10.4 8.2 10.725 8.6 10.725;Z"),
+    )
     display_name = "Codex"
     slow = False
     default_timeout = 15.0

@@ -2,7 +2,7 @@
 
 # AIQuotaHUD · mac-ai-quota-widget
 
-**在 macOS 菜单栏查看 AI 余量。展开查看重置时间，折叠查看各渠道的最低余量。**
+**在 macOS 菜单栏查看 AI 余量。折叠后也能看最低余量和重置时间，一键刷新全部渠道。**
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
@@ -20,7 +20,7 @@
   <img src="docs/assets/hero-showcase.png" width="600" alt="三列首页展示七张渠道卡的剩余百分比、重置时间和积分">
 </picture>
 
-<sub>截图均为中文界面，使用模拟数据。6 个服务可显示 7 张卡，Antigravity 的 Gemini 与 Claude 分开显示。</sub>
+<sub>截图均为中文界面，使用模拟数据。6 个内置服务可显示 7 张卡，Antigravity 的 Gemini 与 Claude 分开显示。</sub>
 
 </div>
 
@@ -39,8 +39,10 @@ cd mac-ai-quota-widget
 默认安装采集服务 `ai-quota-daemon`、原生浮窗 `/Applications/AIQuotaHUD.app` 和终端仪表盘 `ai-quota-tui`。采集服务与浮窗通过用户级 LaunchAgent 在登录时启动。
 
 1. **单击菜单栏图标**即可显示或隐藏浮窗。先登录常用服务，再点浮窗的刷新按钮。未配置的渠道自动隐藏，WorkBuddy 可从右键菜单连接。
-2. 点右上角的 **上箭头** 折叠成胶囊。将指针停在任一圆环上看明细，点下箭头展开。
+2. 点右上角的 **上箭头** 折叠成胶囊。悬停圆环看明细，点右侧刷新按钮直接更新，点下箭头展开。
 3. 点 **编辑布局** 整理首页。终端用户可运行 `ai-quota-tui --once` 查看同一份本地快照。
+
+**从旧版升级**时，请在同一份新版源码中重新运行 `./install.sh`，一起更新采集服务、浮窗和终端。使用 MCP 的用户请加 `--with-mcp`。重新打开终端面板并重启已连接的 MCP 进程，再刷新一次，让各端读到新的渠道声明。
 
 <details>
 <summary>安装选项与卸载</summary>
@@ -71,15 +73,17 @@ cd mac-ai-quota-widget
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quota-hover-dark.png">
-  <img src="docs/assets/quota-hover.png" width="480" alt="七环胶囊与 Kimi 悬停明细，5h 剩余 24%，低于周 54% 和月 68%">
+  <img src="docs/assets/quota-hover.png" width="480" alt="七环胶囊右侧有刷新按钮。Kimi 的 5h 余量为 24%，悬停可见 12-19 11:55 重置">
 </picture>
 </p>
 
-**Kimi 为什么显示 `5h 24%`？** 图中月余量为 68%，周余量为 54%，5 小时余量为 24%。每个环取该渠道所有有效周期中最低的剩余百分比。悬停可查看渠道名、各周期余量及可用的重置时间或积分。
+**Kimi 为什么显示 `5h 24%` 和 `11:55`？** 图中月余量为 68%，周余量为 54%，5 小时余量为 24%。圆环取最低的有效百分比，下面显示**同一周期**的本地重置时间（`HH:mm`）。余量相同时取声明顺序靠前的周期。
 
-- **周期标签**。内置采集仅提供月（紫）、周（蓝）和 `5h`（玫红，5 小时），不采集日额度。浮窗仅在快照明确提供 `日` 时兼容显示青色日标签。
+- **悬停看明细**。浮卡列出各周期的余量、重置时间（`MM-dd HH:mm`）和可用积分。图中 5 小时额度在 `12-19 11:55` 重置。时间缺失或无效就省略，不借用其他周期的时间。
+- **原地刷新**。点小窗右侧的刷新按钮即可刷新全部渠道，不会展开。刷新中按钮旋转，重复点击不会再发起请求。暂停自动刷新时也能手动刷新，之后仍保持暂停。
+- **周期标签**。月为紫色，周为蓝色，日为青色，`5h`（5 小时）为玫红色。插件可声明其他周期。展开后，单张卡超过三个仪表时可以横向滚动。
 - **环的颜色**表示余量。至少 50% 为绿，20% 至不足 50% 为橙，大于 0% 且不足 20% 为红。用尽时显示灰色空环和 `0%`，没有有效读数时显示虚线环和 `—`。极小的正值显示为 `<0.1%`。
-- **最多七个位置**，按已保存的首页顺序排列。超过七个渠道时保留前六环，末位的 `+N` 汇总其余渠道，悬停可看名单和余量。
+- **最多七个位置**，按已保存的首页顺序排列。超过七个渠道时保留前六环，末位的 `+N` 汇总其余渠道。悬停 `+N` 可逐个查看最低余量及对应的重置时间。
 
 ## 布局与图标
 
@@ -91,7 +95,7 @@ cd mac-ai-quota-widget
 </picture>
 </p>
 
-右键菜单栏图标，进入 **采集设置 → 渠道设置**。点对应图标选择本机 PNG 或 JPEG（不超过 5 MiB，长边不超过 4096 像素），胶囊图标立即更新。Gemini 和 Claude 可分别换图，点旁边的恢复按钮只还原该渠道。调整采集参数后另点 **保存采集设置**。
+右键菜单栏图标，进入 **采集设置 → 渠道设置**。点对应图标选择本机 PNG 或 JPEG（不超过 5 MiB，长边不超过 4096 像素），为该渠道覆盖插件默认图标。Gemini 和 Claude 可分别换图，点恢复按钮只还原该渠道的默认图标。调整采集参数后另点 **保存采集设置**。
 
 <details>
 <summary>查看渠道设置中的独立图标入口</summary>
@@ -104,13 +108,13 @@ cd mac-ai-quota-widget
 
 ## 支持渠道一览
 
-`ai-quota-daemon` 按本机已有登录状态或命令行工具探测渠道。下表列出可能的周期，实际以服务返回为准。
+`ai-quota-daemon` 按本机已有登录状态或命令行工具探测渠道。下表列出六个内置采集插件，实际显示的周期以服务返回为准。
 
 | 渠道 | 自动探测来源 | 展示周期与余额信息 |
 |---|---|---|
-| **Codex** | `~/.codex/auth.json` | 5h / 周剩余百分比与重置时间 |
+| **Codex** | `~/.codex/auth.json` | 通常为 5h / 周，也可识别日或月周期 |
 | **Antigravity (Gemini / Claude)** | `agy` CLI（`$AGY_BIN` / `PATH` / `~/.local/bin/agy`） | Gemini & Claude 双卡 5h / 周额度 |
-| **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 月 / 周 / 5h 三周期额度与重置时间 |
+| **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 月 / 周 / 日 / 5h 余量与重置时间 |
 | **阿里云百炼 (Token Plan)** | `bl` CLI（`$BL_BIN` / `PATH` / `~/.local/bin/bl`） | 月 / 周 / 5h 余量与积分余额（视返回字段而定） |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | 周 / 5h 双周期额度与重置时间 |
 | **WorkBuddy** | 右键「连接 WorkBuddy」或工具箱内「WorkBuddy 账号连接」 | 月周期积分余量（剩余/总额）与重置日 |
@@ -174,13 +178,14 @@ SwiftUI 浮窗、Rich 终端面板和 MCP 服务共用本地快照。采集服�
 
 ```mermaid
 flowchart TB
-    subgraph Providers["6 个服务插件（自动探测 · 未配置隐藏）"]
+    subgraph Providers["采集插件（自动探测 · 未配置隐藏）"]
         P1["Codex"]
         P2["Antigravity<br/>(Gemini / Claude)"]
         P3["Kimi"]
         P4["阿里云百炼"]
         P5["MiniMax"]
         P6["WorkBuddy"]
+        P7["自定义插件（可选）"]
     end
 
     Daemon["ai-quota-daemon<br/>并发调度 · 防抖防降级 · 锁屏暂停"]
@@ -201,6 +206,12 @@ flowchart TB
     Bridge -. "可选 /v1/snapshot" .-> HUD
     Bridge -. "可选 /v1/snapshot" .-> TUI
 ```
+
+### 添加采集插件
+
+在 [providers](daemon/ai_quota_daemon/providers/) 包内新增一个经过审查的 Python 文件，就能接入自定义服务。采集服务启动时自动发现同级模块。插件以采集服务的权限运行，只安装可信代码。
+
+一个插件可提供多个渠道，分别声明名称、有序周期和默认图标。采集服务将声明写入快照的 `provider_registry`，浮窗和终端据此展示，MCP 也能识别自定义周期。各端升级后，再添加插件只需安装模块、重启采集服务并刷新，无需重编浮窗。详见[贡献指南](CONTRIBUTING.md)和[双渠道示例](daemon/tests/fixtures/orbit.py)。
 
 ### 生态与扩展文档
 
@@ -232,7 +243,7 @@ flowchart TB
 
 ## 采集热配置（`~/.config/ai-quota-hud/daemon-config.json`）
 
-采集周期、渠道快/慢通道归属（`provider_lanes`）与渠道超时集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**改完立即生效，无需重启 LaunchAgent**。
+采集周期、渠道快/慢通道归属（`provider_lanes`）与渠道超时集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**修改采集参数无需重启 LaunchAgent**。
 
 ```bash
 ai-quota-daemon config get                                   # 合并后的有效配置 + 文件路径

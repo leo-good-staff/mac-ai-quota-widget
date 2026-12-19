@@ -16,10 +16,10 @@ from typing import TextIO
 
 from .base import ChannelResult, ProviderPlugin
 from .config import (
-    PROVIDER_ALIASES as _PROVIDER_ALIASES,
     DaemonConfig,
     config_mtime_ns,
     load_daemon_config,
+    provider_aliases,
 )
 from .credentials import resolve_home, sanitize_error_text
 from .providers import builtin_plugins
@@ -29,7 +29,7 @@ from .scheduler import (
     is_screen_locked,
     should_run_scheduled_poll,
 )
-from .schema import SnapshotV2, utc_iso
+from .schema import VALID_ERROR_CODES, VALID_STATUSES, SnapshotV2, to_utc_iso, utc_iso
 from .store import (
     RefreshLockedError,
     acquire_refresh_lock,
@@ -82,7 +82,8 @@ def filter_plugins(
 ) -> list[ProviderPlugin]:
     if not provider_filter:
         return list(plugins)
-    normalized = _PROVIDER_ALIASES.get(provider_filter.strip().casefold(), provider_filter.strip().casefold())
+    key = provider_filter.strip().casefold()
+    normalized = provider_aliases(plugins).get(key, key)
     matched = [
         p
         for p in plugins
@@ -104,12 +105,29 @@ def _emit_ndjson(stream: TextIO | None, payload: dict) -> None:
 def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float) -> list[ChannelResult]:
     try:
         results = plugin.fetch(home, timeout)
+        # A fetch cannot publish data under another provider's ID. Missing
+        # children fail independently and retain their own last good sample.
+        if plugin.channels:
+            clean = []
+            for ch in plugin.channels:
+                matches = [r for r in results or [] if isinstance(r, ChannelResult) and r.id == ch.id]
+                row = matches[0] if len(matches) == 1 else None
+                if (row and row.provider == plugin.provider_id and isinstance(row.detected, bool)
+                        and isinstance(row.status, str) and row.status in VALID_STATUSES
+                        and (row.error_code is None or isinstance(row.error_code, str))
+                        and row.error_code in VALID_ERROR_CODES
+                        and (row.updated_at is None or to_utc_iso(row.updated_at))):
+                    row.name = ch.name
+                    clean.append(row)
+                else:
+                    clean.append(ChannelResult.failure(ch.id, "error", "parse"))
+            return clean
         if not results:
             return [
                 ChannelResult.failure(
                     cid, "error", "parse", detected=True,
                     provider=plugin.provider_id,
-                    name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+                    name=plugin.channel_name(cid),
                 )
                 for cid in plugin.channel_ids
             ]
@@ -120,7 +138,7 @@ def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float) -> list[Chan
             ChannelResult.failure(
                 cid, "error", "network", detected=True, detail=msg,
                 provider=plugin.provider_id,
-                name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+                name=plugin.channel_name(cid),
             )
             for cid in plugin.channel_ids
         ]
@@ -208,7 +226,7 @@ def run_refresh(
                         ChannelResult.not_configured(
                             cid,
                             provider=plugin.provider_id,
-                            name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+                            name=plugin.channel_name(cid),
                         )
                     )
 
@@ -286,7 +304,7 @@ def run_refresh(
                                 detected=True,
                                 detail=sanitize_error_text(str(exc)),
                                 provider=plugin.provider_id,
-                                name=str(plugin.display_name) if len(plugin.channel_ids) == 1 else None,
+                                name=plugin.channel_name(cid),
                             )
                             for cid in plugin.channel_ids
                         ]

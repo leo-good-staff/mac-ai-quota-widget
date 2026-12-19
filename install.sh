@@ -143,6 +143,7 @@ if [ -z "$PYTHON_BIN" ]; then
     exit 1
 fi
 
+export PYTHON_BIN
 PY_VER="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
 HAS_RICH=0
 if "$PYTHON_BIN" -c 'import rich' >/dev/null 2>&1; then

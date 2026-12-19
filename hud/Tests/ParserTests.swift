@@ -1353,6 +1353,15 @@ private func testPacingConfig() {
 }
 
 private func testStandaloneQuota() {
+    if let path = ProcessInfo.processInfo.environment["PLUGIN_SNAPSHOT"] {
+        let raw = try! String(contentsOfFile: path, encoding: .utf8)
+        let demo = QuotaSnapshotV2Parser.parse(dict(raw))
+        check(demo.channels.map(\.name) == ["北星", "南星"] &&
+              demo.channels.map(\.minRemaining) == [37, 17], "runner names and minima")
+        check(demo.channels.map { $0.gauges.map(\.period) } == [["季", "日"], ["日", "季"]],
+              "runner plugin-specific period order")
+    }
+
     let root = dict("""
     {"schema_version":2,"generated_at":"2027-01-01T00:00:00Z","auto_refresh":{"enabled":false},
      "channels":[{"id":"hidden","detected":false},{"id":"invalid","detected":1},
@@ -1361,6 +1370,22 @@ private func testStandaloneQuota() {
      {"id":"kimi","detected":true,"status":"stale","error_code":"timeout"},
      {"id":"codex","detected":true,"status":"error"}]}
     """)
+    let damaged = QuotaSnapshotV2Parser.parse(dict("""
+    {"provider_registry":[false,{"id":"orbit","channel_ids":["north","codex"],"default_retries":1e99,
+      "aliases":["agy"],"channels":[{"id":"north","name":"Same","periods":[{"id":"month","label":"Xh"}]},
+        {"id":"codex","name":"Other","periods":[{"id":"month","label":"Xh"}]}]}],
+     "channels":[false,{"id":"codex","detected":true,"provider":"orbit"},
+      {"id":"north","provider":"orbit","detected":true,"gauges":[null,{"period":"Xh","remaining_pct":true},
+      {"period":"Xh","remaining_pct":101},{"period":"Xh","remaining_pct":31,"window_minutes":-1},
+      {"period":"Xh","period_id":"day","remaining_pct":1},{"period":"Xh","remaining_pct":100}]},
+      {"id":"north","name":"Wrong","detected":true},{"id":"twin","name":"Same","detected":true}]}
+    """))
+    check(damaged.providerRegistry.first?.channelIDs == ["north"] &&
+          damaged.providerRegistry.first?.defaultRetries == 0 &&
+          damaged.providerRegistry.first?.aliases == [], "registry ownership, alias and overflow")
+    check(damaged.channels.map(\.name) == ["Same", "Same"] &&
+          damaged.channels.first?.minRemaining == 100 && damaged.channels.first?.gauges.first?.resetText == "—",
+          "duplicate IDs, duplicate names, invalid readings and no suffix guessing")
     let snap = QuotaSnapshotV2Parser.parse(root)
     check(snap.channels.map(\.id) == ["workbuddy", "kimi", "codex"], "v2 requires detected boolean true")
     check(snap.autoRefreshEnabled == false && snap.generatedAt != nil, "v2 refresh metadata")

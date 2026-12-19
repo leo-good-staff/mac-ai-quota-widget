@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.onLayoutChange = { [weak self] in
             DispatchQueue.main.async {
-                guard let self, self.state.activePage != .overview else { return }
+                guard let self, self.state.collapsed || self.state.activePage != .overview else { return }
                 let animated: Bool
                 if case .tool = self.state.activePage { animated = true } else { animated = false }
                 self.resizeToFit(animated: animated)
@@ -480,7 +480,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.overview.setSafe(safe)
         let target: CGSize
         if state.collapsed {
-            target = HUDWindowLayout.collapsedSize
+            target = hostingView.fittingSize
+            if position.top == nil, let origin = position.legacy {
+                position.top = CGPoint(x: origin.x, y: origin.y + HUDWindowLayout.collapsedSize.height)
+            }
         } else if state.activePage == .overview {
             target = state.overview.plan.size
         } else if state.activePage == .workbuddyAuth {

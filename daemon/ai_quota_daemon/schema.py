@@ -2,35 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import math
+import re
 from typing import Any
 
 SCHEMA_VERSION = 2
 
-CHANNEL_ORDER: tuple[str, ...] = (
-    "codex",
-    "agy-gemini",
-    "agy-claude",
-    "kimi",
-    "alibabatokenplan",
-    "minimax",
-    "workbuddy",
-)
 
-CHANNEL_META: dict[str, tuple[str, str]] = {
-    "codex": ("codex", "Codex"),
-    "agy-gemini": ("antigravity", "Gemini"),
-    "agy-claude": ("antigravity", "Claude"),
-    "kimi": ("kimi", "Kimi"),
-    "alibabatokenplan": ("bailian", "百炼"),
-    "minimax": ("minimax", "MiniMax"),
-    "workbuddy": ("workbuddy", "WorkBuddy"),
-}
+def valid_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", value) is not None
 
-PERIOD_ORDER: dict[str, int] = {"月": 0, "周": 1, "5h": 2}
-VALID_PERIODS: frozenset[str] = frozenset(PERIOD_ORDER.keys())
+
+def valid_text(value: Any, limit: int) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= limit
+            and value.isprintable() and value.strip() == value)
+
+
 VALID_STATUSES: frozenset[str] = frozenset(
     {"ok", "stale", "auth_required", "timeout", "error", "not_configured"}
 )
@@ -42,7 +31,10 @@ VALID_ERROR_CODES: frozenset[str | None] = frozenset(
 def _require_finite_number(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a real number, got {type(value).__name__}")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError("number out of range") from exc
     if not math.isfinite(num):
         raise ValueError(f"{field_name} must be finite, got {value!r}")
     return num
@@ -72,14 +64,19 @@ def parse_iso_or_epoch(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        num = float(value)
+        try:
+            num = float(value)
+        except OverflowError:
+            return None
         if not math.isfinite(num) or num <= 0:
             return None
         # Convert epoch milliseconds to seconds.
         if num > 1e12:
             num /= 1000.0
-        return num if num > 0 else None
+        return num if 0 < num < 253402300800 else None
     if isinstance(value, str):
+        if len(value) > 64:
+            return None
         raw = value.strip()
         if not raw:
             return None
@@ -97,7 +94,7 @@ def parse_iso_or_epoch(value: Any) -> float | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         ts = dt.timestamp()
-        return ts if math.isfinite(ts) and ts > 0 else None
+        return ts if math.isfinite(ts) and 0 < ts < 253402300800 else None
     return None
 
 
@@ -115,15 +112,20 @@ class GaugeWindow:
     window_minutes: int | None
     remaining_pct: float
     resets_at: str | None = None
+    period_id: str | None = None
 
     def __post_init__(self) -> None:
-        if self.period not in VALID_PERIODS:
+        if self.period_id is not None and not valid_id(self.period_id):
+            raise ValueError("invalid period id")
+        if not valid_text(self.period, 6) or not self.period.isalnum():
             raise ValueError(f"invalid gauge period: {self.period!r}")
         if self.window_minutes is not None:
             if isinstance(self.window_minutes, bool) or not isinstance(self.window_minutes, int):
                 raise ValueError("window_minutes must be int or None")
-            if self.window_minutes <= 0:
-                raise ValueError("window_minutes must be positive")
+            if not 1 <= self.window_minutes <= 5256000:
+                raise ValueError("window_minutes out of range")
+        if not 0 <= _require_finite_number(self.remaining_pct, "remaining_pct") <= 100:
+            raise ValueError("remaining_pct out of range")
         object.__setattr__(self, "remaining_pct", clamp_pct(self.remaining_pct))
         if self.resets_at is not None:
             norm = to_utc_iso(self.resets_at)
@@ -134,6 +136,7 @@ class GaugeWindow:
     def to_dict(self) -> dict[str, Any]:
         return {
             "period": self.period,
+            **({"period_id": self.period_id} if self.period_id else {}),
             "window_minutes": self.window_minutes,
             "remaining_pct": self.remaining_pct,
             "resets_at": self.resets_at,
@@ -145,7 +148,8 @@ class GaugeWindow:
         if wm is not None and not isinstance(wm, int):
             raise ValueError("window_minutes must be int or None")
         return cls(
-            period=str(data.get("period", "")),
+            period=data.get("period"),
+            period_id=data.get("period_id"),
             window_minutes=wm,
             remaining_pct=data.get("remaining_pct"),
             resets_at=data.get("resets_at"),
@@ -163,7 +167,7 @@ class CreditsInfo:
         total = round(max(0.0, _require_finite_number(self.total, "credits.total")), 2)
         used = round(max(0.0, _require_finite_number(self.used, "credits.used")), 2)
         remaining = round(max(0.0, _require_finite_number(self.remaining, "credits.remaining")), 2)
-        if not isinstance(self.unit, str) or not self.unit.strip():
+        if max(total, used, remaining) >= 2**63 or not valid_text(self.unit, 12):
             raise ValueError("credits.unit must be a non-empty string")
         object.__setattr__(self, "total", total)
         object.__setattr__(self, "used", used)
@@ -188,13 +192,26 @@ class CreditsInfo:
         )
 
 
-def sort_and_dedupe_gauges(gauges: list[GaugeWindow]) -> list[GaugeWindow]:
-    """Sort gauges strictly by 月 -> 周 -> 5h and keep one entry per period."""
-    by_period: dict[str, GaugeWindow] = {}
-    for g in gauges:
-        if g.period not in by_period:
-            by_period[g.period] = g
-    return sorted(by_period.values(), key=lambda g: PERIOD_ORDER[g.period])
+def sort_and_dedupe_gauges(gauges: list[GaugeWindow], cid: str = "") -> list[GaugeWindow]:
+    from .providers import catalog
+    by_period = {}
+    for gauge in gauges:
+        by_period.setdefault(gauge.period, gauge)
+    if cid not in catalog():
+        # Old providers without a declaration use the original v2 wire labels.
+        return [by_period[k] for k in ("月", "周", "日", "5h") if k in by_period]
+    ordered = []
+    for period in catalog()[cid][1].periods:
+        gauge = by_period.get(period.label)
+        if gauge and gauge.period_id in (None, period.id):
+            ordered.append(replace(gauge, period_id=period.id))
+    return ordered
+
+
+def _channel_meta(cid: str) -> tuple[str, str]:
+    from .providers import catalog
+    owner, channel = catalog().get(cid, (cid, None))
+    return owner, channel.name if channel else cid.title()
 
 
 @dataclass
@@ -210,7 +227,7 @@ class ChannelQuota:
     credits: CreditsInfo | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.id, str) or not self.id.strip():
+        if not valid_id(self.id) or not valid_id(self.provider) or not valid_text(self.name, 48):
             raise ValueError(f"invalid channel id: {self.id!r}")
         if not isinstance(self.detected, bool):
             raise ValueError("detected must be bool")
@@ -223,7 +240,7 @@ class ChannelQuota:
             if norm is None:
                 raise ValueError(f"invalid updated_at: {self.updated_at!r}")
             self.updated_at = norm
-        self.gauges = sort_and_dedupe_gauges(list(self.gauges))
+        self.gauges = sort_and_dedupe_gauges(list(self.gauges), self.id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -240,18 +257,34 @@ class ChannelQuota:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChannelQuota":
-        raw_gauges = data.get("gauges") or []
-        gauges = [GaugeWindow.from_dict(g) for g in raw_gauges]
+        cid = data.get("id")
+        if not valid_id(cid):
+            raise ValueError("invalid channel")
+        from .providers import builtin_plugins, catalog
+        owner, name = _channel_meta(cid)
+        provider = data.get("provider", owner)
+        if cid in catalog():
+            if provider not in (owner, *next(p.aliases for p in builtin_plugins() if p.provider_id == owner)):
+                raise ValueError("wrong owner")
+            provider = owner
+        else:
+            name = data.get("name", name)
+        raw_gauges = data.get("gauges")
+        gauges = []
+        for row in raw_gauges if isinstance(raw_gauges, list) else []:
+            if isinstance(row, dict):
+                try:
+                    gauges.append(GaugeWindow.from_dict(row))
+                except (ValueError, TypeError, OverflowError):
+                    continue
         raw_credits = data.get("credits")
         credits = CreditsInfo.from_dict(raw_credits) if isinstance(raw_credits, dict) else None
-        cid = str(data.get("id", ""))
-        default_provider, default_name = CHANNEL_META.get(cid, ("unknown", cid))
         return cls(
             id=cid,
-            provider=str(data.get("provider") or default_provider),
-            name=str(data.get("name") or default_name),
-            detected=bool(data.get("detected", False)),
-            status=str(data.get("status") or "not_configured"),
+            provider=provider,
+            name=name,
+            detected=data.get("detected", False),
+            status=data.get("status", "not_configured"),
             error_code=data.get("error_code"),
             updated_at=data.get("updated_at"),
             gauges=gauges,
@@ -260,7 +293,7 @@ class ChannelQuota:
 
     @classmethod
     def not_configured(cls, channel_id: str) -> "ChannelQuota":
-        provider, name = CHANNEL_META.get(channel_id, (channel_id, channel_id.title()))
+        provider, name = _channel_meta(channel_id)
         return cls(
             id=channel_id,
             provider=provider,
@@ -293,10 +326,13 @@ class SnapshotV2:
         screen_locked = bool((self.auto_refresh or {}).get("screen_locked", False))
         self.auto_refresh = {"enabled": enabled, "screen_locked": screen_locked}
 
-        by_id = {ch.id: ch for ch in self.channels}
+        from .providers import catalog
+        by_id = {}
+        for ch in self.channels:
+            by_id.setdefault(ch.id, ch)
         ordered: list[ChannelQuota] = []
         seen: set[str] = set()
-        for cid in CHANNEL_ORDER:
+        for cid in catalog():
             ordered.append(by_id.get(cid) or ChannelQuota.not_configured(cid))
             seen.add(cid)
         for ch in self.channels:
@@ -326,17 +362,33 @@ class SnapshotV2:
         raw_channels = data.get("channels")
         if not isinstance(raw_channels, list):
             raise ValueError("channels must be a list")
-        channels = [ChannelQuota.from_dict(ch) for ch in raw_channels]
+        channels = []
+        for row in raw_channels:
+            if isinstance(row, dict):
+                try:
+                    channels.append(ChannelQuota.from_dict(row))
+                except (ValueError, TypeError, OverflowError):
+                    continue
+        # Never trust persisted declarations over the installed code. Keep the
+        # old registry shape for pre-declaration clients and injected legacy plugins.
+        from .providers import builtin_plugins
+        plugins = {p.provider_id: p for p in builtin_plugins()}
+        registry = []
+        seen = set()
         raw_registry = data.get("provider_registry")
-        registry = (
-            [dict(item) for item in raw_registry if isinstance(item, dict)]
-            if isinstance(raw_registry, list)
-            else []
-        )
+        for row in raw_registry if isinstance(raw_registry, list) else []:
+            if not isinstance(row, dict) or not valid_id(pid := row.get("id")) or pid in seen:
+                continue
+            seen.add(pid)
+            if "channels" in row:
+                if pid in plugins:
+                    registry.append(plugins[pid].to_registry_entry(row.get("detected") is True))
+            else:
+                registry.append(dict(row))
         return cls(
             schema_version=SCHEMA_VERSION,
             generated_at=str(data.get("generated_at") or utc_iso()),
-            auto_refresh=dict(data.get("auto_refresh") or {}),
+            auto_refresh=data["auto_refresh"] if isinstance(data.get("auto_refresh"), dict) else {},
             channels=channels,
             provider_registry=registry,
         )

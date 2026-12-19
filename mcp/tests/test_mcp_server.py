@@ -292,3 +292,29 @@ def test_refresh_timeout(config, monkeypatch):
     monkeypatch.setattr(subprocess, "run", timeout)
     with pytest.raises(ValueError, match="timed out"):
         call("quota_refresh")
+
+
+def test_declared_quota_windows(config):
+    data = {
+        "provider_registry": [{
+            "id": "orbit", "channel_ids": ["north"],
+            "channels": [{"id": "north", "icon": "private", "periods": [
+                {"id": "quarter", "label": "季"}, {"id": "day", "label": "日"}
+            ]}],
+        }],
+        "channels": [{
+            "id": "north", "provider": "orbit", "gauges": [
+                {"period_id": "quarter", "period": "季", "remaining_pct": 37},
+                {"period_id": "day", "period": "日", "remaining_pct": 85},
+                {"period_id": "day", "period": "季", "remaining_pct": 12},
+                {"period": "周", "remaining_pct": 14},
+                {"period": "日", "remaining_pct": True},
+            ]
+        }],
+    }
+    (config / "quota-snapshot.json").write_text(json.dumps(data))
+    summary = call("quota_status")
+    assert [(g["period"], g["remaining_pct"]) for g in summary["channels"][0]["gauges"]] == [
+        ("季", 37), ("日", 85)
+    ]
+    assert "private" not in str(summary)

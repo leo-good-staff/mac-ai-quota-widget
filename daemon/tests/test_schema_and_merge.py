@@ -8,7 +8,6 @@ import pytest
 
 from ai_quota_daemon.base import ChannelResult
 from ai_quota_daemon.schema import (
-    CHANNEL_ORDER,
     ChannelQuota,
     CreditsInfo,
     GaugeWindow,
@@ -65,7 +64,9 @@ def test_snapshot_orders_channels_and_gauges() -> None:
     )
     d = snap.to_dict()
     assert d["schema_version"] == 2
-    assert [c["id"] for c in d["channels"]] == list(CHANNEL_ORDER)
+    assert [c["id"] for c in d["channels"]] == [
+        "codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy"
+    ]
     kimi_out = next(c for c in d["channels"] if c["id"] == "kimi")
     assert [g["period"] for g in kimi_out["gauges"]] == ["月", "周", "5h"]
     assert kimi_out["gauges"][0]["remaining_pct"] == 24.8

@@ -285,7 +285,7 @@ struct HUDRootView: View {
                 )
                 .id(id)
             } else {
-                ExpandedCard(loader: loader, state: state)
+                ExpandedCard(loader: loader, state: state).environment(\.channelIcons, icons)
             }
         }
         .fixedSize()
@@ -562,16 +562,33 @@ struct QuotaArc: View {
     }
 }
 
+private struct ChannelIconsKey: EnvironmentKey {
+    static let defaultValue: ChannelIconStore? = nil
+}
+
+extension EnvironmentValues {
+    var channelIcons: ChannelIconStore? {
+        get { self[ChannelIconsKey.self] }
+        set { self[ChannelIconsKey.self] = newValue }
+    }
+}
+
 /// Keep the title and dials anchored even when the reset or credits line is absent.
 private struct QuotaCard<Trailing: View, Dials: View>: View {
     let title: String
     var credits: String? = nil
+    var channel: ChannelQuota? = nil
+    @Environment(\.channelIcons) var icons
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let dials: () -> Dials
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
+                if let icons, let channel, let icon = channel.defaultIcon {
+                    ChannelIcon(channelID: channel.id, icons: icons, defaultIcon: icon)
+                        .frame(width: 12, height: 12)
+                }
                 Text(title)
                     .font(.system(size: 10.5, weight: .semibold))
                     .layoutPriority(1)
@@ -647,7 +664,7 @@ struct ProviderCard: View {
     }
 
     private var cardContent: some View {
-        QuotaCard(title: channel.name, credits: channel.gauges.count == 1 ? subText : nil) {
+        QuotaCard(title: channel.name, credits: channel.gauges.count == 1 ? subText : nil, channel: channel) {
             if isRefreshing {
                 BreathingDot()
                     .transition(.identity)
@@ -661,14 +678,23 @@ struct ProviderCard: View {
                     .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
             }
         } dials: {
-            HStack(spacing: channel.gauges.count >= 3 ? 6 : 10) {
-                ForEach(Array(channel.gauges.enumerated()), id: \.offset) { _, g in
-                    GaugeView(remaining: g.remaining, period: g.period,
-                              caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) })
-                }
+            if channel.gauges.count > 3 {
+                ScrollView(.horizontal, showsIndicators: false) { dials }
+                    .frame(width: 144, height: 55)
+            } else {
+                dials
             }
         }
         .opacity(channel.isStale ? 0.45 : 1)
+    }
+
+    private var dials: some View {
+        HStack(spacing: channel.gauges.count >= 3 ? 6 : 10) {
+            ForEach(Array(channel.gauges.enumerated()), id: \.offset) { _, g in
+                GaugeView(remaining: g.remaining, period: g.period,
+                          caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) })
+            }
+        }
     }
 
     private func resetColor(_ style: ResetStyle) -> Color {
@@ -1136,6 +1162,8 @@ struct CollapsedCapsule: View {
             }
             CapsuleRings(loader: loader, overview: state.overview, icons: icons)
             Spacer(minLength: 2)
+            SpinningRefreshButton(isRefreshing: loader.manualRefreshing) { state.onRefresh() }
+                .accessibilityLabel("刷新全部渠道")
             Button(action: { state.onToggleCollapse() }) {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .medium))
@@ -1147,7 +1175,14 @@ struct CollapsedCapsule: View {
             .help("展开")
         }
         .padding(.horizontal, 12)
-        .frame(width: CapsuleLayout.size.width, height: CapsuleLayout.size.height)
+        .padding(.vertical, 4)
+        .frame(width: CapsuleLayout.size.width)
+        .frame(minHeight: HUDWindowLayout.collapsedSize.height)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.onChange(of: proxy.size.height, initial: true) { _, _ in state.onLayoutChange() }
+            }
+        }
         .background(
             ZStack {
                 VisualEffectBackground()
