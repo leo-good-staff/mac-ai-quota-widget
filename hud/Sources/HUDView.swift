@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 // MARK: - Shared UI state (actions wired by the AppKit host)
 
@@ -10,15 +11,18 @@ enum HUDPage: Equatable {
 final class HUDState: ObservableObject {
     @Published var collapsed: Bool {
         didSet {
-            UserDefaults.standard.set(collapsed, forKey: "aiqh.collapsed")
+            if collapsed { leaveOverview() }
+            defaults.set(collapsed, forKey: "aiqh.collapsed")
             if collapsed && activePage != .overview { activePage = .overview }
         }
     }
-    @Published var activePage: HUDPage = .overview
+    @Published var activePage: HUDPage = .overview {
+        didSet { if activePage != .overview { leaveOverview() } }
+    }
     @Published var totpReturnPage: HUDPage = .overview
     @Published var restartsInProgress: Set<HUDRestartTarget> = []
     @Published var pinnedToDesktop: Bool {
-        didSet { UserDefaults.standard.set(pinnedToDesktop, forKey: "aiqh.pinnedV2") }
+        didSet { defaults.set(pinnedToDesktop, forKey: "aiqh.pinnedV2") }
     }
 
     var onRefresh: () -> Void = {}
@@ -42,8 +46,23 @@ final class HUDState: ObservableObject {
     var onHideWindow: () -> Void = {}
     var onQuit: () -> Void = {}
 
-    init() {
-        let d = UserDefaults.standard
+    private var overviewSource: AnyCancellable?
+    func observeOverview(_ loader: DataLoader) {
+        overviewSource = loader.$widget.combineLatest(loader.$aoAvailable)
+            .sink { [weak overview] widget, ao in
+                overview?.receive(OverviewCards(widget, ao: ao).ids, loaded: widget != nil)
+            }
+    }
+
+    let viewport = OverviewViewport()
+    let overview: OverviewSession
+    private let defaults: UserDefaults
+
+    func leaveOverview() { overview.cancel() }
+
+    init(defaults d: UserDefaults = .standard) {
+        defaults = d
+        overview = OverviewSession(defaults: d)
         self.collapsed = d.bool(forKey: "aiqh.collapsed")
         // v2 default: pinned to the desktop-icon level like a native widget;
         // tapping the pin switches to always-on-top floating.
@@ -54,19 +73,18 @@ final class HUDState: ObservableObject {
 // MARK: - Colors
 
 enum QuotaColors {
-    static func color(for remaining: Double?) -> Color {
-        guard let r = remaining else { return .secondary }
-        if r >= 50 { return Color(red: 0.20, green: 0.80, blue: 0.45) } // 翠绿
-        if r >= 20 { return Color(red: 0.95, green: 0.65, blue: 0.15) } // 琥珀橙
-        return Color(red: 0.96, green: 0.38, blue: 0.34)                // 珊瑚红
-    }
+    static let green = Color(red: 0.20, green: 0.80, blue: 0.45)
+    static let orange = Color(red: 0.95, green: 0.65, blue: 0.15)
+    static let red = Color(red: 0.96, green: 0.38, blue: 0.34)
+
+    static func alertColor(_ alert: ChannelAlert) -> Color { alert.isError ? red : orange }
 
     static func watchdogColor(_ state: String?, online: Bool) -> Color {
         guard online, let state else { return .gray }
         switch state {
-        case "healthy": return Color(red: 0.20, green: 0.80, blue: 0.45)
-        case "degraded", "warning", "busy": return Color(red: 0.95, green: 0.65, blue: 0.15)
-        default: return Color(red: 0.96, green: 0.38, blue: 0.34)
+        case "healthy": return green
+        case "degraded", "warning", "busy": return orange
+        default: return red
         }
     }
 }
@@ -106,6 +124,12 @@ enum HUDPalette {
         }))
     }
 
+    // Capsule period labels are independent of the remaining-quota scale.
+    static let capsuleMonth = adaptive(light: 0x7031AD, dark: 0xD5ADFF)
+    static let capsuleWeek = adaptive(light: 0x1255AB, dark: 0x83BDFF)
+    static let capsuleDay = adaptive(light: 0x006A75, dark: 0x60E4E9)
+    static let capsuleHours = adaptive(light: 0xA02E76, dark: 0xFFA9D9)
+
     /// Reset time of an hourly window (#0F766E light / #2DD4BF dark)
     static let hourlyReset = adaptive(light: 0x0F766E, dark: 0x2DD4BF)
 
@@ -121,11 +145,13 @@ enum HUDPalette {
 }
 
 private struct ExpandedHUDSurface: ViewModifier {
+    var width: CGFloat = 356
+    var inset = true
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         content
-            .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-            .frame(width: 356)
+            .padding(inset ? EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12) : EdgeInsets())
+            .frame(width: width)
             .background {
                 ZStack {
                     VisualEffectBackground()
@@ -204,11 +230,12 @@ struct HUDRootView: View {
     @ObservedObject var toolboxModel: ToolboxModel
     @ObservedObject var totpModel: TOTPModel
     @ObservedObject var daemonSettingsModel: DaemonSettingsModel
+    @StateObject var icons = ChannelIconStore()
 
     var body: some View {
         Group {
             if state.collapsed {
-                CollapsedCapsule(loader: loader, state: state)
+                CollapsedCapsule(loader: loader, state: state, icons: icons)
             } else if state.activePage == .workbuddyAuth {
                 WorkBuddyAuthView(onBack: { state.activePage = .overview }, onRefresh: loader.refresh)
             } else if state.activePage == .aoPacing {
@@ -232,6 +259,7 @@ struct HUDRootView: View {
             } else if state.activePage == .daemonSettings {
                 DaemonSettingsView(
                     model: daemonSettingsModel,
+                    icons: icons,
                     onBack: { state.activePage = .overview },
                     onLayoutChange: state.onLayoutChange
                 )
@@ -266,6 +294,9 @@ struct HUDRootView: View {
 
     @ViewBuilder
     private var contextMenu: some View {
+        if state.activePage == .overview && !state.collapsed {
+            OverviewContextMenu(session: state.overview)
+        }
         Button("隐藏窗口") { state.onHideWindow() }
         Divider()
         Button("刷新") { state.onRefresh() }
@@ -302,89 +333,147 @@ struct ExpandedCard: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
 
+    @ObservedObject private var session: OverviewSession
+
+    init(loader: DataLoader, state: HUDState) {
+        self.loader = loader
+        self.state = state
+        self.session = state.overview
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header
-            if loader.widget?.channels.isEmpty == true {
-                Text("未检测到已配置的 AI 工具")
-                    .font(.callout).frame(maxWidth: .infinity).padding(.vertical, 20)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-            }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2),
-                      alignment: .center, spacing: 8) {
-                ForEach(loader.widget?.channels ?? [], id: \.id) { channel in
-                    let waiting = loader.manualRefreshing && loader.pendingChannels.contains(channel.id)
-                    let alert = loader.aoOnline ? loader.ao?.channelAlerts[channel.id] : nil
-                    if channel.id == "workbuddy" && (channel.alert ?? alert)?.badge == "需重登" {
-                        Button(action: state.onConnectWorkBuddy) {
-                            ProviderCard(channel: channel, isRefreshing: waiting, alert: channel.alert ?? alert)
-                        }
-                        .buttonStyle(.plain)
-                    } else if loader.widget?.autoRefreshEnabled != nil {
-                        ProviderCard(channel: channel, isRefreshing: waiting, alert: channel.alert)
-                    } else if channel.id == "alibabatokenplan", channel.subText == nil,
-                       let credits = loader.ao?.bailianCredits {
-                        ProviderCard(channel: channel,
-                                     subTextOverride: credits.compactText,
-                                     tooltipOverride: credits.tooltipText,
-                                     isRefreshing: waiting,
-                                     alert: alert)
-                    } else if channel.id == "kimi" {
-                        ProviderCard(channel: channel.applyingKimiMonthlyResetFallback(loader.ao?.kimiMonthlyResetAt),
-                                     isRefreshing: waiting,
-                                     alert: alert)
-                    } else if loader.aoOnline && (channel.id == "agy-gemini" || channel.id == "agy-claude") {
-                        ProviderCard(channel: channel.applyingAntigravityWeeklyFallback(loader.ao?.agyWeeklyFallback[channel.id]),
-                                     isRefreshing: waiting,
-                                     alert: alert)
+        let plan = session.plan
+        Group {
+            if plan.scrollWhole {
+                OverviewScroll(viewport: state.viewport, cursors: session.draggableFrames, size: plan.fullSize, inset: plan.bodyOrigin,
+                               content: VStack(spacing: OverviewPlan.gap) {
+                                   toolbar(plan)
+                                   document(plan)
+                               }.padding(.vertical, OverviewPlan.paddingY).padding(.horizontal, OverviewPlan.paddingX))
+                    .frame(width: plan.size.width, height: plan.size.height)
+            } else {
+                VStack(spacing: OverviewPlan.gap) {
+                    if plan.viewportWidth < plan.contentWidth {
+                        OverviewToolbarScroll(viewport: state.viewport,
+                                              size: CGSize(width: plan.contentWidth, height: plan.headerHeight),
+                                              content: toolbar(plan))
+                            .frame(width: plan.viewportWidth, height: plan.headerHeight)
                     } else {
-                        ProviderCard(channel: channel, isRefreshing: waiting, alert: alert)
+                        toolbar(plan)
                     }
-                }
-                if loader.aoAvailable {
-                    Button(action: { state.activePage = .aoPacing }) {
-                        AOCard(loader: loader)
+                    if plan.contentHeight > plan.bodyHeight || plan.viewportWidth < plan.contentWidth {
+                        OverviewScroll(viewport: state.viewport, cursors: session.draggableFrames,
+                                       size: CGSize(width: plan.contentWidth, height: plan.contentHeight),
+                                       content: document(plan))
+                            .frame(width: plan.viewportWidth, height: plan.bodyHeight)
+                    } else {
+                        document(plan)
+                            .background(OverviewDocument(viewport: state.viewport, cursors: session.draggableFrames))
+                            .frame(height: plan.bodyHeight, alignment: .top)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("AO 路由 · 升降档")
                 }
             }
         }
-        .modifier(ExpandedHUDSurface())
+        .modifier(ExpandedHUDSurface(width: plan.size.width, inset: !plan.scrollWhole))
+    }
+
+    private func toolbar(_ plan: OverviewPlan) -> some View {
+        VStack(spacing: 4) {
+            if let token = session.editID {
+                OverviewToolbar(session: session, token: token).id(token).frame(height: 24)
+            } else {
+                header.frame(height: 18)
+            }
+            if let notice = session.notice {
+                Text(notice).font(.caption).foregroundStyle(.orange).lineLimit(1).frame(height: 18)
+            }
+        }
+        .frame(width: plan.contentWidth, height: plan.headerHeight)
+    }
+
+    private func document(_ plan: OverviewPlan) -> some View {
+        let cards = OverviewCards(loader.widget, ao: loader.aoAvailable)
+        return ZStack(alignment: .topLeading) {
+            if plan.emptyMessage {
+                Text("未检测到已配置的 AI 工具")
+                    .font(.callout).frame(width: plan.contentWidth, height: OverviewPlan.messageHeight)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            }
+            ForEach(plan.headings) { heading in
+                OverviewHeading(session: session, heading: heading)
+                    .frame(width: heading.frame.width, height: heading.frame.height)
+                    .position(x: heading.frame.midX, y: heading.frame.midY)
+            }
+            ForEach(plan.slots) { slot in
+                OverviewCard(id: slot.id, channels: cards.channels, loader: loader, state: state, editing: session.editing)
+                    .frame(width: slot.frame.width, height: slot.frame.height)
+                    .overlay {
+                        if session.editing {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .position(x: slot.frame.midX, y: slot.frame.midY)
+            }
+            ForEach(plan.tails.filter(\.empty), id: \.group) { tail in
+                Text("拖到此处").font(.caption).foregroundStyle(.secondary)
+                    .frame(width: tail.frame.width, height: tail.frame.height)
+                    .background(RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(Color.secondary.opacity(0.5), style: StrokeStyle(dash: [4, 4])))
+                    .position(x: tail.frame.midX, y: tail.frame.midY)
+            }
+            if let line = session.preview {
+                Capsule().fill(Color.accentColor)
+                    .frame(width: line.width, height: line.height)
+                    .position(x: line.midX, y: line.midY)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: plan.contentWidth, height: plan.contentHeight, alignment: .topLeading)
     }
 
     private var header: some View {
         HStack(spacing: 6) {
-            if loader.aoAvailable {
-                Circle()
-                    .fill(QuotaColors.watchdogColor(loader.ao?.watchdogState, online: loader.aoOnline))
-                    .frame(width: 7, height: 7)
+            HStack(spacing: 4) {
+                if loader.aoAvailable {
+                    Circle()
+                        .fill(QuotaColors.watchdogColor(loader.ao?.watchdogState, online: loader.aoOnline))
+                        .frame(width: 7, height: 7)
+                }
+                Text("AI 余量")
+                    .font(.system(size: 13, weight: .semibold)).fixedSize()
+                // 刷新进行中：时间戳位置换成等宽进度「刷新 3/6…」，结束后平滑切回时间戳
+                if loader.manualRefreshing {
+                    Text(RefreshStreamParser.progressText(done: loader.refreshDone, total: loader.refreshTotal))
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(HUDPalette.refreshAccent)
+                        .transition(.opacity)
+                } else {
+                    let timestamp = ParserUtil.headerTimestamp(loader.widget?.generatedAt ?? loader.lastUpdated)
+                    Text(session.plan.columns == 2 ? String(timestamp.suffix(8)) : timestamp)
+                        .help(timestamp)
+                        .font(.system(size: 10))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                }
+                if !loader.autoRefreshEnabled {
+                    Text("已暂停")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.15))
+                        .lineLimit(1)
+                }
             }
-            Text("AI 余量")
-                .font(.system(size: 13, weight: .semibold))
-            // 刷新进行中：时间戳位置换成等宽进度「刷新 3/6…」，结束后平滑切回时间戳
-            if loader.manualRefreshing {
-                Text(RefreshStreamParser.progressText(done: loader.refreshDone, total: loader.refreshTotal))
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .lineLimit(1)
-                    .fixedSize()
-                    .foregroundStyle(HUDPalette.refreshAccent)
-                    .transition(.opacity)
-            } else {
-                Text(ParserUtil.headerTimestamp(loader.widget?.generatedAt ?? loader.lastUpdated))
-                    .font(.system(size: 10))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
-                    .transition(.opacity)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            OverviewButton(label: "编辑布局", title: "编辑布局", help: "切换列数、分组、拖动排序") {
+                if !state.collapsed && state.activePage == .overview { session.begin() }
             }
-            if !loader.autoRefreshEnabled {
-                Text("已暂停")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.15))
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 4)
+            .frame(width: 44, height: 18)
             Button(action: { state.onToggleAutoRefresh() }) {
                 Image(systemName: loader.autoRefreshEnabled ? "pause.circle" : "play.circle.fill")
                     .font(.system(size: 11, weight: .medium))
@@ -422,65 +511,118 @@ struct ExpandedCard: View {
 
 // MARK: - Gauge cells
 
-enum Formatters {
-    static func percent(_ remaining: Double?) -> String {
-        guard let r = remaining else { return "--" }
-        if r < 10, r != r.rounded() {
+/// Use the unrounded reading for both the arc length and its color.
+struct QuotaDisplay: Equatable {
+    let remaining: Double?
+
+    init(_ value: Double?) {
+        remaining = value.flatMap { (0...100).contains($0) ? $0 : nil }
+    }
+
+    var fraction: CGFloat { (remaining ?? 0) / 100 }
+    var isUnknown: Bool { remaining == nil }
+
+    var color: Color {
+        guard let r = remaining, r > 0 else { return .secondary }
+        if r >= 50 { return QuotaColors.green }
+        if r >= 20 { return QuotaColors.orange }
+        return QuotaColors.red
+    }
+
+    var percent: String? {
+        guard let r = remaining else { return nil }
+        if r > 0 && r < 0.1 { return "<0.1%" }
+        let rounded = r.rounded()
+        // Preserve precision when whole-percent rounding would cross a boundary.
+        if r < rounded && [20, 50, 100].contains(rounded) {
+            if (r * 10).rounded() >= rounded * 10 { return "<\(Int(rounded))%" }
             return String(format: "%.1f%%", r)
         }
-        return "\(Int(r.rounded()))%"
+        if r < 10 && r != rounded { return String(format: "%.1f%%", r) }
+        return "\(Int(rounded))%"
     }
 }
 
-/// 270° bottom-open gauge (battery-widget style). Period label sits in the opening.
-struct GaugeView: View {
-    let remaining: Double?   // nil = unknown ("--")
-    let period: String       // 周 / 5h / 月 / AO
-    var diameter: CGFloat = 50
-    var ringWidth: CGFloat = 5
-    var fontSize: CGFloat = 13
-    var forceFullOK = false  // AO online but quota unknown: full green ring with "OK"
+struct QuotaArc: View {
+    let reading: QuotaDisplay
+    let sweep: CGFloat
+    let line: CGFloat
 
     var body: some View {
         ZStack {
-            Circle()
-                .trim(from: 0, to: 0.75)
-                .stroke(Color.primary.opacity(0.10),
-                        style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
-                .rotationEffect(.degrees(135))
-            if forceFullOK || remaining != nil {
-                let fraction = forceFullOK ? 1.0 : max(0, min(1, (remaining ?? 0) / 100))
-                Circle()
-                    .trim(from: 0, to: 0.75 * fraction)
-                    .stroke(arcColor,
-                            style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
-                    .rotationEffect(.degrees(135))
+            Circle().trim(from: 0, to: sweep)
+                .stroke(Color.primary.opacity(reading.isUnknown ? 0.35 : 0.20),
+                        style: StrokeStyle(lineWidth: line, lineCap: reading.isUnknown ? .butt : .round,
+                                           dash: reading.isUnknown ? [line, line] : []))
+            if reading.fraction > 0 {
+                Circle().trim(from: 0, to: sweep * reading.fraction)
+                    .stroke(reading.color, style: StrokeStyle(lineWidth: line, lineCap: .round))
             }
-            Text(centerText)
-                .font(.system(size: fontSize, weight: .bold).monospacedDigit())
-                .foregroundStyle(centerColor)
-                .offset(y: -diameter * 0.07)
-            Text(period)
-                .font(.system(size: max(7.5, fontSize - 4), weight: .medium))
-                .foregroundStyle(.secondary)
-                .offset(y: diameter * 0.32)
         }
-        .frame(width: diameter, height: diameter)
     }
+}
 
-    private var arcColor: Color {
-        if forceFullOK { return QuotaColors.color(for: 100) }
-        return QuotaColors.color(for: remaining)
+/// Keep the title and dials anchored even when the reset or credits line is absent.
+private struct QuotaCard<Trailing: View, Dials: View>: View {
+    let title: String
+    var credits: String? = nil
+    @ViewBuilder let trailing: () -> Trailing
+    @ViewBuilder let dials: () -> Dials
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .layoutPriority(1)
+                Spacer(minLength: 2)
+                trailing()
+            }
+            .frame(height: 16)
+            dials()
+                .padding(.top, 2)
+            if let credits {
+                Text(credits)
+                    .foregroundStyle(HUDPalette.credits)
+                    .frame(height: 11)
+            }
+        }
+        .lineLimit(1)
+        .font(.system(size: 8.5).monospacedDigit())
+        .padding(.horizontal, 9)
+        .padding(.top, 6)
+        .frame(maxWidth: .infinity, minHeight: OverviewPlan.card.height,
+               maxHeight: OverviewPlan.card.height, alignment: .top)
+        .background(Color.primary.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
+}
 
-    private var centerText: String {
-        if forceFullOK { return "OK" }
-        return Formatters.percent(remaining)
-    }
+/// 270° bottom-open gauge. Three 44pt dials with two 6pt gaps fit the 144pt content width.
+struct GaugeView: View {
+    let remaining: Double?   // nil = unknown ("--")
+    let period: String       // 周 / 5h / 月 / AO
+    var caption: Text? = nil
 
-    private var centerColor: Color {
-        if forceFullOK { return QuotaColors.color(for: 100) }
-        return remaining == nil ? .secondary : .primary
+    var body: some View {
+        let reading = QuotaDisplay(remaining)
+        VStack(spacing: 1) {
+            ZStack {
+                QuotaArc(reading: reading, sweep: 0.75, line: 4)
+                    .rotationEffect(.degrees(135))
+                Text(reading.percent ?? "--")
+                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(reading.isUnknown ? Color.secondary : .primary)
+                    .offset(y: -3)
+                Text(period)
+                    .font(.system(size: 8, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .offset(y: 14)
+            }
+            .frame(width: 44, height: 44)
+            caption
+        }
+        .frame(height: 55, alignment: .top) // Reserve the reset line even without a caption.
     }
 }
 
@@ -496,12 +638,6 @@ struct ProviderCard: View {
     private var subText: String? { subTextOverride ?? channel.subText }
     private var tooltip: String? { tooltipOverride ?? channel.detailTooltip }
 
-    private var gaugeCount: Int { channel.gauges.count }
-    private var gaugeDiameter: CGFloat { gaugeCount >= 3 ? 38 : 44 }
-    private var ringWidth: CGFloat { gaugeCount >= 3 ? 3.8 : (gaugeCount == 2 ? 4.3 : 4.5) }
-    private var gaugeFont: CGFloat { gaugeCount >= 3 ? 9.5 : (gaugeCount == 2 ? 10.5 : 11.5) }
-    private var gaugeSpacing: CGFloat { gaugeCount >= 3 ? 4 : (gaugeCount == 2 ? 10 : 0) }
-
     var body: some View {
         if let help = ChannelAlert.mergedTooltip(base: tooltip, detail: alert?.detail) {
             cardContent.help(help)
@@ -510,58 +646,28 @@ struct ProviderCard: View {
         }
     }
 
-    private func alertColor(_ alert: ChannelAlert) -> Color {
-        alert.isError ? Color(red: 0.96, green: 0.38, blue: 0.34)
-                      : Color(red: 0.95, green: 0.65, blue: 0.15)
-    }
-
     private var cardContent: some View {
-        VStack(spacing: 2) {
-            HStack {
-                Text(channel.name)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if isRefreshing {
-                    BreathingDot()
-                        .transition(.identity)
-                } else if let alert {
-                    Text(alert.badge)
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(alertColor(alert))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(alertColor(alert).opacity(0.13), in: Capsule())
-                }
+        QuotaCard(title: channel.name, credits: channel.gauges.count == 1 ? subText : nil) {
+            if isRefreshing {
+                BreathingDot()
+                    .transition(.identity)
+            } else if let alert {
+                Text(alert.badge)
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(QuotaColors.alertColor(alert))
+                    .fixedSize()
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
             }
-            HStack(alignment: .top, spacing: gaugeSpacing) {
+        } dials: {
+            HStack(spacing: channel.gauges.count >= 3 ? 6 : 10) {
                 ForEach(Array(channel.gauges.enumerated()), id: \.offset) { _, g in
-                    VStack(spacing: 1) {
-                        GaugeView(remaining: g.remaining, period: g.period,
-                                  diameter: gaugeDiameter, ringWidth: ringWidth, fontSize: gaugeFont)
-                        if let text = g.resetText {
-                            Text(text)
-                                .font(.system(size: 8.5).monospacedDigit())
-                                .foregroundStyle(resetColor(g.resetStyle))
-                                .lineLimit(1)
-                        }
-                        if gaugeCount == 1, let sub = subText {
-                            Text(sub)
-                                .font(.system(size: 8.5).monospacedDigit())
-                                .foregroundStyle(HUDPalette.credits)
-                                .lineLimit(1)
-                        }
-                    }
+                    GaugeView(remaining: g.remaining, period: g.period,
+                              caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) })
                 }
             }
-            .frame(maxWidth: .infinity)
         }
-        .padding(EdgeInsets(top: 5, leading: 9, bottom: 4, trailing: 9))
-        .frame(maxWidth: .infinity, minHeight: 94, maxHeight: 94)
-        .background(Color.primary.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .opacity(channel.isStale ? 0.45 : 1)
     }
 
@@ -577,13 +683,10 @@ struct ProviderCard: View {
 /// 8th card: AO routing bridge — next candidate quota gauge, model name on the top right.
 struct AOCard: View {
     @ObservedObject var loader: DataLoader
+    var showsDisclosure: Bool = true
 
     private var remaining: Double? { loader.ao?.nextModelRemaining }
     private var online: Bool { loader.aoOnline }
-
-    private var forceOK: Bool {
-        online && remaining == nil && loader.ao?.watchdogState == "healthy"
-    }
 
     private var modelName: String {
         guard online else { return "--" }
@@ -591,43 +694,29 @@ struct AOCard: View {
     }
 
     var body: some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 4) {
-                Text("AO 路由")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Text(modelName)
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                if online && loader.ao?.nextBoostPreview != nil {
-                    Text("↑")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(HUDPalette.hourlyReset)
-                }
+        QuotaCard(title: "AO 路由") {
+            Text(modelName)
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            if online && loader.ao?.nextBoostPreview != nil {
+                Text("↑")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(HUDPalette.hourlyReset)
+            }
+            if showsDisclosure {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .medium))
                     .foregroundStyle(.tertiary)
             }
-            VStack(spacing: 1) {
-                GaugeView(remaining: online ? remaining : nil, period: "AO",
-                          diameter: 44, ringWidth: 4.5, fontSize: 11.5,
-                          forceFullOK: forceOK)
-                if let status = RolePoolFormatter.watchdogLabels(snapshot: loader.ao).card {
-                    Text(status)
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(loader.ao == nil ? Color.secondary : Color.orange)
-                        .lineLimit(1)
-                }
-            }
-            .frame(maxWidth: .infinity)
+        } dials: {
+            let status = RolePoolFormatter.watchdogLabels(snapshot: loader.ao).card
+            GaugeView(remaining: online ? remaining : nil, period: "AO",
+                      caption: status.map {
+                          Text($0).fontWeight(.semibold).foregroundColor(loader.ao == nil ? .secondary : .orange)
+                      })
         }
-        .padding(EdgeInsets(top: 5, leading: 9, bottom: 4, trailing: 9))
-        .frame(maxWidth: .infinity, minHeight: 94, maxHeight: 94)
-        .background(Color.primary.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
@@ -1030,49 +1119,22 @@ private struct CandidatePacingRow: View {
     }
 }
 
-// MARK: - Collapsed capsule (~240 x 34)
+// MARK: - Collapsed capsule
 
 struct CollapsedCapsule: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
-
-    private var summary: String {
-        guard let channels = loader.widget?.channels, !channels.isEmpty else {
-            return "AI 余量 · --"
-        }
-        let known = channels.compactMap { c -> (String, Double)? in
-            guard let r = c.minRemaining else { return nil }
-            return (shortName(c.id), r)
-        }
-        let scarce = known.sorted { $0.1 < $1.1 }.prefix(2)
-        guard !scarce.isEmpty else { return "AI 余量 · --" }
-        let parts = scarce.map { "\($0.0) \(Formatters.percent($0.1))" }
-        return "AI 余量 · " + parts.joined(separator: " · ")
-    }
-
-    private func shortName(_ id: String) -> String {
-        switch id {
-        case "codex": return "Codex"
-        case "agy-gemini": return "Gem"
-        case "agy-claude": return "Claude"
-        case "kimi": return "Kimi"
-        case "alibabatokenplan": return "百炼"
-        case "minimax": return "MM"
-        case "workbuddy": return "WB"
-        default: return id
-        }
-    }
+    let icons: ChannelIconStore
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             if loader.aoAvailable {
                 Circle()
                     .fill(QuotaColors.watchdogColor(loader.ao?.watchdogState, online: loader.aoOnline))
                     .frame(width: 6, height: 6)
+                    .help(RolePoolFormatter.watchdogLabels(snapshot: loader.aoOnline ? loader.ao : nil).detail)
             }
-            Text(summary)
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .lineLimit(1)
+            CapsuleRings(loader: loader, overview: state.overview, icons: icons)
             Spacer(minLength: 2)
             Button(action: { state.onToggleCollapse() }) {
                 Image(systemName: "chevron.down")
@@ -1085,16 +1147,16 @@ struct CollapsedCapsule: View {
             .help("展开")
         }
         .padding(.horizontal, 12)
-        .frame(width: 240, height: 34)
+        .frame(width: CapsuleLayout.size.width, height: CapsuleLayout.size.height)
         .background(
             ZStack {
                 VisualEffectBackground()
                 HUDPalette.backingTint
             }
-            .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: CapsuleLayout.radius, style: .continuous))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 17, style: .continuous)
+            RoundedRectangle(cornerRadius: CapsuleLayout.radius, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
         )
     }

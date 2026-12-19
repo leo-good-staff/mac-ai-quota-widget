@@ -13,7 +13,7 @@ enum ResetStyle: Equatable {
 }
 
 struct GaugeDatum: Equatable {
-    let period: String        // 月 / 周 / 5h / 1h / AO
+    let period: String        // 月 / 周 / 日 / 5h / 1h / AO
     let remaining: Double?    // 0...100, nil = unknown
     let resetText: String?    // reset time shown under the ring
     let resetStyle: ResetStyle
@@ -1209,7 +1209,7 @@ enum QuotaSnapshotV2Parser {
                   CFGetTypeID(detected) == CFBooleanGetTypeID(), detected.boolValue,
                   let id = row["id"] as? String else { return nil }
             let gauges = (row["gauges"] as? [[String: Any]] ?? []).compactMap { g -> GaugeDatum? in
-                guard let period = g["period"] as? String, ["月", "周", "5h"].contains(period),
+                guard let period = g["period"] as? String, ["月", "周", "日", "5h"].contains(period),
                       let pct = ParserUtil.num(g["remaining_pct"]), (0...100).contains(pct) else { return nil }
                 let reset = ParserUtil.resetLabel(period: period, date: ParserUtil.parseISO(g["resets_at"]),
                                                   remaining: pct, now: now)

@@ -1,0 +1,202 @@
+import SwiftUI
+
+enum CapsuleLayout {
+    static let size = CGSize(width: stripWidth + 62, height: 52)
+    static let radius = size.height / 2
+    static let capacity = 7
+    static let slot: CGFloat = 40
+    static let overflowSlot = slot + 4
+    static let stripWidth = CGFloat(capacity - 1) * slot + overflowSlot
+    static let hitHeight = size.height - 8
+    static let diameter: CGFloat = 26
+    static let line: CGFloat = 2.5
+    static let icon: CGFloat = 16
+}
+
+struct CapsuleRing: Identifiable, Equatable {
+    struct Period: Equatable {
+        let title: String
+        let remaining: Double?
+        let reset: String?
+        let hourly: Bool
+
+        init(_ gauge: GaugeDatum) {
+            title = gauge.period
+            remaining = QuotaDisplay(gauge.remaining).remaining
+            let text = gauge.resetText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            reset = gauge.resetStyle != .muted && text != "—" && text != "" ? text : nil
+            hourly = gauge.resetStyle == .hourly
+        }
+
+        var value: String { QuotaDisplay(remaining).percent ?? "未知" }
+    }
+
+    struct Channel: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let periods: [Period]
+        let credits: String?
+        let isStale: Bool
+        let alert: ChannelAlert?
+        var limitingPeriod: Period? {
+            // Keep the first record on ties, in the same order as the hover card.
+            var lowest: Period?
+            for period in periods {
+                if let value = period.remaining, value < (lowest?.remaining ?? .infinity) {
+                    lowest = period
+                }
+            }
+            return lowest
+        }
+        var remaining: Double? { limitingPeriod?.remaining }
+        var value: String { QuotaDisplay(remaining).percent ?? "未知" }
+
+        func help(folded: Bool) -> String {
+            var lines = ["\(name) · \(value)"]
+            if !folded {
+                lines += periods.map { period in
+                    "\(period.title) \(period.value)" + (period.reset.map { " · \($0) 重置" } ?? "")
+                }
+                if let credits { lines.append(credits) }
+            }
+            if isStale { lines.append("数据已过期") }
+            if let alert { lines.append(folded ? alert.badge : "\(alert.badge) · \(alert.detail)") }
+            return lines.joined(separator: folded ? " · " : "\n")
+        }
+    }
+
+    let channels: [Channel]
+    var id: String? { channels.count == 1 ? channels.first?.id : nil }
+    var overflow: Int { channels.count > 1 ? channels.count : 0 }
+    var width: CGFloat { overflow > 0 ? CapsuleLayout.overflowSlot : CapsuleLayout.slot }
+    var remaining: Double? { channels.compactMap(\.remaining).min() }
+    var title: String? {
+        guard overflow == 0, let title = channels.first?.limitingPeriod?.title else { return nil }
+        switch title {
+        case "月", "周", "日": return title
+        default: return title.hasSuffix("h") && Int(title.dropLast()) != nil ? title : "—"
+        }
+    }
+    var isStale: Bool { channels.allSatisfy(\.isStale) }
+    var alert: ChannelAlert? {
+        let alerts = channels.compactMap(\.alert)
+        return alerts.first(where: \.isError) ?? alerts.first
+    }
+    var help: String { channels.map { $0.help(folded: overflow > 0) }.joined(separator: "\n") }
+
+    static func project(widget: WidgetSnapshot?, layout: OverviewLayout, ao: AOSnapshot?, aoOnline: Bool) -> [Self] {
+        let cards = OverviewCards(widget, ao: false)
+        let ordered = layout.project(cards.ids).flatMap(\.cards)
+        let channels = ordered.compactMap { id -> Channel? in
+            guard case .channel(let key) = id, let channel = cards.channels[key] else { return nil }
+            let reading = OverviewCards.resolve(channel: channel, widget: widget, ao: ao, aoOnline: aoOnline)
+            let card = reading.channel
+            let credits = reading.credits?.compactText ?? card.subText
+            return Channel(id: key, name: card.name, periods: card.gauges.map(Period.init),
+                           credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
+        }
+        let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
+        var slots = channels.prefix(visible).map { Self(channels: [$0]) }
+        if visible < channels.count { slots.append(Self(channels: Array(channels.dropFirst(visible)))) }
+        return slots
+    }
+}
+
+struct CapsuleCaption: View {
+    let title: String?
+    let percent: String?
+
+    var body: some View {
+        // Compare intrinsic widths, never a truncated string. Two-digit legacy hours
+        // can need the last variant when combined with a value like "<100%".
+        ViewThatFits(in: .horizontal) {
+            label.font(.system(size: 10, weight: .semibold).width(.condensed)).fixedSize()
+            label.font(.system(size: 10, weight: .semibold).width(.compressed)).fixedSize()
+            label.font(.system(size: 9, weight: .semibold).width(.compressed)).fixedSize()
+        }
+        .monospacedDigit()
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+    }
+
+    private var label: Text {
+        guard let title, let percent else { return Text("—") }
+        let color: Color
+        switch title {
+        case "月": color = HUDPalette.capsuleMonth
+        case "周": color = HUDPalette.capsuleWeek
+        case "日": color = HUDPalette.capsuleDay
+        case "—": color = .secondary
+        default: color = HUDPalette.capsuleHours
+        }
+        return Text("\(Text(verbatim: title).foregroundColor(color)) \(percent)")
+    }
+}
+
+struct CapsuleRings: View {
+    @ObservedObject var loader: DataLoader
+    @ObservedObject var overview: OverviewSession
+    let icons: ChannelIconStore
+
+    var body: some View {
+        let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
+                                        ao: loader.ao, aoOnline: loader.aoOnline)
+        HStack(spacing: 0) {
+            if rings.isEmpty {
+                Text(loader.widget == nil ? "加载中…" : "暂无渠道")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            ForEach(rings) { ring in
+                let reading = QuotaDisplay(ring.remaining)
+                VStack(spacing: 2) {
+                    symbol(ring, reading)
+                        .overlay(alignment: .topTrailing) {
+                            if let alert = ring.alert {
+                                Circle().fill(QuotaColors.alertColor(alert))
+                                    .frame(width: 6, height: 6)
+                                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                                    .offset(x: 1, y: -1)
+                            }
+                        }
+                    if ring.overflow == 0 {
+                        CapsuleCaption(title: ring.title, percent: reading.percent)
+                            .frame(width: ring.width - 2, height: 14)
+                    }
+                }
+                .frame(width: ring.width, height: CapsuleLayout.hitHeight)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: ring.help))
+                .accessibilityHint(Text(verbatim: ring.help))
+            }
+        }
+        .background(alignment: .leading) {
+            // Keep the tracking area stable across 7 ↔ 8. Only occupied slots respond.
+            CapsuleHover(rings: rings)
+                .frame(width: CapsuleLayout.stripWidth, height: CapsuleLayout.hitHeight)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private func symbol(_ ring: CapsuleRing, _ reading: QuotaDisplay) -> some View {
+        if ring.overflow > 0 {
+            Text("+\(ring.overflow)")
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(reading.color)
+                .opacity(ring.isStale ? 0.6 : 1)
+                .lineLimit(1).minimumScaleFactor(0.6)
+                .frame(width: CapsuleLayout.overflowSlot - 8, height: CapsuleLayout.diameter)
+        } else {
+            let line = CapsuleLayout.line
+            ZStack {
+                QuotaArc(reading: reading, sweep: 1, line: line)
+                    .padding(line / 2)
+                    .rotationEffect(.degrees(-90))
+                    .opacity(ring.isStale ? 0.48 : 1)
+                ChannelIcon(channelID: ring.id, icons: icons, isStale: ring.isStale)
+                    .frame(width: CapsuleLayout.icon, height: CapsuleLayout.icon)
+            }
+            .frame(width: CapsuleLayout.diameter, height: CapsuleLayout.diameter)
+        }
+    }
+}

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 final class DaemonSettingsModel: ObservableObject {
     static let fastMinuteRange = 1...60
@@ -172,7 +173,7 @@ final class DaemonSettingsModel: ObservableObject {
 
     func restoreDefaults() {
         apply(DaemonSettings.defaults(for: providers))
-        message = "已恢复默认值，点击「保存」生效"
+        message = "已恢复默认值，点击「保存采集设置」生效"
     }
 
     func openConfigFile() {
@@ -206,9 +207,18 @@ private enum SettingsLaneColors {
     static let slowText = adaptive(light: 0xB45309, dark: 0xFBBF24)
 }
 
+extension DaemonProviderMeta {
+    var iconChannels: [String] {
+        var seen = Set<String>()
+        return channelIDs.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+}
+
 /// Native collection-settings page for the 356pt HUD card.
 struct DaemonSettingsView: View {
     @ObservedObject var model: DaemonSettingsModel
+    @ObservedObject var icons = ChannelIconStore()
+    @State private var iconError: String?
     let onBack: () -> Void
     let onLayoutChange: () -> Void
 
@@ -317,13 +327,22 @@ struct DaemonSettingsView: View {
 
     private var providerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("渠道设置")
+            HStack {
+                sectionTitle("渠道设置")
+                Spacer()
+                Text("点图标更换 · 仅本机即时生效")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            if let iconError {
+                Text(iconError).font(.system(size: 11)).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             VStack(spacing: 6) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Text("渠道")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .frame(width: 76, alignment: .leading)
+                        .frame(width: 110, alignment: .leading)
                     Text("超时")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
@@ -335,8 +354,7 @@ struct DaemonSettingsView: View {
                     Text("通道")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .frame(width: 48)
-                    Spacer(minLength: 0)
+                        .frame(width: 44)
                 }
                 ForEach(model.providers) { provider in
                     providerRow(provider)
@@ -352,12 +370,17 @@ struct DaemonSettingsView: View {
         let timeout = Int((model.timeouts[provider.id] ?? provider.defaultTimeout).rounded())
         let retry = model.retries[provider.id] ?? provider.defaultRetries
         let isSlow = model.lane(for: provider.id, defaultLane: provider.defaultLane) == "slow"
-        return HStack(spacing: 6) {
-            Text(provider.displayName)
-                .font(.system(size: 12, weight: .medium))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: 76, alignment: .leading)
+        let channels = provider.iconChannels
+        return HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
+                if channels.count != 1 {
+                    Text(provider.displayName).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                }
+                ForEach(channels, id: \.self) { id in
+                    iconControl(id, title: channels.count == 1 ? provider.displayName : id)
+                }
+            }
+            .frame(width: 110, alignment: .leading)
             stepper("\(timeout)s",
                     minus: { model.stepTimeout(provider.id, by: -5) },
                     plus: { model.stepTimeout(provider.id, by: 5) })
@@ -367,8 +390,67 @@ struct DaemonSettingsView: View {
                     plus: { model.stepRetries(provider.id, by: 1) })
                 .frame(width: 70)
             laneCapsule(provider, isSlow: isSlow)
-                .frame(width: 48)
-            Spacer(minLength: 0)
+                .frame(width: 44)
+        }
+    }
+
+    private func iconControl(_ id: String, title: String) -> some View {
+        let customized = icons.image(for: id) != nil || icons.isDamaged(id)
+        let action = customized ? "替换" : "选择"
+        return HStack(spacing: 2) {
+            Button {
+                chooseIcon(id)
+            } label: {
+                HStack(spacing: 4) {
+                    ChannelIcon(channelID: id, icons: icons)
+                        .frame(width: 16, height: 16)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                    Text(title).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(action) \(id) 图标")
+            .help("\(action) \(id) 图标…（PNG 或 JPEG）")
+            if customized {
+                Button {
+                    do {
+                        try icons.reset(id)
+                        iconError = nil
+                    } catch { iconError = "无法恢复默认图标，原图标已保留。" }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .frame(width: 18, height: 22).contentShape(Rectangle())
+                }
+                .accessibilityLabel("恢复 \(id) 默认图标")
+                .help("恢复 \(id) 默认图标")
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func chooseIcon(_ id: String) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "更换 \(id) 图标 · 仅本机即时生效"
+        panel.prompt = "使用图标"
+        panel.level = .modalPanel
+        let previous = NSWorkspace.shared.frontmostApplication
+        NSApp.activate(ignoringOtherApps: true)
+        defer {
+            if previous?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previous?.activate()
+            }
+        }
+        let selection = panel.runModal() == .OK ? panel.url : nil
+        do {
+            try icons.replace(id, with: selection)
+            iconError = nil
+        } catch {
+            iconError = "原图标已保留。请检查写入权限，选择本机 PNG 或 JPEG（≤5 MiB，长边 ≤4096 像素）。"
         }
     }
 
@@ -409,9 +491,9 @@ struct DaemonSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button("恢复默认") { model.restoreDefaults() }
+                Button("恢复采集默认值") { model.restoreDefaults() }
                 Spacer()
-                Button("保存") { _ = model.save() }
+                Button("保存采集设置") { _ = model.save() }
                     .buttonStyle(.borderedProminent)
             }
         }

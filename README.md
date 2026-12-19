@@ -2,7 +2,7 @@
 
 # AIQuotaHUD · mac-ai-quota-widget
 
-**macOS 原生多渠道 AI 额度菜单栏浮窗 · 终端 TUI · 2FA 与异构工具箱 · AI 原生 MCP & Skill**
+**在 macOS 菜单栏查看 AI 余量。展开查看重置时间，折叠查看各渠道的最低余量。**
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
@@ -11,30 +11,24 @@
 ![MCP & Skill](https://img.shields.io/badge/AI%20Native-MCP%20%26%20Skill-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)
 
-[核心亮点](#核心亮点) · [快速开始](#30-秒快速开始) · [支持渠道](#支持渠道一览) · [工具箱与 AI 工作流](#可扩展工具箱与-ai-原生工作流) · [架构与生态](#架构与插件生态) · [快捷键与隐私](#交互快捷键)
-
 简体中文 | [English](README.en.md)
 
-<br>
+[快速开始](#快速开始) · [读懂余量](#读懂余量) · [布局与图标](#布局与图标) · [支持渠道](#支持渠道一览) · [工具箱与 MCP](#可扩展工具箱与-ai-原生工作流) · [架构](#架构与插件生态) · [快捷键](#交互快捷键)
 
-![AIQuotaHUD Showcase](docs/assets/hero-showcase.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+  <img src="docs/assets/hero-showcase.png" width="600" alt="三列首页展示七张渠道卡的剩余百分比、重置时间和积分">
+</picture>
+
+<sub>截图均为中文界面，使用模拟数据。6 个服务可显示 7 张卡，Antigravity 的 Gemini 与 Claude 分开显示。</sub>
 
 </div>
 
----
+<a id="30-秒快速开始"></a>
 
-## 核心亮点
+## 快速开始
 
-- **独立原生双形态**：SwiftUI + AppKit 菜单栏浮窗 `AIQuotaHUD.app` 与 Rich 终端仪表盘 `ai-quota-tui` 共享同一份本地原子快照，无需任何额外额度软件依赖，原生支持 Apple Silicon 与 Intel Mac。
-- **开箱自动发现 6 大 AI 渠道**：自动探测本机 CLI 与会话凭证，未配置或未登录渠道自动隐藏不占位；内置失败防抖、陈旧数据保护与锁屏自动停刷机制。
-- **内置 2FA + 四运行时异构工具箱**：自带 macOS 钥匙串互通的 2FA 验证码页与 WorkBuddy 登录器，还支持挂载外部网页服务（`web_url`）、沙箱本地 HTML 应用（`web_bundle`）以及轻量脚本状态卡片（`command`）。
-- **AI 原生扩展（MCP + Skill）**：通过零依赖本地 stdio MCP 服务接入 Claude Code、Codex、Cursor 或 Claude Desktop，一句话查询/刷新额度，或直接让 AI 编写脚本、试跑校验并注册新的桌面小工具。
-
----
-
-## 30 秒快速开始
-
-> **环境要求**：macOS 14+、Xcode Command Line Tools（`xcode-select --install`，提供 `swiftc`）、Python `>= 3.11`（使用终端 TUI 需另装 `rich`，如 `pip install rich`）。
+> 需要 macOS 14+、Xcode Command Line Tools（`xcode-select --install`，提供 `swiftc`）、Python `>= 3.11`（使用终端界面还需安装 `rich`，如 `pip install rich`）。
 
 ```bash
 git clone https://github.com/leo-good-staff/mac-ai-quota-widget.git
@@ -42,9 +36,14 @@ cd mac-ai-quota-widget
 ./install.sh
 ```
 
-默认安装**独立采集守护进程**（`ai-quota-daemon`）、**菜单栏浮窗**（`/Applications/AIQuotaHUD.app`）与**终端仪表盘**（`ai-quota-tui`），并通过 `LaunchAgent` 托管开机自启。
+默认安装采集服务 `ai-quota-daemon`、原生浮窗 `/Applications/AIQuotaHUD.app` 和终端仪表盘 `ai-quota-tui`。采集服务与浮窗通过用户级 LaunchAgent 在登录时启动。
 
-### 安装选项
+1. **单击菜单栏图标**即可显示或隐藏浮窗。先登录常用服务，再点浮窗的刷新按钮。未配置的渠道自动隐藏，WorkBuddy 可从右键菜单连接。
+2. 点右上角的 **上箭头** 折叠成胶囊。将指针停在任一圆环上看明细，点下箭头展开。
+3. 点 **编辑布局** 整理首页。终端用户可运行 `ai-quota-tui --once` 查看同一份本地快照。
+
+<details>
+<summary>安装选项与卸载</summary>
 
 | 命令 | 说明 |
 |---|---|
@@ -52,66 +51,95 @@ cd mac-ai-quota-widget
 | `--with-mcp` | 额外安装零依赖本地 stdio MCP 服务（`~/.local/bin/ai-quota-mcp`） |
 | `--with-skill` | 安装开放式 Agent Skill 至 `~/.agents/skills/mac-ai-quota-widget`（可用 `--skill-dir` 指定路径） |
 | `--all` | 安装核心三件套 + MCP + Agent Skill |
-| `--with-ao-bridge` | 选装可选多模型路由预览插件（需本机另行配置模型池） |
+| `--with-ao-bridge` | 安装可选的多模型路由插件（需本机另行配置模型池） |
 | `--dry-run` | 仅预览安装步骤与路径，不修改本机系统与配置 |
-
-<details>
-<summary>卸载与彻底清理命令</summary>
 
 ```bash
 # 卸载服务、App 与软链（默认保留 ~/.config/ai-quota-hud/ 下的用户配置与登录态）
 ./uninstall.sh
 
-# 彻底移除全部用户配置、工具箱与本地快照
+# 同时删除 ~/.config/ai-quota-hud/ 下的配置和本地快照
 ./uninstall.sh --purge-config
 ```
 
+`--purge-config` 额外清理的范围限于上述配置目录。自定义图标和布局偏好单独保存在本机。
+
 </details>
 
----
+## 读懂余量
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quota-hover-dark.png">
+  <img src="docs/assets/quota-hover.png" width="480" alt="七环胶囊与 Kimi 悬停明细，5h 剩余 24%，低于周 54% 和月 68%">
+</picture>
+</p>
+
+**Kimi 为什么显示 `5h 24%`？** 图中月余量为 68%，周余量为 54%，5 小时余量为 24%。每个环取该渠道所有有效周期中最低的剩余百分比。悬停可查看渠道名、各周期余量及可用的重置时间或积分。
+
+- **周期标签**。内置采集仅提供月（紫）、周（蓝）和 `5h`（玫红，5 小时），不采集日额度。浮窗仅在快照明确提供 `日` 时兼容显示青色日标签。
+- **环的颜色**表示余量。至少 50% 为绿，20% 至不足 50% 为橙，大于 0% 且不足 20% 为红。用尽时显示灰色空环和 `0%`，没有有效读数时显示虚线环和 `—`。极小的正值显示为 `<0.1%`。
+- **最多七个位置**，按已保存的首页顺序排列。超过七个渠道时保留前六环，末位的 `+N` 汇总其余渠道，悬停可看名单和余量。
+
+## 布局与图标
+
+在首页点 **编辑布局**，选 **二列** 或 **三列**。点 **新建组** 并确认组名，拖动卡片即可排序或跨组移动。蓝线标出松手后的插入位置。点 **完成** 在本机保存，**撤销** 回退一步，**取消** 放弃这次编辑。窄屏会暂用二列。
+
+<p align="center">
+<picture>
+  <img src="docs/assets/layout-editor.png" width="560" alt="编辑布局时将 Kimi 拖入常用助手组，蓝线标出 Gemini 前的插入位置">
+</picture>
+</p>
+
+右键菜单栏图标，进入 **采集设置 → 渠道设置**。点对应图标选择本机 PNG 或 JPEG（不超过 5 MiB，长边不超过 4096 像素），胶囊图标立即更新。Gemini 和 Claude 可分别换图，点旁边的恢复按钮只还原该渠道。调整采集参数后另点 **保存采集设置**。
+
+<details>
+<summary>查看渠道设置中的独立图标入口</summary>
+
+<p align="center">
+  <img src="docs/assets/settings.png" width="390" alt="采集设置中 Gemini 和 Claude 各有独立的图标按钮">
+</p>
+
+</details>
 
 ## 支持渠道一览
 
-`ai-quota-daemon` 仅使用本机已登录凭证或官方 CLI 并发探测（均在本地只读解析或请求官方接口），未配置渠道自动隐藏：
+`ai-quota-daemon` 按本机已有登录状态或命令行工具探测渠道。下表列出可能的周期，实际以服务返回为准。
 
 | 渠道 | 自动探测来源 | 展示周期与余额信息 |
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | 5h / 周剩余百分比与重置时间 |
 | **Antigravity (Gemini / Claude)** | `agy` CLI（`$AGY_BIN` / `PATH` / `~/.local/bin/agy`） | Gemini & Claude 双卡 5h / 周额度 |
 | **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 月 / 周 / 5h 三周期额度与重置时间 |
-| **阿里云百炼 (Token Plan)** | `bl` CLI（`$BL_BIN` / `PATH` / `~/.local/bin/bl`） | 月周期百分比与总积分余量 |
+| **阿里云百炼 (Token Plan)** | `bl` CLI（`$BL_BIN` / `PATH` / `~/.local/bin/bl`） | 月 / 周 / 5h 余量与积分余额（视返回字段而定） |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | 周 / 5h 双周期额度与重置时间 |
-| **WorkBuddy** | HUD 右键或工具箱内「连接 WorkBuddy」内置登录 | 月周期积分余量（剩余/总额）与重置日 |
+| **WorkBuddy** | 右键「连接 WorkBuddy」或工具箱内「WorkBuddy 账号连接」 | 月周期积分余量（剩余/总额）与重置日 |
 
 ---
 
 ## 可扩展工具箱与 AI 原生工作流
 
-<div align="center">
+<p align="center">
+<picture>
+  <img src="docs/assets/toolbox-showcase.png" width="390" alt="工具箱内的验证码、WorkBuddy 连接、采集设置和自定义工具示例">
+</picture>
+</p>
 
-![Toolbox Showcase](docs/assets/toolbox-showcase.png)
+- `native` 内置 **2FA 验证码**（与 macOS 钥匙串安全互通，支持二维码/密钥导入）、**WorkBuddy 账号连接** 和 **采集设置**。
+- `web_url` 可嵌入网页，支持本地服务健康探测（`healthUrl`）与自动拉起（`startCmd`）。
+- `web_bundle` 通过 `aihud-bundle://` 在限定目录内运行本地 HTML/JS 应用，支持 `window.AIHUD` 主题同步与剪贴板桥接。
+- `command` 将脚本输出的 JSON（`CommandCardPayload`）渲染为原生指标卡、进度条、状态标签与交互按钮。
 
-</div>
+### 用 MCP 和 Skill 添加工具
 
-`AIQuotaHUD` 将高频信息与按需操作清晰分离：
+用 `./install.sh --with-mcp --with-skill` 安装模型上下文协议（MCP）服务和 Agent Skill，配置客户端后即可调用 **8 个标准 MCP 工具**（`quota_status`、`quota_refresh`、`toolbox_list`、`toolbox_scaffold`、`toolbox_validate`、`toolbox_add`、`toolbox_update`、`toolbox_remove`）生成脚手架、校验并注册工具。
 
-- **主仪表盘状态卡片**：展示各 AI 渠道余量卡片；仅当本机选装并运行可选路由插件时，首页网格才会自动出现「AO 路由」卡与 TUI 路由区块，普通用户默认零干扰。
-- **工具箱子页（4 种运行时）**：
-  - `native`：内置 **2FA 验证码**（与 macOS 钥匙串安全互通，支持二维码/密钥导入）与 **WorkBuddy 账号连接**。
-  - `web_url`：嵌入式网页视图，支持本地服务健康探测（`healthUrl`）与自动拉起（`startCmd`）。
-  - `web_bundle`：本地静态 HTML/JS 应用，通过 `aihud-bundle://` 严格锁定在沙箱根目录内运行，支持 `window.AIHUD` 主题同步与剪贴板桥接。
-  - `command`：任意可执行脚本输出轻量 JSON（`CommandCardPayload`），即可渲染为原生指标卡、进度条、状态标签与交互按钮。
-
-### MCP + Skill 闭环开发
-
-安装 `--with-mcp --with-skill` 后，你的 AI 编程助手获得 **8 个标准 MCP 工具**（`quota_status`、`quota_refresh`、`toolbox_list`、`toolbox_scaffold`、`toolbox_validate`、`toolbox_add`、`toolbox_update`、`toolbox_remove`），可以直接完成 **「脚手架生成 → 代码审查与试跑校验 → 注册到工具箱」** 全链路闭环：
-
-> 对 Claude Code / Codex 说一句：*“帮我用 mac-ai-quota-widget 工具箱写一个检查本地 Docker 容器状态的脚本卡片，自检通过后添加到工具箱。”*
+> 试试让编程助手写一个显示本机 Docker 容器状态的脚本卡片，校验后添加到工具箱。
 
 <details>
 <summary>MCP 客户端即贴配置（Claude Desktop / Cursor / Claude Code / Codex）</summary>
 
-运行 `./install.sh --with-mcp` 或 `bash mcp/install.sh` 后，按需加入对应客户端配置：
+运行 `./install.sh --with-mcp` 或 `bash mcp/install.sh` 后，按需加入对应客户端配置。
 
 **Claude Desktop / Cursor (JSON)**
 ```json
@@ -142,11 +170,11 @@ command = "$HOME/.local/bin/ai-quota-mcp" # 请替换为 bash mcp/install.sh 打
 
 ## 架构与插件生态
 
-核心组件保持严格单向依赖，采集与展示完全解耦：
+SwiftUI 浮窗、Rich 终端面板和 MCP 服务共用本地快照。采集服务在锁屏时暂停自动刷新，采集失败时可保留上次读数并标记过期。可选路由桥在线时，首页可显示独立的路由卡片，不占用折叠条的渠道位置。
 
 ```mermaid
 flowchart TB
-    subgraph Providers["6 个正交 Provider 插件（自动探测 · 未配置隐藏）"]
+    subgraph Providers["6 个服务插件（自动探测 · 未配置隐藏）"]
         P1["Codex"]
         P2["Antigravity<br/>(Gemini / Claude)"]
         P3["Kimi"]
@@ -220,8 +248,8 @@ ai-quota-daemon config reset                                 # 恢复默认
 
 ## 隐私与安全原则
 
-1. **100% 本地处理**：所有采集、缓存与渲染均在本机完成，零遥测、零第三方上传。
-2. **最小权限落盘**：配置目录 `0700`、快照与会话文件 `0600` 原子写入 `~/.config/ai-quota-hud/`。
+1. **本地运行**。额度快照保存在本机，应用不发送遥测。采集会访问相应服务，外部网页和脚本也可能联网。
+2. **本地文件权限**：配置目录 `0700`、快照与会话文件 `0600` 原子写入 `~/.config/ai-quota-hud/`。
 3. **钥匙串安全隔离**：2FA TOTP 密钥存入 macOS Keychain（支持当前会话内存缓存减少重复授权弹窗）。
 4. **脱敏与沙箱边界**：错误输出自动脱敏敏感凭据，本地 HTML 工具箱通过 `aihud-bundle://` 严格限定在沙箱根目录内访问。
 

@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import Combine
-import WebKit
 
 @main
 enum AIQuotaHUDMain {
@@ -10,35 +9,6 @@ enum AIQuotaHUDMain {
         app.setActivationPolicy(.accessory) // no Dock icon or application menu (LSUIElement)
         app.delegate = AppDelegate.shared   // NSApplication.delegate is weak: keep a strong ref
         app.run()
-    }
-}
-
-final class HUDPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-
-    // A nonactivating panel can have a field editor or WKWebView while another app owns the menu bar.
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.contains(.command),
-           isTextInputResponder(firstResponder),
-           NSApp.mainMenu?.performKeyEquivalent(with: event) == true {
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-
-    private func isTextInputResponder(_ responder: NSResponder?) -> Bool {
-        if responder is NSTextView { return true }
-        guard let view = responder as? NSView else { return false }
-        return sequence(first: view, next: \.superview).contains { $0 is WKWebView }
-    }
-}
-
-/// NSHostingView that turns every non-interactive area into a drag handle.
-/// Buttons handle their own mouseDown deeper in the view tree, so only
-/// background / label regions ever reach this override.
-final class DraggableHostingView<Content: View>: NSHostingView<Content> {
-    override func mouseDown(with event: NSEvent) {
-        window?.performDrag(with: event)
     }
 }
 
@@ -66,7 +36,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
 
     static let expandedWidth: CGFloat = 356
-    static let collapsedSize = NSSize(width: 240, height: 34)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -132,6 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         d.removeObject(forKey: "aiqh.pos.x")
         d.removeObject(forKey: "aiqh.pos.y")
 
+        state.observeOverview(loader)
+        state.overview.onLayout = { [weak self] in self?.scheduleOverviewLayout() }
         let rootView = HUDRootView(
             loader: loader,
             state: state,
@@ -157,11 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.contentView = hostingView
-        panel.delegate = self
+        OverviewInput(session: state.overview, viewport: state.viewport).attach(to: panel)
         self.panel = panel
+        panel.delegate = self
 
         applyLevel()
-        resizeToFit(animated: false)   // size first: position math needs the final frame
         restorePositionOrDefault()
 
         state.$collapsed
@@ -177,18 +148,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .tool, .workbuddyAuth: interactive = true
                 default: interactive = false
                 }
-                self.panel.becomesKeyOnlyIfNeeded = !interactive
+                self.panel.becomesKeyOnlyIfNeeded = !interactive && !self.state.overview.editing
                 self.resizeToFit(animated: true)
                 if interactive { self.panel.makeKey() }
             }
             .store(in: &cancellables)
-        loader.$widget.map { $0?.channels.count }.combineLatest(loader.$aoAvailable)
-            .removeDuplicates(by: ==)
+        loader.$aoAvailable.removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, available in
+            .sink { [weak self] available in
                 guard let self else { return }
                 if !available && self.state.activePage == .aoPacing { self.state.activePage = .overview }
-                if self.state.activePage == .overview { self.resizeToFit(animated: false) }
             }
             .store(in: &cancellables)
         loader.$ao.combineLatest(loader.$aoOnline, loader.$pacingConfigError)
@@ -213,13 +182,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in self?.applyLevel() }
             .store(in: &cancellables)
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWindowMove(_:)),
-            name: NSWindow.didMoveNotification,
-            object: panel
-        )
-
         setupStatusItem()
         toolboxModel.reload()
         loader.start()
@@ -229,11 +191,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        state.leaveOverview()
         loader.stop()
-        persistPosition()
     }
 
     private func hideWindow() {
+        state.leaveOverview()
         panel.orderOut(nil)
         switch state.activePage {
         case .totp, .toolbox, .tool, .workbuddyAuth, .daemonSettings:
@@ -261,33 +224,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func positionBelowStatusItem() {
+        state.overview.interrupt()
+        let button = statusItem?.button
+        let rect = button.flatMap { item in
+            item.window?.convertToScreen(item.convert(item.bounds, to: nil))
+        }
+        targetScreen = button?.window?.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(rect ?? .null) })
+            ?? activeScreen()
+        guard let screen = activeScreen() else { return }
+        let safe = safeRect(screen)
         resizeToFit(animated: false)
         let size = panel.frame.size
-        if let button = statusItem?.button,
-           let btnWindow = button.window {
-            let buttonScreenFrame = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
-            if !buttonScreenFrame.isNull,
-               buttonScreenFrame.width > 0,
-               buttonScreenFrame.height > 0,
-               let screen = btnWindow.screen
-                ?? NSScreen.screens.first(where: { $0.frame.intersects(buttonScreenFrame) })
-                ?? NSScreen.main {
-                let origin = MenuBarAnchorLayout.originBelowStatusItem(
-                    buttonScreenFrame: buttonScreenFrame,
-                    panelSize: size,
-                    visibleFrame: screen.visibleFrame
-                )
-                panel.setFrameOrigin(origin)
-                return
-            }
-        }
-        if let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first {
-            let vf = screen.visibleFrame
-            let minX = vf.minX + 8
-            let fallbackX = round(max(minX, vf.maxX - size.width - 12))
-            let fallbackY = round(max(vf.minY + 8, vf.maxY - size.height - 6))
-            panel.setFrameOrigin(NSPoint(x: fallbackX, y: fallbackY))
-        }
+        let fallback = CGRect(x: safe.maxX - size.width / 2 - 12, y: safe.maxY, width: 0, height: 0)
+        let origin = MenuBarAnchorLayout.originBelowStatusItem(
+            buttonScreenFrame: rect.flatMap { $0.isEmpty ? nil : $0 } ?? fallback,
+            panelSize: size, visibleFrame: safe
+        )
+        position.top = CGPoint(x: origin.x, y: origin.y + size.height)
+        resizeToFit(animated: false)
+        recordPosition()
     }
 
     // MARK: - Menu bar
@@ -418,104 +374,134 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.level = state.pinnedToDesktop ? Self.desktopLevel : .floating
     }
 
-    // MARK: - Position persistence
+    // MARK: - Screen selection and placement
 
-    private func persistPosition() {
-        let o = panel.frame.origin
-        UserDefaults.standard.set(Double(o.x), forKey: "aiqh.hudOriginV2.x")
-        UserDefaults.standard.set(Double(o.y), forKey: "aiqh.hudOriginV2.y")
+    private var position = HUDWindowPosition(defaults: .standard)
+    private var targetScreen: NSScreen?
+    private var layoutQueued = false
+    private var settingFrame = false
+    private var trackingMove = false
+    private var movedWindow = false
+
+    private func activeScreen() -> NSScreen? {
+        if let targetScreen, NSScreen.screens.contains(targetScreen) { return targetScreen }
+        return NSScreen.main ?? NSScreen.screens.first
     }
 
-    @objc private func handleWindowMove(_ note: Notification) {
-        persistPosition()
+    private func safeRect(_ screen: NSScreen) -> CGRect {
+        let insets = screen.safeAreaInsets
+        let frame = screen.frame
+        let safe = CGRect(x: frame.minX + insets.left, y: frame.minY + insets.bottom,
+                          width: frame.width - insets.left - insets.right,
+                          height: frame.height - insets.top - insets.bottom)
+        let r = screen.visibleFrame.intersection(safe)
+        return CGRect(x: ceil(r.minX), y: ceil(r.minY),
+                      width: floor(r.maxX) - ceil(r.minX), height: floor(r.maxY) - ceil(r.minY))
     }
 
     private func restorePositionOrDefault() {
-        let d = UserDefaults.standard
-        if let x = d.object(forKey: "aiqh.hudOriginV2.x") as? Double,
-           let y = d.object(forKey: "aiqh.hudOriginV2.y") as? Double {
-            let p = NSPoint(x: x, y: y)
-            if let screen = NSScreen.screens.first(where: {
-                $0.visibleFrame.insetBy(dx: -40, dy: -40).contains(p)
-            }) {
-                panel.setFrameOrigin(clampToVisible(p, size: panel.frame.size, screen: screen))
-                return
-            }
+        if let point = position.legacy ?? position.top {
+            targetScreen = NSScreen.screens.first(where: { $0.frame.contains(point) })
+                ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -40, dy: -40).contains(point) })
+            if targetScreen == nil { position = HUDWindowPosition() }
         }
-        resetToDefault(persist: false)
+        targetScreen = activeScreen()
+        resizeToFit(animated: false)
     }
 
-    /// Default spot: left-aligned with the native Calendar/Weather widgets.
-    /// Measured on the real desktop: widgets sit at x=8 with an 8pt top gap
-    /// below the menu bar, are 180pt tall, and the HUD follows with an 8pt gap.
-    private func defaultOrigin(size: NSSize, screen: NSScreen) -> NSPoint {
-        let menuBar = screen.frame.maxY - screen.visibleFrame.maxY
-        return NSPoint(x: screen.visibleFrame.minX + 8,
-                       y: screen.frame.maxY - menuBar - 8 - 180 - 8 - size.height)
+    private func resetToDefault() {
+        state.overview.interrupt()
+        targetScreen = NSScreen.main
+        position = HUDWindowPosition()
+        resizeToFit(animated: false)
+        recordPosition()
     }
 
-    private func resetToDefault(persist: Bool = true) {
-        guard let screen = NSScreen.main else { return }
-        panel.setFrameOrigin(clampToVisible(defaultOrigin(size: panel.frame.size, screen: screen),
-                                            size: panel.frame.size, screen: screen))
-        if persist { persistPosition() }
+    private func recordPosition() {
+        position.top = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
+        position.persist(panel.frame, defaults: .standard)
     }
 
-    private func clampToVisible(_ origin: NSPoint, size: NSSize, screen: NSScreen) -> NSPoint {
-        let vf = screen.visibleFrame
-        let x = min(max(origin.x, vf.minX + 4), vf.maxX - size.width - 4)
-        let y = min(max(origin.y, vf.minY + 4), vf.maxY - size.height - 4)
-        return NSPoint(x: x, y: y)
+    // willMove is the beginning of an AppKit window drag, not an arbitrary didMove.
+    // performDrag may consume mouse-up, so also check the button after tracking.
+    func windowWillMove(_ notification: Notification) {
+        guard !settingFrame, !trackingMove, !state.overview.editing,
+              NSEvent.pressedMouseButtons & 1 != 0 else { return }
+        trackingMove = true
+        movedWindow = false
+        waitForMoveEnd()
     }
 
-    // MARK: - Page and collapse resizing (top-left corner anchored)
+    func windowDidMove(_ notification: Notification) {
+        if trackingMove && !settingFrame { movedWindow = true }
+    }
 
-    private func activeScreen(for frame: NSRect? = nil) -> NSScreen? {
-        let ref = frame ?? panel.frame
-        return panel.screen
-            ?? NSScreen.screens.first(where: { $0.frame.intersects(ref) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+    private func waitForMoveEnd() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, self.trackingMove else { return }
+            if NSEvent.pressedMouseButtons & 1 != 0 { self.waitForMoveEnd(); return }
+            self.trackingMove = false
+            if self.movedWindow {
+                self.targetScreen = self.panel.screen ?? NSScreen.main
+                self.position.top = CGPoint(x: self.panel.frame.minX, y: self.panel.frame.maxY)
+            }
+            self.resizeToFit(animated: false)
+            if self.movedWindow { self.recordPosition() }
+        }
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        state.overview.interrupt()
+        targetScreen = activeScreen()
+        resizeToFit(animated: false)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard !settingFrame, !trackingMove, let screen = panel?.screen, screen != targetScreen else { return }
+        state.overview.interrupt()
+        targetScreen = screen
+        resizeToFit(animated: false)
+    }
+
+    private func scheduleOverviewLayout() {
+        guard !layoutQueued else { return }
+        layoutQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.layoutQueued = false
+            guard self.state.activePage == .overview && !self.state.collapsed else { return }
+            self.resizeToFit(animated: false)
+        }
     }
 
     private func resizeToFit(animated: Bool) {
-        panel.layoutIfNeeded()
-        hostingView.layoutSubtreeIfNeeded()
-        let screen = activeScreen()
-        let target: NSSize
+        guard !trackingMove, !state.overview.pressed, let screen = activeScreen() else { return }
+        let safe = safeRect(screen)
+        state.overview.setSafe(safe)
+        let target: CGSize
         if state.collapsed {
             target = HUDWindowLayout.collapsedSize
+        } else if state.activePage == .overview {
+            target = state.overview.plan.size
         } else if state.activePage == .workbuddyAuth {
             target = NSSize(width: 520, height: 640)
         } else if case .tool(let id) = state.activePage {
             let raw = toolboxModel.tool(for: id)?.size.cgSize ?? WebToolSize.standard.cgSize
-            target = HUDWindowLayout.clampedWebToolSize(raw, visibleFrame: screen?.visibleFrame)
+            target = HUDWindowLayout.clampedWebToolSize(raw, visibleFrame: screen.visibleFrame)
         } else {
-            let fit = hostingView.fittingSize
-            target = NSSize(width: Self.expandedWidth, height: max(fit.height, 120))
+            panel.layoutIfNeeded()
+            hostingView.layoutSubtreeIfNeeded()
+            target = NSSize(width: Self.expandedWidth, height: max(hostingView.fittingSize.height, 120))
         }
-        var frame = panel.frame
-        if let screen {
-            let vf = screen.visibleFrame
-            if state.activePage == .overview {
-                frame.origin.y += frame.height - target.height // keep top edge
-                frame.size = target
-                let minX = vf.minX + 8
-                let maxX = max(minX, vf.maxX - target.width - 8)
-                frame.origin.x = round(min(max(frame.origin.x, minX), maxX))
-            } else {
-                frame = HUDWindowLayout.resizedFrame(
-                    currentFrame: frame,
-                    targetSize: target,
-                    visibleFrame: vf
-                )
-            }
-        } else {
-            frame.origin.y += frame.height - target.height
-            frame.size = target
+        let frame = position.frame(size: target, safe: safe)
+        if position.top == nil, let origin = position.legacy, state.overview.loaded,
+           !state.collapsed && state.activePage == .overview {
+            position.top = CGPoint(x: origin.x, y: origin.y + target.height)
         }
         if frame != panel.frame {
-            panel.setFrame(frame, display: true, animate: animated)
+            settingFrame = true
+            panel.setFrame(frame, display: true, animate: animated && state.activePage != .overview)
+            settingFrame = false
         }
     }
 

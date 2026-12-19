@@ -660,7 +660,7 @@ final class ToolboxStore {
 
 enum HUDWindowLayout {
     static let standardWidth: CGFloat = 356
-    static let collapsedSize = CGSize(width: 240, height: 34)
+    static let collapsedSize = CapsuleLayout.size
 
     static func clampedWebToolSize(
         _ targetSize: CGSize,

@@ -1369,6 +1369,14 @@ private func testStandaloneQuota() {
     check(wb?.subText == "197/52.6k分" && wb?.detailTooltip == "剩余 197 / 52,600 积分", "v2 absolute credits")
     check(snap.channels.compactMap { $0.alert?.badge } == ["需重登", "刷新超时", "同步异常"], "v2 badges")
     check(QuotaSnapshotV2Parser.parse(["channels": []]).channels.isEmpty, "empty v2 snapshot hides all cards")
+    let periods = QuotaSnapshotV2Parser.parse(dict("""
+    {"channels":[{"id":"sample","detected":true,"gauges":[
+      {"period":"5h","remaining_pct":28},{"period":"日","remaining_pct":0.2},
+      {"period":"日","remaining_pct":-1},{"period":"24h","remaining_pct":50},
+      {"period":"daily","remaining_pct":90},{"remaining_pct":0}]}]}
+    """)).channels.first?.gauges ?? []
+    check(periods.map(\.period) == ["5h", "日"] && periods.map(\.remaining) == [28, 0.2],
+          "v2 accepts explicit daily quota, keeps 5h and rejects inferred or invalid periods")
     check(RefreshStreamParser.channelIDs(forProvider: "bailian") == ["alibabatokenplan"], "daemon provider alias")
     let start = RefreshStreamParser.parse(line: #"{"event":"start","providers":["kimi"]}"#)
     check(start?.total == 1 && start?.pending == ["kimi"], "daemon progress without explicit counters")

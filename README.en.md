@@ -2,7 +2,7 @@
 
 # AIQuotaHUD · mac-ai-quota-widget
 
-**Native macOS Multi-Provider AI Quota Menu Bar HUD · Terminal TUI · 2FA & Heterogeneous Toolbox · AI-Native MCP & Skill**
+**Track AI quotas from the macOS menu bar. Expand for reset times or collapse to see which window has the least left.**
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
@@ -11,30 +11,22 @@
 ![MCP & Skill](https://img.shields.io/badge/AI%20Native-MCP%20%26%20Skill-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)
 
-[Highlights](#highlights) · [Quick Start](#quick-start) · [Providers](#supported-providers) · [Toolbox & AI Workflow](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts & Privacy](#keyboard-shortcuts)
-
 [简体中文](README.md) | English
 
-<br>
+[Quick start](#quick-start) · [Reading the rings](#reading-the-rings) · [Layout and icons](#layout-and-icons) · [Providers](#supported-providers) · [Toolbox and MCP](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts](#keyboard-shortcuts)
 
-![AIQuotaHUD Showcase](docs/assets/hero-showcase.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+  <img src="docs/assets/hero-showcase.png" width="600" alt="Seven quota cards in three columns with percentages, resets and credits">
+</picture>
+
+<sub>Actual Chinese UI with simulated data throughout. Six providers can show seven cards because Antigravity separates Gemini and Claude.</sub>
 
 </div>
 
----
-
-## Highlights
-
-- **Standalone Native Dual UI**: A SwiftUI + AppKit menu bar HUD (`AIQuotaHUD.app`) and a Rich terminal dashboard (`ai-quota-tui`) reading the same local atomic snapshot — zero external quota apps required, native on both Apple Silicon and Intel Macs.
-- **Auto-Discovery Across 6 AI Providers**: Automatically detects local CLI tools and credentials, hiding unconfigured providers cleanly; includes anti-degradation guards, stale-data protection, and automatic pause on screen lock.
-- **Built-in 2FA & 4-Runtime Heterogeneous Toolbox**: Ships with macOS Keychain-backed 2FA TOTP codes and WorkBuddy in-app sign-in, plus support for external web apps (`web_url`), sandboxed local HTML bundles (`web_bundle`), and lightweight script cards (`command`).
-- **AI-Native Extensions (MCP + Skill)**: Connect directly to Claude Code, Codex, Cursor, or Claude Desktop via a zero-dependency local stdio MCP server to query quotas or let AI scaffold, validate, and register new desktop tools.
-
----
-
 ## Quick Start
 
-> **Requirements**: macOS 14+, Xcode Command Line Tools (`xcode-select --install` for `swiftc`), Python `>= 3.11` (`rich` is required for `ai-quota-tui`, e.g. `pip install rich`).
+> Requires macOS 14+, Xcode Command Line Tools (`xcode-select --install` for `swiftc`), Python `>= 3.11` (`rich` is required for `ai-quota-tui`, e.g. `pip install rich`).
 
 ```bash
 git clone https://github.com/leo-good-staff/mac-ai-quota-widget.git
@@ -42,9 +34,14 @@ cd mac-ai-quota-widget
 ./install.sh
 ```
 
-By default, `./install.sh` installs the standalone collector (`ai-quota-daemon`), builds and signs `/Applications/AIQuotaHUD.app`, installs `ai-quota-tui`, and registers user `LaunchAgent` jobs.
+The installer sets up the collector (`ai-quota-daemon`), the native HUD (`/Applications/AIQuotaHUD.app`) and the terminal dashboard (`ai-quota-tui`). User LaunchAgents start the collector and HUD at login.
 
-### Installer Options
+1. **Click the menu bar icon** to show or hide the HUD. Sign in to your providers, then click refresh. Unconfigured channels stay hidden. Right-click the icon to connect WorkBuddy.
+2. **Click the up arrow** at the top right to collapse the HUD. Hover over a ring for details. Click the down arrow to expand.
+3. **Choose 编辑布局 (Edit layout)** to arrange cards. Run `ai-quota-tui --once` to see the same local snapshot in your terminal.
+
+<details>
+<summary>Installer options and uninstall commands</summary>
 
 | Flag | Description |
 |---|---|
@@ -55,31 +52,64 @@ By default, `./install.sh` installs the standalone collector (`ai-quota-daemon`)
 | `--with-ao-bridge` | Install optional multi-role model routing bridge (requires local pool config) |
 | `--dry-run` | Preview planned steps without modifying the system |
 
-<details>
-<summary>Uninstall & Clean Purge</summary>
-
 ```bash
 # Remove LaunchAgents, AIQuotaHUD.app, MCP, and symlinks (preserves ~/.config/ai-quota-hud/)
 ./uninstall.sh
 
-# Remove everything including local snapshots, toolbox registry, and sessions
+# Also remove configuration and local snapshots in ~/.config/ai-quota-hud/
 ./uninstall.sh --purge-config
 ```
 
+The additional cleanup by `--purge-config` is limited to the directory above. Custom icons and layout preferences are stored separately on this Mac.
+
 </details>
 
----
+## Reading the rings
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quota-hover-dark.png">
+  <img src="docs/assets/quota-hover.png" width="480" alt="Seven rings and Kimi details. The five-hour window has 24% left, below 54% weekly and 68% monthly.">
+</picture>
+</p>
+
+**Why does Kimi show `5h 24%`?** In this example, Kimi has 68% left for the month, 54% for the week and 24% for five hours. The ring shows the lowest valid remaining percentage for that channel. Hover to see its name, all windows and any available reset times or credits.
+
+- **Window labels.** The built-in collector reports only monthly (purple 月), weekly (blue 周) and five-hour (pink `5h`) windows. It does not collect daily quotas. For compatibility, the HUD displays a teal `日` only when a snapshot explicitly supplies a daily window.
+- **Arc color shows how much remains.** Green starts at 50%, orange at 20% and red covers positive values below 20%. An empty gray ring with `0%` means exhausted. A dashed ring with `—` means no valid reading. Tiny positive values display as `<0.1%`.
+- **Seven slots follow your saved card order.** With more than seven channels, the first six keep their rings. Hover over `+N` in the last slot to see the others and their remaining quotas.
+
+## Layout and icons
+
+Choose **编辑布局** (Edit layout), then **二列** (two columns) or **三列** (three). Choose **新建组** (New group), confirm a name and drag cards to reorder them or move them between groups. The blue line marks where the card will land. **完成** saves locally, **撤销** undoes one step and **取消** discards the edit. Narrow screens temporarily use two columns.
+
+<p align="center">
+<picture>
+  <img src="docs/assets/layout-editor.png" width="560" alt="Dragging Kimi into the 常用助手 group. The blue line marks the position before Gemini.">
+</picture>
+</p>
+
+Right-click the menu bar icon and open **采集设置 → 渠道设置** (Collection settings → Channel settings). Click an icon to select a local PNG or JPEG up to 5 MiB and 4096 pixels on its longest side. The ring updates immediately. Gemini and Claude have separate icons. The reset button beside an icon restores just that channel. For polling changes, click **保存采集设置** (Save collection settings).
+
+<details>
+<summary>Show the per-channel icon controls</summary>
+
+<p align="center">
+  <img src="docs/assets/settings.png" width="390" alt="Collection settings with separate icons for Gemini and Claude">
+</p>
+
+</details>
 
 ## Supported Providers
 
-`ai-quota-daemon` discovers configured local credentials and CLI binaries automatically (unconfigured providers remain hidden):
+`ai-quota-daemon` detects local sign-ins and command-line tools. The windows below depend on what each provider returns.
 
 | Provider | Detection Source | Displayed Windows & Credits |
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | 5h / weekly remaining % and reset time |
 | **Antigravity (Gemini / Claude)** | `agy` CLI (`$AGY_BIN` / `PATH` / `~/.local/bin/agy`) | Dual cards for Gemini & Claude (5h / weekly) |
 | **Kimi** | `~/.kimi/credentials/kimi-code.json` (auto-refresh supported) | Monthly / weekly / 5h quotas & reset times |
-| **Alibaba Bailian (Token Plan)** | `bl` CLI (`$BL_BIN` / `PATH` / `~/.local/bin/bl`) | Monthly remaining % & total credit balance |
+| **Alibaba Bailian (Token Plan)** | `bl` CLI (`$BL_BIN` / `PATH` / `~/.local/bin/bl`) | Monthly / weekly / 5h remaining % and credits when available |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | Weekly / 5h quotas & reset times |
 | **WorkBuddy** | Built-in WKWebView sign-in via menu bar / Toolbox | Monthly credits (remaining / total) & reset date |
 
@@ -87,27 +117,27 @@ By default, `./install.sh` installs the standalone collector (`ai-quota-daemon`)
 
 ## Extensible Toolbox and AI-Native Workflow
 
-<div align="center">
+<p align="center">
+<picture>
+  <img src="docs/assets/toolbox-showcase.png" width="390" alt="Toolbox with two-factor codes, WorkBuddy sign-in, collection settings and sample tools">
+</picture>
+</p>
 
-![Toolbox Showcase](docs/assets/toolbox-showcase.png)
+- `native` includes **2FA TOTP** (shared securely via macOS Keychain), **WorkBuddy sign-in** and **collection settings**.
+- `web_url` embeds a web page with optional health checks (`healthUrl`) and auto-launch (`startCmd`).
+- `web_bundle` runs local HTML/JS apps under `aihud-bundle://` with `window.AIHUD` theme and clipboard bridge.
+- `command` renders a script’s `CommandCardPayload` JSON as native metric tiles, progress bars, status badges, and action buttons.
 
-</div>
+### Adding tools with MCP and the Agent Skill
 
-`AIQuotaHUD` cleanly separates high-frequency status monitoring from on-demand utilities:
+Run `./install.sh --with-mcp --with-skill` to install the Model Context Protocol (MCP) server and Agent Skill. Configure a client to use **8 MCP tools** (`quota_status`, `quota_refresh`, `toolbox_list`, `toolbox_scaffold`, `toolbox_validate`, `toolbox_add`, `toolbox_update`, `toolbox_remove`) to scaffold, test-run, and register custom tools.
 
-- **Main Dashboard Cards**: Displays live provider quota rings; optional routing status cards appear automatically only when the optional routing bridge is installed and running.
-- **Toolbox Subpage (4 Runtimes)**:
-  - `native`: Built-in **2FA TOTP** (shared securely via macOS Keychain) and **WorkBuddy Sign-in**.
-  - `web_url`: Embedded web view with optional health checks (`healthUrl`) and auto-launch (`startCmd`).
-  - `web_bundle`: Local static HTML/JS apps sandboxed under `aihud-bundle://` with `window.AIHUD` theme and clipboard bridge.
-  - `command`: Any script emitting compact `CommandCardPayload` JSON renders into native metric tiles, progress bars, status badges, and action buttons.
-
-### MCP + Skill Closed Loop
-
-With `--with-mcp --with-skill`, AI coding assistants gain **8 MCP tools** (`quota_status`, `quota_refresh`, `toolbox_list`, `toolbox_scaffold`, `toolbox_validate`, `toolbox_add`, `toolbox_update`, `toolbox_remove`) to scaffold, test-run, and register custom tools end-to-end.
+> Try asking your assistant to create a Docker status card, validate it and add it to the toolbox.
 
 <details>
-<summary>Ready-to-Paste MCP Configs (Claude Desktop / Cursor / Claude Code / Codex)</summary>
+<summary>MCP client configuration (Claude Desktop / Cursor / Claude Code / Codex)</summary>
+
+Use the configuration for your client after running `./install.sh --with-mcp` or `bash mcp/install.sh`. If the client does not expand `~`, use the absolute path printed by the installer.
 
 **Claude Desktop / Cursor (JSON)**
 ```json
@@ -137,9 +167,11 @@ command = "$HOME/.local/bin/ai-quota-mcp" # Replace with the absolute path print
 
 ## Architecture & Plugin Ecosystem
 
+The SwiftUI HUD, Rich terminal dashboard and MCP server read the same local snapshot. Automatic polling pauses when the screen locks. Failed probes can retain the last reading and mark it stale. When the optional routing bridge is online, the overview can show a separate routing card. It takes no ring slot.
+
 ```mermaid
 flowchart TB
-    subgraph Providers["6 Orthogonal Provider Plugins (Auto-Detected)"]
+    subgraph Providers["6 Provider Plugins (Auto-Detected)"]
         P1["Codex"]
         P2["Antigravity<br/>(Gemini / Claude)"]
         P3["Kimi"]
@@ -182,7 +214,7 @@ flowchart TB
 <summary>Menu Bar HUD & Terminal TUI Controls</summary>
 
 - **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA / Collection Settings, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
-- **Terminal TUI (`ai-quota-tui`)**: `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Collection Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` toggle fast/slow lane, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
+- **Terminal dashboard (`ai-quota-tui`)** — `--once` for one frame · `--compact` for compact mode · `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Collection Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` toggle fast/slow lane, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
 
 </details>
 
@@ -204,7 +236,7 @@ ai-quota-daemon config reset                                 # back to defaults
 
 ## Privacy & Security
 
-1. **100% Local Execution**: All probing, caching, and UI rendering happen locally with zero telemetry.
+1. **Local execution.** Snapshots stay on your Mac. The app sends no telemetry. Quota checks contact the relevant providers, and external pages and scripts may use the network.
 2. **Least-Privilege Persistence**: Snapshots and sessions are written atomically (`0700` dir / `0600` file) under `~/.config/ai-quota-hud/`.
 3. **Keychain Storage**: 2FA TOTP secrets are stored in macOS Keychain with in-session memory caching to minimize prompts.
 4. **Redaction & Sandbox**: Error logs redact credentials automatically, and `web_bundle` pages are strictly confined to their bundle root via `aihud-bundle://`.

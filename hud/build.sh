@@ -14,9 +14,14 @@ APP_DIR="$BUILD_DIR/$APP_NAME.app"
 
 TOTP_SOURCES=(Sources/TOTP.swift Sources/QRImport.swift Sources/AccountStore.swift Sources/TOTPView.swift)
 TOOLBOX_SOURCES=(Sources/ToolboxStore.swift Sources/ToolboxView.swift Sources/WebRuntime.swift Sources/CommandToolView.swift)
-DAEMON_CONFIG_SOURCES=(Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
+DAEMON_CONFIG_SOURCES=(Sources/ChannelIcons.swift Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
 
-HUD_SOURCES=(Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
+OVERVIEW_SOURCES=(
+    Sources/OverviewLayout.swift Sources/OverviewDrag.swift Sources/OverviewStore.swift
+    Sources/OverviewSession.swift Sources/OverviewCards.swift Sources/OverviewEditor.swift
+    Sources/OverviewPanel.swift
+)
+HUD_SOURCES=(Sources/HUDPanel.swift "${OVERVIEW_SOURCES[@]}" Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/CapsuleRings.swift Sources/CapsuleHover.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
 
 run_tests() (
     local test_home
@@ -49,6 +54,18 @@ run_tests() (
     swiftc -O -target "$TARGET_TRIPLE" \
         -o "$BUILD_DIR/DaemonConfigTests" Sources/Models.swift "${DAEMON_CONFIG_SOURCES[@]}" Tests/DaemonConfigTests.swift
     "$BUILD_DIR/DaemonConfigTests"
+    echo "== building and running channel icon tests =="
+    swiftc -target "$TARGET_TRIPLE" \
+        -o "$BUILD_DIR/ChannelIconsTests" Sources/Models.swift "${DAEMON_CONFIG_SOURCES[@]}" Tests/ChannelIconsTests.swift
+    "$BUILD_DIR/ChannelIconsTests"
+    echo "== building and running overview layout tests =="
+    swiftc -target "$TARGET_TRIPLE" -framework WebKit \
+        -o "$BUILD_DIR/OverviewLayoutTests" "${HUD_SOURCES[@]}" Tests/OverviewLayoutTests.swift
+    "$BUILD_DIR/OverviewLayoutTests"
+    echo "== building and running capsule rings tests =="
+    swiftc -target "$TARGET_TRIPLE" -framework WebKit \
+        -o "$BUILD_DIR/CapsuleRingsTests" "${HUD_SOURCES[@]}" Tests/CapsuleRingsTests.swift
+    "$BUILD_DIR/CapsuleRingsTests"
 )
 
 resolve_sign_identity() {
