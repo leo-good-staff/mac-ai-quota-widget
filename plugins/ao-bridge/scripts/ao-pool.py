@@ -645,12 +645,15 @@ def _extract_kimi_monthly_from_local(
     manual_path: pathlib.Path | None = None,
     resets_path: pathlib.Path | None = None,
 ) -> tuple[float | None, float | None]:
+    if not account_fp:
+        return None, None
     snap = _load_latest_widget_snapshot(widget_path=widget_path, manual_path=manual_path)
     k_entry = _snapshot_entry(snap, "kimi")
     m_rem: float | None = None
     m_reset: float | None = None
     row_reset_raw: Any = None
-    if isinstance(k_entry, dict):
+    # 两份文件可独立更新，重置文件的指纹不能证明组件余量属于同一账号。
+    if k_entry and k_entry.get("account_fp8") == account_fp[:8]:
         rows = k_entry.get("usageRows")
         if isinstance(rows, list):
             for r in rows:
@@ -663,10 +666,8 @@ def _extract_kimi_monthly_from_local(
                         row_reset_raw = win.get("resetsAt")
                     break
     pr = _read_json_dict(resets_path or _provider_resets_path())
-    if isinstance(pr, dict) and pr.get("kimi_monthly"):
-        pr_fp8 = pr.get("kimi_fp8")
-        if not (isinstance(pr_fp8, str) and pr_fp8 and account_fp and pr_fp8 != account_fp[:8]):
-            m_reset = _to_epoch_sec(pr.get("kimi_monthly"))
+    if pr and pr.get("kimi_fp8") == account_fp[:8]:
+        m_reset = _to_epoch_sec(pr.get("kimi_monthly"))
     if m_reset is None and row_reset_raw is not None:
         m_reset = _to_epoch_sec(row_reset_raw)
     return m_rem, m_reset
@@ -823,6 +824,7 @@ V2_CACHE_SCHEMA = {
                             "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                             "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                             "monthly_reset_at": {"type": ["number", "null"]},
+                            "kimi_month_total_observed": {"type": "boolean"},
                             "credits_total": {"type": ["number", "null"]},
                             "credits_used": {"type": ["number", "null"]},
                             "credits_remaining": {"type": ["number", "null"]},
@@ -1130,6 +1132,9 @@ def _inherit_credits_into_last_ok(old: dict[str, Any], new: dict[str, Any]) -> d
     if not isinstance(old_ok, dict) or not isinstance(new_ok, dict):
         return new
     if new_fp is None or old_ok.get("account_fp") != new_fp:
+        return new
+    # Kimi 同次返回的周、月读数必须与各自的重置时间配套，缺失时不拼接旧周期。
+    if new["provider"] == "kimi-code":
         return new
     merged_ok = dict(new_ok)
     merged_new = dict(new)
@@ -1633,6 +1638,31 @@ def _refresh_kimi_oauth_token(home=None, timeout: float = 6.0, *, expected_token
         return None
 
 
+def _kimi_window(limit: Any, fallback_reset: Any = None, *, monthly: bool = False) -> tuple[float | None, float | None]:
+    """返回剩余百分比和重置秒数。缺测留空，非法比例交给探针按解析失败处理。"""
+    if limit is None:
+        return None, None
+    if not isinstance(limit, dict):
+        raise TypeError("invalid Kimi window")
+    # 官方月总只读 used_ratio 和 reset_time。周与 5h 缺 used_ratio 时兼容旧字段。
+    use_remaining = not monthly and "used_ratio" not in limit
+    raw = limit.get("remaining_ratio" if use_remaining else "used_ratio")
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        raw = json.loads(raw)  # 按 JSON 数字解析，避免 float 接受 0_1 等 Python 字面量。
+    if type(raw) not in (int, float):
+        raise TypeError("invalid Kimi ratio")
+    if not 0 <= raw <= 1:
+        raise ValueError("invalid Kimi ratio")
+    reset = limit.get("reset_time")
+    if not monthly:
+        reset = reset or limit.get("resetTime") or fallback_reset
+    if isinstance(reset, str) and reset.isdecimal():
+        reset = float(reset)
+    return (raw if use_remaining else 1.0 - raw) * 100, _to_epoch_sec(reset)
+
+
 def _fetch_quota_kimi(timeout: float = 5.0, **kw) -> dict[str, Any] | None:
     started = time.time()
     wsig = fp.watch_signature("kimi")
@@ -1681,32 +1711,39 @@ def _fetch_quota_kimi(timeout: float = 5.0, **kw) -> dict[str, Any] | None:
         observed = time.time()
         if fp.identity("kimi").fp_full != account_fp:
             return None
-        verified = time.time()
-        usages = data.get("usages") or {}
-        u5 = (usages.get("limit_5h") or {}).get("used_ratio")
-        u7 = (usages.get("limit_7d") or {}).get("used_ratio")
-        if u5 is None or u7 is None:
-            return _base_obs("kimi-code", "no_quota_data", "config", now=observed, obs_started_at=started,
-                             identity_verified_at=verified, source="api.kimi.com/coding/v1/usages", account_fp=account_fp,
-                             evidence_sig=esig, identity_source=source, watch_sig=wsig)
-        f5, f7 = float(u5), float(u7)
-        if not (math.isfinite(f5) and math.isfinite(f7) and 0 <= f5 <= 1 and 0 <= f7 <= 1):
-            return _base_obs("kimi-code", "parse_error", "transient", now=observed, obs_started_at=started,
-                             identity_verified_at=verified, source="api.kimi.com/coding/v1/usages", account_fp=account_fp,
-                             evidence_sig=esig, identity_source=source, error="invalid used_ratio", error_class="parse", watch_sig=wsig)
-        r5, r7 = (1.0 - f5) * 100.0, (1.0 - f7) * 100.0
-        eff = round(max(0.0, min(100.0, min(r5, r7))), 1)
-        lim5 = usages.get("limit_5h") or {}
-        lim7 = usages.get("limit_7d") or {}
-        weekly_reset_raw = lim7.get("reset_time") or lim7.get("resetTime") or usages.get("resetTime")
-        reset_iso = (lim5.get("reset_time") or lim5.get("resetTime")) if r5 <= r7 else weekly_reset_raw
-        m_rem, m_reset = _extract_kimi_monthly_from_local(account_fp)
-        return _base_obs("kimi-code", "ok", "ok", now=observed, obs_started_at=started, identity_verified_at=verified,
-                         source="api.kimi.com/coding/v1/usages", account_fp=account_fp, evidence_sig=esig, identity_source=source,
-                         remaining_pct=eff, detail=f"5h={r5:.1f}% / 7d={r7:.1f}%", reset_local=_format_reset_local(reset_iso),
-                         cycle_period="weekly", cycle_reset_at=_to_epoch_sec(weekly_reset_raw),
-                         cycle_remaining_pct=round(max(0.0, min(100.0, r7)), 1),
-                         monthly_remaining_pct=m_rem, monthly_reset_at=m_reset, watch_sig=wsig)
+        common = {
+            "now": observed, "obs_started_at": started, "identity_verified_at": time.time(),
+            "source": "api.kimi.com/coding/v1/usages", "account_fp": account_fp,
+            "evidence_sig": esig, "identity_source": source, "watch_sig": wsig,
+        }
+        try:
+            usages = data.get("usages", {})
+            r5, reset5 = _kimi_window(usages.get("limit_5h"))
+            r7, reset7 = _kimi_window(usages.get("limit_7d"), usages.get("resetTime"))
+            # App 与 Code 共用月总，limit_month_code 已计入，不能再扣一次。
+            m_rem, m_reset = _kimi_window(usages.get("limit_month_total"), monthly=True)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return _base_obs("kimi-code", "parse_error", "transient", error="invalid quota window",
+                             error_class="parse", **common)
+        if r5 is None or r7 is None:
+            return _base_obs("kimi-code", "no_quota_data", "config", **common)
+        eff, reset = (r5, reset5) if r5 <= r7 else (r7, reset7)
+        detail = f"5h={r5:.1f}% / 7d={r7:.1f}%"
+        month_observed = m_rem is not None
+        if "limit_month_total" not in usages:
+            # 旧协议只允许同号本地补月参与配速。
+            m_rem, m_reset = _extract_kimi_monthly_from_local(account_fp)
+        elif month_observed:
+            if m_rem <= eff:
+                eff, reset = m_rem, m_reset
+            detail += f" / 1m={m_rem:.1f}%"
+            m_rem = round(m_rem, 1)
+        obs = _base_obs("kimi-code", "ok", "ok", **common, remaining_pct=round(eff, 1),
+                        detail=detail, reset_local=_format_reset_local(reset),
+                        cycle_period="weekly", cycle_reset_at=reset7, cycle_remaining_pct=round(r7, 1),
+                        monthly_remaining_pct=m_rem, monthly_reset_at=m_reset)
+        obs["last_ok"]["kimi_month_total_observed"] = month_observed
+        return obs
     except urllib.error.HTTPError as e:
         observed = time.time()
         if fp.identity("kimi").fp_full != account_fp:
@@ -2317,6 +2354,16 @@ def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, An
 
 def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refresh_agy: bool = False,
                 providers: list[str] | None = None, cache_only: bool = False) -> dict[str, dict[str, Any]]:
+    def routing_record(cache, prov):
+        rec = cache["providers"].get(prov)
+        if prov != "kimi-code" or not rec or rec.get("source") != "api.kimi.com/coding/v1/usages":
+            return rec
+        # 旧直查只算周及 5h，月字段可能是本地补值。只过滤本次读数，保留失败及认证证据。
+        ok = rec.get("last_ok")
+        if ok and ok.get("account_fp") and not isinstance(ok.get("kimi_month_total_observed"), bool):
+            return None if rec["status_class"] == "ok" else {**rec, "last_ok": None}
+        return rec
+
     with _file_lock(_v2_lock_path()):
         _read_v2_cache_locked()  # 确保 v2 存在（含 v1 种子）
     enabled = (os.environ.get("AI_QUOTA_SNAPSHOT_FILE", "").strip()
@@ -2331,7 +2378,7 @@ def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refre
         for prov in targets:
             if prov in daemon and not force_refresh:
                 continue
-            rec = _read_v2_cache()["providers"].get(prov)
+            rec = routing_record(_read_v2_cache(), prov)
             if prov in AGY_PROVIDERS:
                 if refresh_agy and _needs_refresh(prov, rec, cur0.get(prov), sig0.get(prov), now, force_refresh):
                     need_agy = True
@@ -2362,16 +2409,20 @@ def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refre
         monitor_now = None
         if ovr and not ovr.get("bound") and prov in fp.PROVIDER_MONITOR:
             monitor_now = fp.monitor_fingerprint(fp.PROVIDER_MONITOR[prov])
-        views[prov] = _effective_view(prov, cache["providers"].get(prov), cur=cur.get(prov),
+        cached = routing_record(cache, prov)
+        views[prov] = _effective_view(prov, cached, cur=cur.get(prov),
                                       cur_exec_minimax=cur_exec, cur_sig=sig.get(prov), ovr=ovr,
                                       monitor_fp_now=monitor_now, now=now)
         view = views[prov]
         if prov not in daemon or view["quota_state"] in ("blocked", "override", "override_unbound"):
             continue
         row = daemon[prov]
-        cached = cache["providers"].get(prov) or {}
-        last_ok = cached.get("last_ok") or {}
-        if view["quota_state"] in ("measured", "stale") and last_ok.get("observed_at", 0) >= row["fetched_at"]:
+        last_ok = (cached or {}).get("last_ok") or {}
+        # 更晚的周、5h 读数不能证明共享月总已重置。
+        unconfirmed_reset = (prov == "kimi-code" and row.get("monthly_remaining_pct") == 0
+                             and not last_ok.get("kimi_month_total_observed"))
+        if (not unconfirmed_reset and view["quota_state"] in ("measured", "stale")
+                and last_ok.get("observed_at", 0) >= row["fetched_at"]):
             continue
         if 0 <= now - row["fetched_at"] <= 1800:
             views[prov] = _daemon_view(prov, row, now)

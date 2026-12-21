@@ -134,6 +134,7 @@ def test_quota_json_schema_and_hygiene(iso_home, pools_file, fp, schema):
         sig_ag = hashlib.sha256(repr(("u@example.com", "cdat-1", "mdat-1")).encode()).hexdigest()[:12]
         records["minimax"] = mk_obs("minimax", account_fp=fp_mm, exec_fp=fp_mm, probe_is_exec=True, evidence_sig=sig_mm, now=now, source="coding_plan/remains")
         records["kimi-code"] = mk_obs("kimi-code", account_fp=fp_kimi, evidence_sig=hashlib.sha256(repr(fp.watch_signature("kimi")).encode()).hexdigest()[:12], now=now, source="api.kimi.com/coding/v1/usages")
+        records["kimi-code"]["last_ok"]["kimi_month_total_observed"] = False
         records["bailian"] = mk_obs("bailian", account_fp=fp_bl, evidence_sig=hashlib.sha256(repr(fp.watch_signature("bailian")).encode()).hexdigest()[:12], now=now, source="bl usage token-plan")
         records["codebuddy"] = mk_obs("codebuddy", account_fp=fp_wb, evidence_sig=hashlib.sha256(repr(fp.watch_signature("workbuddy_billing")).encode()).hexdigest()[:12], now=now, source="workbuddy.cn/billing/meter")
         records["codex"] = mk_obs("codex", account_fp=fp_codex, account_revision=11, evidence_sig=info["evidence_sig"], now=now, source="ao/agents/codex/accounts")

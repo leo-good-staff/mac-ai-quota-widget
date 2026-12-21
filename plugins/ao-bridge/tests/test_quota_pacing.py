@@ -587,22 +587,23 @@ def test_kimi_monthly_hard_cap_blocks_weekly_boost_and_penalizes(pool, iso_home,
     b_ok, m_ok = pool.apply_surplus_boost(kimi_entry, rec_ok, "worker", now=NOW)
     assert m_ok is not None and b_ok["model"] == "kimi-code/k3.1-pro" and b_ok["effort"] == "max"
 
-    # 5. _fetch_quota_kimi 择新读取本地快照 kimi-monthly 与 provider-resets.json
+    # 5. _fetch_quota_kimi 择新读取同账号本地快照 kimi-monthly 与 provider-resets.json
     write_kimi_creds(iso_home, "kimi-user-1")
+    kimi_fp8 = pool.fp.identity("kimi").fp_full[:8]
     cb_snap = iso_home / ".config/ai-quota-hud/widget-snapshot.json"
     cb_snap.parent.mkdir(parents=True, exist_ok=True)
     cb_snap.write_text(json.dumps({
         "generatedAt": "2026-12-09T10:00:00Z",
-        "entries": [{"provider": "kimi", "usageRows": [{"id": "kimi-monthly", "percentLeft": 40.0}]}],
+        "entries": [{"provider": "kimi", "account_fp8": kimi_fp8, "usageRows": [{"id": "kimi-monthly", "percentLeft": 40.0}]}],
     }), encoding="utf-8")
     man_snap = iso_home / ".ao/state/quota-bridge/manual-widget-snapshot.json"
     man_snap.parent.mkdir(parents=True, exist_ok=True)
     man_snap.write_text(json.dumps({
         "generatedAt": "2026-12-09T12:00:00Z",
-        "entries": [{"provider": "kimi", "usageRows": [{"id": "kimi-monthly", "percentLeft": 12.3}]}],
+        "entries": [{"provider": "kimi", "account_fp8": kimi_fp8, "usageRows": [{"id": "kimi-monthly", "percentLeft": 12.3}]}],
     }), encoding="utf-8")
     pr_file = iso_home / ".ao/state/quota-bridge/provider-resets.json"
-    pr_file.write_text(json.dumps({"kimi_monthly": "2026-12-28T04:44:44Z"}), encoding="utf-8")
+    pr_file.write_text(json.dumps({"kimi_fp8": kimi_fp8, "kimi_monthly": "2026-12-28T04:44:44Z"}), encoding="utf-8")
 
     class _Resp:
         def __init__(self, payload):
