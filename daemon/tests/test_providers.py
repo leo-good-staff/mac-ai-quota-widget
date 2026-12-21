@@ -282,6 +282,141 @@ def test_kimi_oauth_refresh_and_usages(tmp_path: Path, monkeypatch: pytest.Monke
     assert [(g.period, g.remaining_pct) for g in res_retry[0].gauges] == [("周", 75.0), ("5h", 90.0)]
 
 
+@pytest.fixture
+def kimi_refresh(tmp_path, monkeypatch):
+    from ai_quota_daemon.runner import run_refresh
+    from ai_quota_daemon.store import snapshot_path
+
+    cred = tmp_path / ".kimi/credentials/kimi-code.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text(json.dumps({"access_token": "fixture"}))
+    monkeypatch.delenv("KIMI_AUTH_TOKEN", raising=False)
+
+    def refresh(payload, *, stream=False):
+        calls = []
+
+        def respond(req, timeout):
+            calls.append((req.get_method(), req.full_url))
+            if isinstance(payload, Exception):
+                raise payload
+            return _FakeHTTPResp(payload)
+
+        monkeypatch.setattr("urllib.request.urlopen", respond)
+        out = io.StringIO()
+        run_refresh(tmp_path, plugins=[KimiProvider()], provider_filter="kimi-code",
+                    lock_checker=lambda: False, stream=stream, out_stream=out)
+        assert calls == [("GET", "https://api.kimi.com/coding/v1/usages")]
+        snapshot = json.loads(snapshot_path(tmp_path).read_text())
+        assert snapshot["schema_version"] == 2
+        row = next(c for c in snapshot["channels"] if c["id"] == "kimi")
+        if stream:
+            event = next(e for e in map(json.loads, out.getvalue().splitlines()) if e["event"] == "provider")
+            assert event["channels"] == [row]
+        return row
+
+    return refresh
+
+
+@pytest.mark.parametrize("total,week,expected,stream", [
+    (1, 0.2, (0, 80), False),
+    (1, 1, (0, 0), True),
+    ("0.625", "1", (37.5, 0), False),
+    (0, 0.2, (100, 80), True),
+])
+def test_kimi_shared_month_replaces_cached_month(kimi_refresh, total, week, expected, stream):
+    from ai_quota_daemon.schema import utc_iso
+
+    now = time.time()
+    old, month, weekly, short = [utc_iso(now + t) for t in (86400, 864000, 172800, 3600)]
+    previous = kimi_refresh({"usages": {"limit_30d": {"used_ratio": 0.773, "reset_time": old}}})
+    assert previous["gauges"][0]["remaining_pct"] == 22.7
+    row = kimi_refresh({"usages": {
+        "limit_month_total": {"used_ratio": total, "reset_time": month},
+        "limit_month_code": {"used_ratio": 0.25, "reset_time": old},
+        "limit_7d": {"used_ratio": week, "reset_time": weekly},
+        "limit_5h": {"used_ratio": 0, "reset_time": short},
+    }}, stream=stream)
+    assert row["status"] == "ok"
+    assert [(g["period_id"], g["period"], g["window_minutes"], g["remaining_pct"], g["resets_at"])
+            for g in row["gauges"]] == [
+        ("month", "月", 43200, expected[0], month), ("week", "周", 10080, expected[1], weekly),
+        ("5h", "5h", 300, 100, short),
+    ]
+
+
+@pytest.mark.parametrize("alias", ["limit_30d", "limit_1m", "limit_monthly", "monthly"])
+def test_kimi_old_month_alias_only_without_shared_fields(kimi_refresh, alias):
+    usages = {alias: {"remaining_ratio": 0.75}}
+    assert kimi_refresh({"usages": usages})["gauges"][0]["remaining_pct"] == 75
+    usages.update(limit_month_total={"used_ratio": 0.45}, limit_month_code={"used_ratio": 1})
+    row = kimi_refresh({"usages": usages})
+    assert [(g["period"], g["remaining_pct"], g["resets_at"]) for g in row["gauges"]] == [
+        ("月", 55, None)]
+
+
+@pytest.mark.parametrize("monthly", [
+    {"limit_month_code": {"used_ratio": 0.9}},
+    {"limit_month_total": None},
+    {"limit_month_total": {"remaining_ratio": 0.8}},
+    *({"limit_month_total": {"used_ratio": bad}} for bad in
+      (None, True, -0.1, 1.1, "NaN", "inf", "75%", "0_1", "", {}, 10**400)),
+])
+def test_kimi_invalid_or_code_only_month_cannot_use_old_sources(kimi_refresh, monthly):
+    row = kimi_refresh({
+        "usages": {**monthly, "limit_30d": {"used_ratio": 0.25},
+                   "limit_7d": {"used_ratio": 0.2}, "limit_5h": {"used_ratio": 0}},
+        "limits": [{"window": {"duration": 30, "timeUnit": "DAY"},
+                    "detail": {"limit": 100, "remaining": 40}}],
+    })
+    assert row["status"] == "ok"
+    assert [(g["period"], g["remaining_pct"]) for g in row["gauges"]] == [("周", 80), ("5h", 100)]
+
+
+@pytest.mark.parametrize("monthly", [{}, {"limit_month_code": {"used_ratio": 0.2}},
+                                     {"limit_month_total": {"used_ratio": "invalid"}}])
+@pytest.mark.parametrize("reset_offset", [86400, -60, None])
+def test_kimi_missing_month_is_not_refreshed_from_history(kimi_refresh, monthly, reset_offset):
+    from ai_quota_daemon.schema import utc_iso
+
+    reset = utc_iso(time.time() + reset_offset) if reset_offset else None
+    kimi_refresh({"usages": {"limit_30d": {"used_ratio": 0.773, "reset_time": reset}}})
+    row = kimi_refresh({"usages": {**monthly, "limit_7d": {"used_ratio": 0.2}}}, stream=True)
+    assert row["status"] == "ok"
+    assert [(g["period"], g["remaining_pct"]) for g in row["gauges"]] == [("周", 80)]
+
+
+def test_kimi_no_month_from_coding_scope_or_ambiguous_usage(kimi_refresh, monkeypatch):
+    monkeypatch.setenv("KIMI_AUTH_TOKEN", "fixture")
+    weekly = {"limit_7d": {"used_ratio": 0.5, "reset_time": "2030-01-07T00:00:00Z"}}
+    row = kimi_refresh({"usages": weekly})
+    assert [g["period"] for g in row["gauges"]] == ["周"]
+    row = kimi_refresh({"usages": {**weekly, "limit_month_code": {"used_ratio": 0.2}},
+                        "usage": {"limit": 100, "used": 60, "resetTime": "2030-02-01T00:00:00Z"}})
+    assert [g["period"] for g in row["gauges"]] == ["周"]
+
+
+def test_kimi_no_valid_window_preserves_only_stale_history(kimi_refresh):
+    code_only = {"usages": {"limit_month_code": {"used_ratio": 0.1}}}
+    missing = kimi_refresh(code_only)
+    assert (missing["status"], missing["error_code"], missing["gauges"]) == ("error", "parse", [])
+    old = kimi_refresh({"usages": {"limit_month_total": {"used_ratio": 1}}})
+    for payload, error in [(code_only, "parse"), (TimeoutError(), "timeout")]:
+        row = kimi_refresh(payload)
+        assert (row["status"], row["error_code"]) == ("stale", error)
+        assert row["gauges"] == old["gauges"] and row["updated_at"] == old["updated_at"]
+
+
+def test_kimi_new_cycle_replaces_spent_month(kimi_refresh):
+    from ai_quota_daemon.schema import utc_iso
+
+    now = time.time()
+    spent = {"used_ratio": 1, "reset_time": utc_iso(now - 60)}
+    assert kimi_refresh({"usages": {"limit_month_total": spent}})["gauges"][0]["remaining_pct"] == 0
+    reset = utc_iso(now + 30 * 86400)
+    row = kimi_refresh({"usages": {"limit_month_total": {"used_ratio": "0", "reset_time": reset}}})
+    assert [(g["period"], g["remaining_pct"], g["resets_at"]) for g in row["gauges"]] == [("月", 100, reset)]
+
+
 def test_bailian_console_and_usage_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BL_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda name: None)
@@ -568,31 +703,70 @@ def test_workbuddy_paid_and_free_package_reset_lookup(monkeypatch: pytest.Monkey
     assert res_down.credits is not None and res_down.credits.remaining == 500.0
 
 
-def test_optional_monthly_supplement_requires_fresh_matching_windows(tmp_path):
-    from ai_quota_daemon.providers.kimi import _local_monthly_supplement
-    from ai_quota_daemon.schema import GaugeWindow, utc_iso
+@pytest.mark.parametrize("case", [
+    "unconfigured", "unbound", "other-account", "wrong-window", "stale", "expired-reset",
+])
+def test_kimi_ignores_legacy_month_files(tmp_path, kimi_refresh, monkeypatch, case):
+    from ai_quota_daemon.schema import utc_iso
+
     root = tmp_path / ".config/ai-quota-hud"
     root.mkdir(parents=True)
     now = time.time()
     week, short, month = [utc_iso(now + days * 86400) for days in (3, 0.1, 19)]
-    gauges = [GaugeWindow("周", 10080, 20, week), GaugeWindow("5h", 300, 80, short)]
-    assert _local_monthly_supplement(tmp_path, gauges) is None
-    (root / "kimi-monthly-source.json").write_text(json.dumps({"snapshot": "widget", "resets": "dates"}))
-    (tmp_path / "dates").write_text(json.dumps({"kimi_monthly": month}))
-    row = {"provider": "kimi", "updatedAt": utc_iso(now),
-           "primary": {"resetsAt": week}, "secondary": {"resetsAt": short},
-           "usageRows": [{"id": "kimi-monthly", "percentLeft": 31.25}]}
+    config, widget, dates = root / "kimi-monthly-source.json", tmp_path / "widget", tmp_path / "dates"
+    if case != "unconfigured":
+        config.write_text(json.dumps({"snapshot": widget.name, "resets": dates.name}))
+    row = {"provider": "kimi", "updatedAt": utc_iso(now - 7200 if case == "stale" else now),
+           "primary": {"resetsAt": short if case == "wrong-window" else week},
+           "secondary": {"resetsAt": short},
+           "usageRows": [{"id": "kimi-monthly", "percentLeft": 22.7}]}
+    resets = {"kimi_monthly": utc_iso(now - 100) if case == "expired-reset" else month}
+    if case == "other-account":
+        row["account_fp8"] = resets["kimi_fp8"] = "deadbeef"
+        (tmp_path / ".kimi/credentials/kimi-code.json").write_text(
+            json.dumps({"access_token": _fake_jwt("current")}))
+    widget.write_text(json.dumps({"entries": [row]}))
+    dates.write_text(json.dumps(resets))
 
-    def read():
-        (tmp_path / "widget").write_text(json.dumps({"entries": [row]}))
-        return _local_monthly_supplement(tmp_path, gauges)
+    accesses = []
 
-    assert read() == GaugeWindow("月", 43200, 31.2, month)
-    row["primary"]["resetsAt"] = short
-    assert read() is None
-    row["primary"]["resetsAt"] = week
-    row["updatedAt"] = utc_iso(now - 7200)
-    assert read() is None
-    row["updatedAt"] = utc_iso(now)
-    (tmp_path / "dates").write_text(json.dumps({"kimi_monthly": utc_iso(now - 100)}))
-    assert read() is None
+    def track(method):
+        def record(path, *args, **kwargs):
+            if path in (config, widget, dates):
+                accesses.append(path.name)
+            return method(path, *args, **kwargs)
+        return record
+
+    monkeypatch.setattr(Path, "stat", track(Path.stat))
+    monkeypatch.setattr(Path, "open", track(Path.open))
+    windows = {"limit_7d": {"used_ratio": 0.2, "reset_time": week},
+               "limit_5h": {"used_ratio": 0, "reset_time": short}}
+    for shared in ({}, {"limit_month_code": {"used_ratio": 0.3}}, {"limit_month_total": None},
+                   {"limit_month_total": {"used_ratio": "0_1", "reset_time": month}}):
+        kimi_refresh({"usages": {"limit_30d": {"used_ratio": 0.773, "reset_time": month}}})
+        fresh = kimi_refresh({"usages": {**windows, **shared}}, stream=True)
+        assert fresh["status"] == "ok"
+        assert [(g["period"], g["remaining_pct"], g["resets_at"]) for g in fresh["gauges"]] == [
+            ("周", 80, week), ("5h", 100, short)]
+    assert accesses == []
+
+
+@pytest.mark.parametrize("alias", ["resetTime", "resets_at"])
+def test_kimi_shared_month_uses_only_its_own_reset(kimi_refresh, alias):
+    from ai_quota_daemon.schema import utc_iso
+
+    now = time.time()
+    old, week, short, new = [utc_iso(now + t) for t in (86400, 172800, 3600, 864000)]
+    windows = {"limit_7d": {"used_ratio": 0.2, alias: week}, "limit_5h": {"used_ratio": 0, alias: short}}
+
+    def read(**monthly):
+        row = kimi_refresh({"usages": {**windows, **monthly}}, stream=True)
+        assert row["status"] == "ok"
+        assert [(g["period"], g["remaining_pct"], g["resets_at"]) for g in row["gauges"][-2:]] == [
+            ("周", 80, week), ("5h", 100, short)]
+        return [(g["remaining_pct"], g["resets_at"]) for g in row["gauges"] if g["period"] == "月"]
+
+    assert read(limit_30d={"used_ratio": 0.773, alias: old}) == [(22.7, old)]
+    assert read(limit_month_total={"used_ratio": 1, alias: old}) == [(0, None)]
+    assert read(limit_month_total={"used_ratio": "0_1", "reset_time": old}) == []
+    assert read(limit_month_total={"used_ratio": 0, "reset_time": new, alias: old}) == [(100, new)]

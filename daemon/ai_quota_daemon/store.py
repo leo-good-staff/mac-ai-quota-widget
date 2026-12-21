@@ -215,9 +215,9 @@ def merge_channel_results(
         if res.status == "ok" and _has_valid_gauges(res.gauges):
             gauges = list(res.gauges)
             if prev is not None and prev.gauges:
-                present_periods = {g.period for g in gauges}
+                covered_periods = {g.period for g in gauges}.union(res.no_carry_periods)
                 for old_g in prev.gauges:
-                    if old_g.period not in present_periods and _is_gauge_unexpired(old_g, now_ts):
+                    if old_g.period not in covered_periods and _is_gauge_unexpired(old_g, now_ts):
                         gauges.append(old_g)
             merged_channels.append(
                 ChannelQuota(

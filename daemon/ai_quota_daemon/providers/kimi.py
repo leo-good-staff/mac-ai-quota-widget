@@ -21,9 +21,7 @@ from ..credentials import (
     atomic_write_json,
     ensure_private_dir,
     find_kimi_credentials,
-    get_config_dir,
     read_json_dict,
-    resolve_kimi_web_auth,
     sanitize_error_text,
 )
 from ..schema import GaugeWindow, clamp_pct, parse_iso_or_epoch, sort_and_dedupe_gauges, to_utc_iso
@@ -31,7 +29,6 @@ from ..schema import GaugeWindow, clamp_pct, parse_iso_or_epoch, sort_and_dedupe
 KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages"
 KIMI_OAUTH_TOKEN_URL = "https://auth.kimi.com/api/oauth/token"
 KIMI_OAUTH_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098"
-KIMI_WEB_USAGE_URL = "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages"
 
 
 def _jwt_subject(token: str) -> str | None:
@@ -159,34 +156,32 @@ def _ratio_to_gauge(
     entry: Any,
     period: str,
     window_minutes: int,
+    *,
+    shared_month: bool = False,
 ) -> GaugeWindow | None:
     if not isinstance(entry, dict):
         return None
-    rem_pct: float | None = None
-    if entry.get("used_ratio") is not None:
-        raw = entry.get("used_ratio")
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            return None
-        f = float(raw)
-        if not math.isfinite(f) or not (0.0 <= f <= 1.0):
-            return None
-        rem_pct = clamp_pct((1.0 - f) * 100.0)
-    elif entry.get("remaining_ratio") is not None:
-        raw = entry.get("remaining_ratio")
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            return None
-        f = float(raw)
-        if not math.isfinite(f) or not (0.0 <= f <= 1.0):
-            return None
-        rem_pct = clamp_pct(f * 100.0)
-    else:
+    used = shared_month or entry.get("used_ratio") is not None
+    raw = entry.get("used_ratio" if used else "remaining_ratio")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
         return None
-    reset = to_utc_iso(entry.get("reset_time") or entry.get("resetTime") or entry.get("resets_at"))
+    if isinstance(raw, str) and "_" in raw:  # float() also accepts Python digit separators.
+        return None
+    try:
+        ratio = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    if not 0.0 <= ratio <= 1.0:
+        return None
+    rem_pct = clamp_pct((1.0 - ratio if used else ratio) * 100.0)
+    reset = entry.get("reset_time")
+    if not shared_month:
+        reset = reset or entry.get("resetTime") or entry.get("resets_at")
     return GaugeWindow(
         period=period,
         window_minutes=window_minutes,
         remaining_pct=rem_pct,
-        resets_at=reset,
+        resets_at=to_utc_iso(reset),
     )
 
 
@@ -196,20 +191,22 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
     by_period: dict[str, GaugeWindow] = {}
 
     usages = payload.get("usages")
+    # Code is part of total usage, never a separate limit or a fallback total.
+    shared_month = isinstance(usages, dict) and ("limit_month_total" in usages or "limit_month_code" in usages)
     if isinstance(usages, dict):
-        for key, period, mins in (
-            ("limit_30d", "月", 43200),
-            ("limit_1m", "月", 43200),
-            ("limit_monthly", "月", 43200),
-            ("monthly", "月", 43200),
-            ("limit_7d", "周", 10080),
-            ("limit_5h", "5h", 300),
+        month_keys = ("limit_month_total",) if shared_month else (
+            "limit_30d", "limit_1m", "limit_monthly", "monthly",
+        )
+        for period, mins, keys in (
+            ("月", 43200, month_keys),
+            ("周", 10080, ("limit_7d",)),
+            ("5h", 300, ("limit_5h",)),
         ):
-            if period in by_period:
-                continue
-            g = _ratio_to_gauge(usages.get(key), period, mins)
-            if g is not None:
-                by_period[period] = g
+            for key in keys:
+                g = _ratio_to_gauge(usages.get(key), period, mins, shared_month=key == "limit_month_total")
+                if g is not None:
+                    by_period[period] = g
+                    break
 
     limits = payload.get("limits")
     if isinstance(limits, list):
@@ -233,7 +230,7 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
                 period = "周"
             else:
                 period = "月"
-            if period in by_period:
+            if period in by_period or (period == "月" and shared_month):
                 continue
             try:
                 limit_v = float(detail.get("limit"))
@@ -250,7 +247,7 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
             )
 
     primary = payload.get("usage")
-    if isinstance(primary, dict):
+    if isinstance(primary, dict) and not shared_month:
         reset = to_utc_iso(primary.get("resetTime") or primary.get("reset_time"))
         try:
             limit = float(primary["limit"])
@@ -269,101 +266,6 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
                     by_period["月"] = GaugeWindow("月", 43200, clamp_pct(remaining / limit * 100), reset)
 
     return sort_and_dedupe_gauges(list(by_period.values()), "kimi")
-
-
-def _local_monthly_supplement(home: Path, gauges: list[GaugeWindow]) -> GaugeWindow | None:
-    """Opt-in during migration. Paths in kimi-monthly-source.json are relative to home."""
-    config = read_json_dict(get_config_dir(home) / "kimi-monthly-source.json")
-    if not config:
-        return None
-
-    def source(key: str) -> dict:
-        path = config.get(key)
-        if not isinstance(path, str) or Path(path).is_absolute() or ".." in Path(path).parts:
-            return {}
-        return read_json_dict(home / path) or {}
-
-    entries = source("snapshot").get("entries")
-    if isinstance(entries, dict):
-        entries = list(entries.values())
-    if not isinstance(entries, list):
-        return None
-    entry = next((e for e in entries if isinstance(e, dict) and e.get("provider") == "kimi"), None)
-    now = time.time()
-    if not entry or not 0 <= now - (parse_iso_or_epoch(entry.get("updatedAt")) or 0) <= 900:
-        return None
-    live = {g.period: parse_iso_or_epoch(g.resets_at) for g in gauges}
-    for period, key in (("周", "primary"), ("5h", "secondary")):
-        window = entry.get(key)
-        stamp = parse_iso_or_epoch(window.get("resetsAt")) if isinstance(window, dict) else None
-        if not stamp or not live.get(period) or abs(stamp - live[period]) > 2:
-            return None
-    rows = entry.get("usageRows")
-    if not isinstance(rows, list):
-        return None
-    for row in rows:
-        if not isinstance(row, dict) or row.get("id") != "kimi-monthly":
-            continue
-        left = row.get("percentLeft")
-        if isinstance(left, bool) or not isinstance(left, (int, float)) or not 0 <= left <= 100:
-            return None
-        window = row.get("window")
-        reset = parse_iso_or_epoch(window.get("resetsAt")) if isinstance(window, dict) else None
-        reset = reset or parse_iso_or_epoch(source("resets").get("kimi_monthly"))
-        if reset and now < reset <= now + 32 * 86400:
-            return GaugeWindow("月", 43200, clamp_pct(left), to_utc_iso(reset))
-    return None
-
-
-def _fetch_optional_kimi_monthly(home: Path, timeout: float) -> GaugeWindow | None:
-    tok, cookie = resolve_kimi_web_auth(home)
-    if not tok and not cookie:
-        return None
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "KimiCLI/2.9.0",
-    }
-    if tok:
-        headers["Authorization"] = f"Bearer {tok}"
-    if cookie:
-        headers["Cookie"] = cookie
-    req = urllib.request.Request(
-        KIMI_WEB_USAGE_URL,
-        data=json.dumps({"scope": ["FEATURE_CODING"]}).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=min(timeout, 5.0)) as resp:
-            data = json.load(resp)
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    usages = data.get("usages") or []
-    if not isinstance(usages, list):
-        return None
-    for item in usages:
-        if not isinstance(item, dict):
-            continue
-        detail = item.get("detail") or {}
-        if not isinstance(detail, dict):
-            continue
-        try:
-            limit_v = float(detail.get("limit"))
-            used_v = float(detail.get("used"))
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(limit_v) and math.isfinite(used_v) and limit_v > 0:
-            rem_pct = clamp_pct((1.0 - used_v / limit_v) * 100.0)
-            return GaugeWindow(
-                period="月",
-                window_minutes=43200,
-                remaining_pct=rem_pct,
-                resets_at=to_utc_iso(detail.get("resetTime") or detail.get("reset_time")),
-            )
-    return None
 
 
 def _call_kimi_usage_api(access_token: str, timeout: float) -> dict[str, Any]:
@@ -452,15 +354,9 @@ class KimiProvider(ProviderPlugin):
                     return [ChannelResult.failure("kimi", "error", "network", detected=True)]
 
             gauges = _parse_kimi_usages_payload(data)
-            if not any(g.period == "月" for g in gauges):
-                monthly_g = (_fetch_optional_kimi_monthly(home, timeout)
-                             or _local_monthly_supplement(home, gauges))
-                if monthly_g is not None:
-                    gauges.insert(0, monthly_g)
-
             if not gauges:
                 return [ChannelResult.failure("kimi", "error", "parse", detected=True)]
-            return [ChannelResult.ok("kimi", gauges)]
+            return [ChannelResult.ok("kimi", gauges, no_carry_periods=(MONTH.label,))]
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 return [ChannelResult.failure("kimi", "auth_required", "auth_required", detected=True)]

@@ -172,22 +172,6 @@ def find_kimi_credentials(home: Path | None = None) -> Path | None:
     return None
 
 
-def resolve_kimi_web_auth(home: Path | None = None) -> tuple[str | None, str | None]:
-    """Optional Kimi web session (for monthly quota if explicitly configured)."""
-    env_tok = os.environ.get("KIMI_AUTH_TOKEN", "").strip()
-    if env_tok:
-        return env_tok, None
-    data = read_json_dict(get_config_dir(home) / "kimi-web.json")
-    if not data:
-        return None, None
-    tok = data.get("token")
-    cookie = data.get("cookie")
-    return (
-        tok.strip() if isinstance(tok, str) and tok.strip() else None,
-        cookie.strip() if isinstance(cookie, str) and cookie.strip() else None,
-    )
-
-
 def _read_toml_minimax_key(path: Path) -> str | None:
     try:
         if not path.is_file():

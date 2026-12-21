@@ -114,10 +114,16 @@ cd mac-ai-quota-widget
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | 通常为 5h / 周，也可识别日或月周期 |
 | **Antigravity (Gemini / Claude)** | `agy` CLI（`$AGY_BIN` / `PATH` / `~/.local/bin/agy`） | Gemini & Claude 双卡 5h / 周额度 |
-| **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 月 / 周 / 日 / 5h 余量与重置时间 |
+| **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 共享月总量 / 周 / 日 / 5h 余量与各自的重置时间 |
 | **阿里云百炼 (Token Plan)** | `bl` CLI（`$BL_BIN` / `PATH` / `~/.local/bin/bl`） | 月 / 周 / 5h 余量与积分余额（视返回字段而定） |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | 周 / 5h 双周期额度与重置时间 |
 | **WorkBuddy** | 右键「连接 WorkBuddy」或工具箱内「WorkBuddy 账号连接」 | 月周期积分余量（剩余/总额）与重置日 |
+
+Kimi 的「月」取自 `/coding/v1/usages` 的 `usages.limit_month_total`，余量为 `(1 - used_ratio) × 100%`。共享月总只取该项的 `reset_time`，缺失或无效时重置时间留空。总量已包含 Kimi 和 Kimi Code 的用量。`limit_month_code` 仅用于解释构成，不再单独扣减或参与最低余量计算。
+
+接口只返回 Code 分项或共享月总无效时，仍展示有效的周和 5h 等窗口，不用历史月值或网页编程额度补月。两个共享月字段都缺失时，仍支持同一次官方响应中的旧月窗口。整次采集失败时，历史读数保留原时间并标记异常。
+
+周和 5h 重置时间吻合也无法证明旧快照属于当前账号。采集端不再读取 `kimi-monthly-source.json` 及其指向的文件，原文件保留。此前仅靠这些文件补月的用户，在接口未提供有效月窗口时将看不到月余量。
 
 ---
 

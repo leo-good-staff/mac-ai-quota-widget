@@ -112,10 +112,16 @@ Right-click the menu bar icon and open **采集设置 → 渠道设置** (Collec
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | Usually 5h / weekly, also recognizes daily or monthly windows |
 | **Antigravity (Gemini / Claude)** | `agy` CLI (`$AGY_BIN` / `PATH` / `~/.local/bin/agy`) | Dual cards for Gemini & Claude (5h / weekly) |
-| **Kimi** | `~/.kimi/credentials/kimi-code.json` (auto-refresh supported) | Monthly / weekly / daily / 5h quotas & reset times |
+| **Kimi** | `~/.kimi/credentials/kimi-code.json` (auto-refresh supported) | Shared monthly / weekly / daily / 5h balances and their reset times |
 | **Alibaba Bailian (Token Plan)** | `bl` CLI (`$BL_BIN` / `PATH` / `~/.local/bin/bl`) | Monthly / weekly / 5h remaining % and credits when available |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | Weekly / 5h quotas & reset times |
 | **WorkBuddy** | Built-in WKWebView sign-in via menu bar / Toolbox | Monthly credits (remaining / total) & reset date |
+
+Kimi reports a shared monthly limit for Kimi and Kimi Code. The monthly gauge uses `usages.limit_month_total` from `/coding/v1/usages`, with `(1 - used_ratio) × 100%` remaining. Its reset time comes only from that entry’s `reset_time` and stays blank if missing or invalid. The `limit_month_code` breakdown is already included and never counts as a separate limit.
+
+If the total is invalid or only the Code breakdown is present, valid weekly, 5h, and other returned windows remain visible. Neither a previous monthly gauge nor the web coding quota fills that gap. When both shared monthly fields are absent, the collector still accepts legacy monthly windows from the same API response. Failed requests keep the prior timestamp and flag the error.
+
+Matching weekly and 5h reset times cannot establish that a local snapshot belongs to the current account. The collector no longer reads `kimi-monthly-source.json` or its target files and leaves them in place. Users who relied on those files will see no monthly gauge until the API reports a valid monthly window.
 
 ---
 

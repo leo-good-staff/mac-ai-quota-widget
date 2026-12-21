@@ -99,6 +99,8 @@ class ChannelResult:
     gauges: list[GaugeWindow] = field(default_factory=list)
     credits: CreditsInfo | None = None
     detail: str | None = None
+    # On success, never fill these missing period labels from history. Not persisted.
+    no_carry_periods: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.gauges = sort_and_dedupe_gauges(list(self.gauges), self.id)
@@ -112,6 +114,7 @@ class ChannelResult:
         credits: CreditsInfo | None = None,
         updated_at: str | None = None,
         detail: str | None = None,
+        no_carry_periods: tuple[str, ...] = (),
         provider: str | None = None,
         name: str | None = None,
     ) -> "ChannelResult":
@@ -127,6 +130,7 @@ class ChannelResult:
             gauges=gauges,
             credits=credits,
             detail=detail,
+            no_carry_periods=no_carry_periods,
         )
 
     @classmethod
