@@ -28,6 +28,7 @@ struct PluginTests {
         let rings = CapsuleRing.project(widget: widget, layout: OverviewLayout(), ao: nil, aoOnline: false)
         precondition(!loader.autoRefreshEnabled && rings.map(\.title) == ["季", "日"])
         precondition(rings.map(\.remaining) == [37, 17] && rings.map(\.id) == ["north", "south"])
+        precondition(rings.map { $0.layers.map(\.id) } == [["quarter", "day"], ["day", "quarter"]])
         precondition(rings[0].help.contains("北星 · 37%") && rings[1].help.contains("季 78%"))
         precondition(RefreshStreamParser.pendingChannelIDs(fromProviders: ["orb"], registry: widget.providerRegistry)
                      == ["north", "south"])

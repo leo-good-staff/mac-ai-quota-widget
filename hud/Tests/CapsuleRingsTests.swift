@@ -52,6 +52,10 @@ struct CapsuleRingsTests {
             check(reading.color == color, "quota color \(String(describing: value))")
             check((reading.percent ?? "--") == text, "quota label \(text)")
         }
+        check([0, 0.001, 19.999, 20, 49.999, 50, 100].map { QuotaDisplay($0).capsuleTextColor } ==
+              [.primary, HUDPalette.capsuleRed, HUDPalette.capsuleRed, HUDPalette.capsuleOrange,
+               HUDPalette.capsuleOrange, HUDPalette.capsuleGreen, HUDPalette.capsuleGreen],
+              "caption warnings keep unrounded thresholds")
         check(QuotaColors.watchdogColor("healthy", online: true) == green &&
               QuotaColors.watchdogColor("failed", online: true) == red, "health is independent of quota")
         for value in [Double.nan, .infinity, -.infinity, -1, 101] {
@@ -109,6 +113,43 @@ struct CapsuleRingsTests {
         let selected = rings([tied])[0]
         check(selected.title == "5h" && selected.remaining == 28 && selected.help.contains("日 28%"),
               "first valid minimum wins a tie even without an hourly reset, all periods remain in help")
+        func layers(_ gauges: [GaugeDatum]) -> [String] {
+            rings([card("test", gauges)])[0].layers.map(\.title)
+        }
+        check(selected.layers.map(\.title) == ["月", "周", "5h"] && selected.layers.first?.remaining == nil,
+              "keep unknown monthly track, week and first minimum without changing help")
+        check(layers([period("5h", 0), period("周", 40)]) == ["周", "5h"] &&
+              layers([period("5h", 99), period("周", 2)]) == ["周", "5h"], "missing month, stable order")
+        check(layers([period("周", 90), period("月", 10)]) == ["月", "周"] &&
+              layers([period("1h", 20), period("日", 40), period("12h", 30)]) == ["日", "12h", "1h"],
+              "legacy long to short")
+        check(layers([period("5h", 100), period("周", 10), period("日", 0), period("月", 2)]) == ["月", "周", "日"],
+              "prioritize limiting day over non-limiting short window")
+        let custom = GaugeDatum(period: "月", remaining: 0, resetText: nil, resetStyle: .normal, periodID: "custom")
+        let monthly = GaugeDatum(period: "M", remaining: 55, resetText: nil, resetStyle: .normal, periodID: "month")
+        let plugin = rings([card("plugin", [period("周", 60), custom, monthly, period("日", 12)])])[0]
+        check(plugin.layers.map(\.title) == ["M", "月", "周"] && plugin.title == "月" && plugin.help.contains("日 12%"),
+              "IDs override captions, preserve custom position and all hover rows")
+        check(plugin.layers.first?.color == HUDPalette.capsuleMonth && plugin.layers[1].color == .secondary,
+              "custom ID does not inherit monthly color")
+        let semantic: [(String, String?, Color)] = [
+            ("M", "month", HUDPalette.capsuleMonth), ("W", "week", HUDPalette.capsuleWeek),
+            ("D", "day", HUDPalette.capsuleDay), ("S", "5h", HUDPalette.capsuleHours),
+            ("月", "custom", .secondary), ("月", nil, HUDPalette.capsuleMonth),
+            ("周", nil, HUDPalette.capsuleWeek), ("日", nil, HUDPalette.capsuleDay),
+            ("5h", nil, HUDPalette.capsuleHours), ("12h", nil, HUDPalette.capsuleHours),
+            ("季", nil, .secondary)
+        ]
+        for (title, id, expected) in semantic {
+            let gauge = GaugeDatum(period: title, remaining: 74, resetText: nil, resetStyle: .normal, periodID: id)
+            let layer = rings([card("sem-\(id ?? title)", [gauge])])[0].layers
+            check(layer.count == 1 && layer[0].color == expected, "single ring period color \(title)/\(id ?? "legacy")")
+        }
+        check([74.0, 35.0, 10.0, 0.6, 0.0].map { QuotaDisplay($0).capsuleTextColor } ==
+              [HUDPalette.capsuleGreen, HUDPalette.capsuleOrange, HUDPalette.capsuleRed, HUDPalette.capsuleRed, .primary],
+              "capsule percentage caption keeps quota warning colors")
+        check(raw[1].layers.count == 1 && raw[1].layers.first?.remaining == 0 &&
+              rings([card("empty")])[0].layers.isEmpty, "zero vs absent gauge")
         let precise = card("exact", [period("月", 28.2), period("周", 28.1)])
         check(rings([precise])[0].title == "周", "select before rounding")
         check(raw[2].title == nil && raw[1].title == "月", "no period for unknown, retain zero period")
@@ -206,6 +247,56 @@ struct CapsuleRingsTests {
         func delete(id: UUID) async throws { fatalError() }
     }
 
+    // Render an unclipped ChannelIcon in the same appearance and backing material
+    // as the mounted capsule, then compare the entire square, including corners.
+    static func checkIcons(_ ids: [String], side: CGFloat, opening: CGFloat, icons: ChannelIconStore,
+                           plugin: String, panel: NSPanel, slots: [CGRect], suffix: String) throws {
+        guard slots.count == ids.count, let host = panel.contentView else {
+            check(false, "missing icon slots"); return
+        }
+        let sample = HStack(spacing: 0) {
+            ForEach(ids, id: \.self) { id in
+                ChannelIcon(channelID: id, icons: icons, defaultIcon: id == "plugin" ? plugin : nil)
+                    .frame(width: side, height: side)
+                    .frame(width: 40, height: 32)
+            }
+        }.background { ZStack { VisualEffectBackground(); HUDPalette.backingTint } }
+        let reference = NSHostingView(rootView: sample)
+        let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        window.appearance = panel.appearance
+        window.contentView = reference
+        defer { window.contentView = nil }
+        window.setContentSize(reference.fittingSize)
+        reference.layoutSubtreeIfNeeded()
+        func bitmap(_ view: NSView) -> NSBitmapImageRep {
+            let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: rep)
+            return rep
+        }
+        let actual = bitmap(host), full = bitmap(reference)
+        if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"] {
+            try full.representation(using: .png, properties: [:])!.write(to:
+                URL(fileURLWithPath: path + "uncut-" + suffix + ".png"))
+        }
+        let scale = actual.pixelsWide / 368
+        let half = Int(side / 2) * scale
+        check(side * sqrt(2) < opening, "all four corners clear the innermost track \(suffix)")
+        for (index, slot) in slots.enumerated() {
+            let center = Int(slot.midX - panel.frame.minX) * scale
+            var differences = 0
+            for y in -half..<half {
+                for x in -half..<half {
+                    let a = actual.colorAt(x: center + x, y: 18 * scale + y)!.usingColorSpace(.sRGB)!
+                    let b = full.colorAt(x: (index * 40 + 20) * scale + x, y: 16 * scale + y)!.usingColorSpace(.sRGB)!
+                    if max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+                           abs(a.blueComponent - b.blueComponent)) > 0.03 { differences += 1 }
+                }
+            }
+            check(differences == 0, "\(ids[index]) \(suffix) differs from uncut icon at \(differences) pixels")
+        }
+    }
+
     static func renderTests() async throws {
         for period in ["月", "周", "日", "5h", "24h", "—"] {
             for value in ["<0.1%", "49.9%", "<100%", "100%"] {
@@ -245,7 +336,7 @@ struct CapsuleRingsTests {
                 store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil), icons: icons)
         let size = CGSize(width: 368, height: 52)
         check(CapsuleLayout.hitHeight >= 42 && CapsuleLayout.slot >= 40 &&
-              CapsuleLayout.diameter == 26 && CapsuleLayout.icon == 16,
+              CapsuleLayout.diameter == 32 && CapsuleLayout.line == 2 && CapsuleLayout.icon == 16,
               "reserve room for a one-line quota caption in every hit target without resizing icons")
         check(HUDWindowLayout.collapsedSize == size, "window size matches capsule")
         let safe = CGRect(x: -1440, y: 100, width: 1440, height: 840)
@@ -294,9 +385,10 @@ struct CapsuleRingsTests {
             let gauges: [[String: Any]] = pct.map { [["period": period, "remaining_pct": $0]] } ?? []
             return ["id": id, "detected": true, "gauges": gauges, "status": status]
         }
-        func render(_ rows: [[String: Any]], _ name: String, timed: Bool = false, paused: Bool = false) async throws -> [String] {
+        func render(_ rows: [[String: Any]], _ name: String, timed: Bool = false, paused: Bool = false, registry: [[String: Any]] = []) async throws -> [String] {
             anchor = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
-            let snapshot: [String: Any] = ["schema_version": 2, "channels": rows, "auto_refresh": ["enabled": !paused]]
+            var snapshot: [String: Any] = ["schema_version": 2, "channels": rows, "auto_refresh": ["enabled": !paused]]
+            if !registry.isEmpty { snapshot["provider_registry"] = registry }
             let data = try JSONSerialization.data(withJSONObject: snapshot)
             let expected = QuotaSnapshotV2Parser.parse(snapshot)
             try data.write(to: url)
@@ -312,7 +404,7 @@ struct CapsuleRingsTests {
                   anchor == CGPoint(x: panel.frame.minX, y: panel.frame.maxY), "size and anchor \(name) \(panel.frame)")
             check(panel.allowsToolTipsWhenApplicationIsInactive == prior && !panel.isKeyWindow && !NSApp.isActive,
                   "unchanged window help policy, no activation \(name)")
-            let items = ax.filter { $0.accessibilityFrame?().height == (timed ? 52 : 44) }
+            let items = ax.filter { $0.accessibilityFrame?().height == (timed ? 56 : 48) }
             check(items.count == min(7, rows.count), "slots \(name)")
             var widths = Array(repeating: CGFloat(40), count: min(7, rows.count))
             if rows.count > 7 { widths[6] = 44 }
@@ -345,6 +437,242 @@ struct CapsuleRingsTests {
         check(labels.contains { $0.hasPrefix("c") && $0.contains("未知") } &&
               labels.contains { $0.hasPrefix("a") && $0.contains("0%") }, "unknown and zero")
 
+        // Sample just clockwise from 12 o'clock. Each arc must have a neutral gap
+        // before the next one, even when the limiting reading is the middle ring.
+        let triple: [String: Any] = ["id": "codex", "detected": true, "gauges": [
+            ["period": "5h", "remaining_pct": 100],
+            ["period": "周", "remaining_pct": 28],
+            ["period": "月", "remaining_pct": 72]]]
+        let pair: [String: Any] = ["id": "agy-claude", "detected": true, "gauges": [
+            ["period": "5h", "remaining_pct": 12],
+            ["period": "周", "remaining_pct": 85]]]
+        let cycles = [triple, pair, row("agy-gemini", 100, period: "日"),
+                      row("kimi", 0, period: "月"), row("workbuddy", nil),
+                      row("minimax", 0.2, period: "5h"), row("alibabatokenplan", 43, "auth_required")]
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            _ = try await render(cycles, "cycles-" + suffix)
+            let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: image)
+            let scale = CGFloat(image.pixelsWide) / host.bounds.width
+            let slots = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.width == 40 }
+            guard slots.count == 7 else { check(false, "seven cycle samples"); return }
+            let tinyX = Int((slots[5].midX - panel.frame.minX) * scale)
+            let tip = image.colorAt(x: tinyX, y: Int(3 * scale))?.usingColorSpace(.sRGB)
+            check((tip?.saturationComponent ?? 0) > 0.15, "visible 0.2% tip at noon \(suffix)")
+            for (slot, expected) in zip(slots, [3, 2, 1, 0, 0]) {
+                let x = Int((slot.midX - panel.frame.minX + 2) * scale)
+                var bands = 0, colored = false
+                for y in 0..<Int(14 * scale) {
+                    let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+                    let next = (color?.saturationComponent ?? 0) > 0.15
+                    if next && !colored { bands += 1 }
+                    colored = next
+                }
+                check(bands == expected, "separate arcs \(suffix): expected \(expected), got \(bands)")
+            }
+        }
+        let native = ["codex", "agy-claude", "agy-gemini", "kimi", "workbuddy", "minimax", "alibabatokenplan"]
+        let plugin = "M 0 0;L 16 0;L 16 16;L 0 16;Z;M 4 4;L 12 4;L 12 12;L 4 12;Z"
+        let periods = [["id": "month", "label": "月"], ["id": "week", "label": "周"], ["id": "5h", "label": "5h"]]
+        let detail: [String: Any] = ["id": "plugin", "name": "插件", "icon": plugin, "periods": periods]
+        let square = dir.appendingPathComponent("square.png")
+        let tile = ImageRenderer(content: Color.cyan.frame(width: 32, height: 32))
+        try NSBitmapImageRep(cgImage: tile.cgImage!).representation(using: .png, properties: [:])!.write(to: square)
+        try icons.replace("square", with: square)
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            for ids in [native, ["square", "plugin"]] {
+                for count in 1...3 {
+                    let name = (ids == native ? "native" : "custom") + "-\(count)-" + suffix
+                    let rows = ids.map { id in
+                        var item = triple
+                        item["id"] = id
+                        item["gauges"] = Array((triple["gauges"] as! [[String: Any]]).prefix(count))
+                        return item
+                    }
+                    let labels = try await render(rows, name, registry: [["id": "plugin", "channels": [detail]]])
+                    check(labels.map { String($0.prefix { $0 != " " }) } == ids.map { $0 == "plugin" ? "插件" : $0 },
+                          "matched icon order \(name)")
+                    let slots = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.width == 40 }
+                    try checkIcons(ids, side: [16, 14, 10][count - 1], opening: [28, 22, 16][count - 1],
+                                   icons: icons, plugin: plugin, panel: panel, slots: slots, suffix: name)
+                }
+            }
+        }
+        func resolveSwatches(_ colors: [Color], appearance: NSAppearance?) -> [NSColor] {
+            let view = NSHostingView(rootView: HStack(spacing: 0) {
+                ForEach(colors.indices, id: \.self) { i in colors[i].frame(width: 12, height: 12) }
+            })
+            let w = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            w.appearance = appearance
+            w.contentView = view
+            defer { w.contentView = nil }
+            w.setContentSize(CGSize(width: CGFloat(colors.count * 12), height: 12))
+            view.layoutSubtreeIfNeeded()
+            let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let s = CGFloat(rep.pixelsWide) / view.bounds.width
+            return colors.indices.map { i in
+                pixel(rep, CGPoint(x: CGFloat(i * 12 + 6), y: 6), scale: s)
+            }
+        }
+        func rgbDistance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+            max(abs(a.redComponent - b.redComponent),
+                abs(a.greenComponent - b.greenComponent),
+                abs(a.blueComponent - b.blueComponent))
+        }
+        func pixel(_ image: NSBitmapImageRep, _ point: CGPoint, scale: CGFloat) -> NSColor {
+            image.colorAt(x: Int(round(point.x * scale)), y: Int(round(point.y * scale)))?.usingColorSpace(.sRGB) ?? .black
+        }
+        func ringPixel(_ image: NSBitmapImageRep, slot: CGRect, layer: Int, angleDeg: CGFloat = 10, scale: CGFloat) -> NSColor {
+            let cx = slot.midX - panel.frame.minX
+            let cy: CGFloat = 18
+            let radius = CapsuleLayout.diameter / 2 - CapsuleLayout.line / 2 - CGFloat(layer) * CapsuleLayout.pitch
+            let rad = angleDeg * .pi / 180
+            return pixel(image, CGPoint(x: cx + sin(rad) * radius, y: cy - cos(rad) * radius), scale: scale)
+        }
+        func arcLumaRange(_ image: NSBitmapImageRep, slot: CGRect, scale: CGFloat) -> CGFloat {
+            let cx = slot.midX - panel.frame.minX
+            let cy: CGFloat = 18
+            let lumas = stride(from: 180.0, through: 300.0, by: 2.0).map { degree -> CGFloat in
+                let rad = degree * .pi / 180
+                let c = pixel(image, CGPoint(x: cx + cos(rad) * 15, y: cy + sin(rad) * 15), scale: scale)
+                return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+            }
+            return (lumas.max() ?? 0) - (lumas.min() ?? 0)
+        }
+        func slotByPrefix(_ prefix: String, height: CGFloat) -> CGRect? {
+            nodes().first {
+                guard let f = $0.accessibilityFrame?(), f.width == 40, f.height == height else { return false }
+                return ($0.accessibilityLabel?() ?? "").hasPrefix(prefix)
+            }?.accessibilityFrame?()
+        }
+        let weekRegistry: [[String: Any]] = [[
+            "id": "synth",
+            "channel_ids": ["north", "south", "east"],
+            "channels": [
+                ["id": "north", "name": "北星", "icon": plugin, "periods": [
+                    ["id": "week", "label": "W"]]],
+                ["id": "south", "name": "南星", "icon": plugin, "periods": [
+                    ["id": "month", "label": "M"]]],
+                ["id": "east", "name": "东星", "icon": plugin, "periods": [
+                    ["id": "custom", "label": "月"]]]
+            ]
+        ]]
+        func makeTimed(_ rows: [[String: Any]], timed: Bool) -> [[String: Any]] {
+            guard timed else { return rows }
+            let reset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+            return rows.map { item in
+                var copy = item
+                guard var gauges = copy["gauges"] as? [[String: Any]], !gauges.isEmpty,
+                      gauges[0]["remaining_pct"] as? Double != nil else { return copy }
+                gauges[0]["resets_at"] = reset
+                copy["gauges"] = gauges
+                return copy
+            }
+        }
+        let weekRows: [[String: Any]] = [
+            row("codex", 74, period: "周"),
+            row("agy-claude", 35, period: "周"),
+            row("agy-gemini", 10, period: "周"),
+            ["id": "north", "detected": true, "provider": "synth", "gauges": [["period": "W", "remaining_pct": 74]]],
+            ["id": "kimi", "detected": true, "gauges": [["period": "5h", "remaining_pct": 84], ["period": "周", "remaining_pct": 70]]],
+            ["id": "minimax", "detected": true, "gauges": [["period": "5h", "remaining_pct": 84], ["period": "周", "remaining_pct": 70], ["period": "月", "remaining_pct": 60]]],
+            row("alibabatokenplan", 0, "auth_required", period: "周")
+        ]
+        let semanticsRows: [[String: Any]] = [
+            row("workbuddy", 0.6, period: "月"),
+            ["id": "south", "detected": true, "provider": "synth", "gauges": [["period": "M", "remaining_pct": 74]]],
+            ["id": "north", "detected": true, "provider": "synth", "gauges": [["period": "W", "remaining_pct": 74]]],
+            row("agy-gemini", 74, period: "日"),
+            row("minimax", 74, period: "5h"),
+            ["id": "east", "detected": true, "provider": "synth", "gauges": [["period": "月", "remaining_pct": 74]]],
+            row("kimi", nil)
+        ]
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            let swatches = resolveSwatches([HUDPalette.capsuleMonth, HUDPalette.capsuleWeek, HUDPalette.capsuleDay,
+                                            HUDPalette.capsuleHours, QuotaColors.green, QuotaColors.orange, QuotaColors.red],
+                                           appearance: panel.appearance)
+            let (monthC, weekC, dayC, hoursC) = (swatches[0], swatches[1], swatches[2], swatches[3])
+            let (greenC, orangeC, redC) = (swatches[4], swatches[5], swatches[6])
+            for timed in [false, true] {
+                let tag = "\(suffix)-\(timed ? 60 : 52)"
+                _ = try await render(makeTimed(weekRows, timed: timed), "ring-week-\(tag)", timed: timed, registry: weekRegistry)
+                let weekImg = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                host.cacheDisplay(in: host.bounds, to: weekImg)
+                let scale = CGFloat(weekImg.pixelsWide) / host.bounds.width
+                let h: CGFloat = timed ? 56 : 48
+                guard let w74 = slotByPrefix("codex ", height: h),
+                      let w35 = slotByPrefix("agy-claude ", height: h),
+                      let w10 = slotByPrefix("agy-gemini ", height: h),
+                      let wID = slotByPrefix("北星 ", height: h),
+                      let wDouble = slotByPrefix("kimi ", height: h),
+                      let wTriple = slotByPrefix("minimax ", height: h),
+                      let wZero = slotByPrefix("alibabatokenplan ", height: h) else {
+                    check(false, "seven week color slots \(tag)"); continue
+                }
+                let s74 = ringPixel(weekImg, slot: w74, layer: 0, scale: scale)
+                let s35 = ringPixel(weekImg, slot: w35, layer: 0, scale: scale)
+                let s10 = ringPixel(weekImg, slot: w10, layer: 0, scale: scale)
+                let sID = ringPixel(weekImg, slot: wID, layer: 0, scale: scale)
+                let dWeek = ringPixel(weekImg, slot: wDouble, layer: 0, scale: scale)
+                let dHours = ringPixel(weekImg, slot: wDouble, layer: 1, scale: scale)
+                let tMonth = ringPixel(weekImg, slot: wTriple, layer: 0, scale: scale)
+                let tWeek = ringPixel(weekImg, slot: wTriple, layer: 1, scale: scale)
+                let tHours = ringPixel(weekImg, slot: wTriple, layer: 2, scale: scale)
+                for (label, c) in [("single74", s74), ("single35", s35), ("single10", s10),
+                                    ("idWeek74", sID), ("doubleWeek", dWeek), ("tripleWeek", tWeek)] {
+                    check(rgbDistance(c, weekC) < 0.04, "\(tag) \(label) matches capsuleWeek: got \(c) expected \(weekC)")
+                }
+                check(rgbDistance(s74, s35) < 0.03 && rgbDistance(s74, s10) < 0.03 &&
+                      rgbDistance(s74, sID) < 0.03 && rgbDistance(s74, dWeek) < 0.03 &&
+                      rgbDistance(s74, tWeek) < 0.03, "\(tag) week ring identical across pcts and 1/2/3 rings")
+                check(rgbDistance(dHours, hoursC) < 0.04 && rgbDistance(tHours, hoursC) < 0.04 &&
+                      rgbDistance(tMonth, monthC) < 0.04, "\(tag) multi-ring month/5h retain palette")
+                let zeroArc = ringPixel(weekImg, slot: wZero, layer: 0, scale: scale)
+                check(zeroArc.saturationComponent < 0.12, "\(tag) 0% stays gray track: sat=\(zeroArc.saturationComponent)")
+                let dot = pixel(weekImg, CGPoint(x: wZero.midX - panel.frame.minX + 14, y: 4), scale: scale)
+                check(rgbDistance(dot, redC) < 0.06, "\(tag) error dot stays red at 0%: got \(dot) expected \(redC)")
+                let zeroDashRange = arcLumaRange(weekImg, slot: wZero, scale: scale)
+
+                _ = try await render(makeTimed(semanticsRows, timed: timed), "ring-sem-\(tag)", timed: timed, registry: weekRegistry)
+                let semImg = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                host.cacheDisplay(in: host.bounds, to: semImg)
+                guard let sMonthTiny = slotByPrefix("workbuddy ", height: h),
+                      let sIDMonth = slotByPrefix("南星 ", height: h),
+                      let sIDWeek = slotByPrefix("北星 ", height: h),
+                      let sDay = slotByPrefix("agy-gemini ", height: h),
+                      let sHours = slotByPrefix("minimax ", height: h),
+                      let sCustom = slotByPrefix("东星 ", height: h),
+                      let sUnknown = slotByPrefix("kimi ", height: h) else {
+                    check(false, "seven semantic color slots \(tag)"); continue
+                }
+                let tinyMonth = ringPixel(semImg, slot: sMonthTiny, layer: 0, angleDeg: 0, scale: scale)
+                let idMonth = ringPixel(semImg, slot: sIDMonth, layer: 0, scale: scale)
+                let idWeek = ringPixel(semImg, slot: sIDWeek, layer: 0, scale: scale)
+                let legDay = ringPixel(semImg, slot: sDay, layer: 0, scale: scale)
+                let legHours = ringPixel(semImg, slot: sHours, layer: 0, scale: scale)
+                let custom = ringPixel(semImg, slot: sCustom, layer: 0, scale: scale)
+                check(rgbDistance(tinyMonth, monthC) < 0.06 && rgbDistance(tinyMonth, redC) > 0.15,
+                      "\(tag) single 0.6% month is purple not red: got \(tinyMonth)")
+                check(rgbDistance(idMonth, monthC) < 0.04 && rgbDistance(idMonth, greenC) > 0.15,
+                      "\(tag) single id=month is purple not green: got \(idMonth)")
+                check(rgbDistance(idWeek, weekC) < 0.04 && rgbDistance(idWeek, greenC) > 0.15,
+                      "\(tag) single id=week is blue not green: got \(idWeek)")
+                check(rgbDistance(legDay, dayC) < 0.04 && rgbDistance(legDay, greenC) > 0.15,
+                      "\(tag) single legacy day is teal not green: got \(legDay)")
+                check(rgbDistance(legHours, hoursC) < 0.04 && rgbDistance(legHours, orangeC) > 0.15 && rgbDistance(legHours, greenC) > 0.15,
+                      "\(tag) single legacy 5h is rose not green: got \(legHours)")
+                check(custom.saturationComponent < 0.12, "\(tag) single custom disguised label stays neutral: sat=\(custom.saturationComponent)")
+                let unknownArc = ringPixel(semImg, slot: sUnknown, layer: 0, scale: scale)
+                let unknownDashRange = arcLumaRange(semImg, slot: sUnknown, scale: scale)
+                check(unknownArc.saturationComponent < 0.12 && unknownDashRange > zeroDashRange + 0.05,
+                      "\(tag) unknown track stays gray dashed vs 0% solid: zero=\(zeroDashRange) unknown=\(unknownDashRange)")
+            }
+        }
         let reference = [row("codex", 28), row("agy-claude", 100, period: "5h"),
                          row("agy-gemini", 5.5, period: "日"), row("kimi", 0, period: "月"),
                          row("workbuddy", 0.2), row("minimax", 0, period: "5h"), row("alibabatokenplan", 0, period: "月")]
@@ -433,7 +761,7 @@ struct CapsuleRingsTests {
                 try icons.replace(id, with: url)
             }
             try await Task.sleep(for: .milliseconds(80))
-            let after = nodes().filter { $0.accessibilityFrame?().height == 44 }
+            let after = nodes().filter { $0.accessibilityFrame?().height == 48 }
             check(before == after.compactMap { $0.accessibilityLabel?() } && widgetBefore == loader.widget &&
                   layoutBefore == defaults.data(forKey: OverviewStore.key), "icons preserve channels, status and layout")
             let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
@@ -517,13 +845,13 @@ struct CapsuleRingsTests {
         check(panel.acceptsMouseMovedEvents &&
               area.options.contains([.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect]),
               "continuous, inactive tracking")
-        check(hover.hitTest(.zero) == nil && hover.bounds.size == CGSize(width: 284, height: 52), "passive tracking size")
+        check(hover.hitTest(.zero) == nil && hover.bounds.size == CGSize(width: 284, height: 56), "passive tracking size")
         let strip = panel.convertToScreen(hover.convert(hover.bounds, to: nil))
-        let frames = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.height == 52 }
+        let frames = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.height == 56 }
         check(panel.frame.contains(strip) && hover.visibleRect.contains(hover.bounds) && frames.count == 7,
               "tracking area is fully reachable")
         for (index, frame) in frames.enumerated() {
-            check(frame == CGRect(x: strip.minX + CGFloat(index * 40), y: strip.minY, width: 40, height: 52),
+            check(frame == CGRect(x: strip.minX + CGFloat(index * 40), y: strip.minY, width: 40, height: 56),
                   "slot and tracking area coincide at \(index)")
         }
         // Only run refreshNow against a freshly created stand-in in build.sh's temporary HOME.
@@ -565,6 +893,23 @@ struct CapsuleRingsTests {
             ["period": "周", "remaining_pct": 28, "resets_at": stamp(0, 0)],
             ["period": "日", "remaining_pct": 32, "resets_at": stamp(8, 23)],
             ["period": "5h", "remaining_pct": 100]]
+        var timedCycles = timedRows
+        var withReset = triple["gauges"] as! [[String: Any]]
+        withReset[1]["resets_at"] = stamp(0, 0)
+        timedCycles[0] = triple
+        timedCycles[0]["gauges"] = withReset
+        var pairReset = pair["gauges"] as! [[String: Any]]
+        pairReset[0]["resets_at"] = stamp(7, 9)
+        timedCycles[1] = pair
+        timedCycles[1]["gauges"] = pairReset
+        timedCycles[4] = cycles[4]
+        timedCycles[6] = cycles[6]
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            let labels = try await render(timedCycles, "cycles-times-" + suffix, timed: true)
+            check(labels.first?.contains("周 28% · 01-02 00:00 重置") == true &&
+                  labels[1].contains("5h 12% · 01-02 07:09 重置"), "middle and inner resets")
+        }
         let originalFrame = panel.frame
         let point = panel.convertPoint(fromScreen: CGPoint(x: refresh.midX, y: refresh.midY))
         func click() {
@@ -615,7 +960,7 @@ struct CapsuleRingsTests {
             check(showing() != nil && delay >= 95 && delay < 300, "delayed reveal \(name)")
         }
         try await open(17, "desktop")
-        for outside in [event(280), event(17, y: -1), event(17, y: 52), event(-1)] {
+        for outside in [event(280), event(17, y: -1), event(17, y: 56), event(-1)] {
             if showing() == nil { try await open(17, "edge") }
             panel.sendEvent(outside)
             check(showing() == nil, "out of ring strip")
@@ -659,7 +1004,7 @@ struct CapsuleRingsTests {
               !panel.isKeyWindow && !NSApp.isActive, "nonactivating passive card")
         try capture("periods")
         // Exercise the label row in window coordinates, including the first/last glyphs.
-        let labelY: CGFloat = hover.isFlipped ? 36 : 8
+        let labelY: CGFloat = hover.isFlipped ? 39 : 17
         for x: CGFloat in [1, 39, 40, 240, 279] {
             panel.sendEvent(event(x, y: labelY))
             check(matches(all[Int(x / 40)]), "caption target at x=\(x)")
@@ -684,7 +1029,7 @@ struct CapsuleRingsTests {
                   "mounted multi-period resets, no missing reset suffix")
             try capture("times-card-" + suffix)
             for x: CGFloat in [279, 165, 1] {
-                panel.sendEvent(event(x, y: hover.isFlipped ? 47 : 5))
+                panel.sendEvent(event(x, y: hover.isFlipped ? 51 : 5))
                 check(matches(slots[Int(x / 40)]), "time row hit at \(x)")
             }
         }

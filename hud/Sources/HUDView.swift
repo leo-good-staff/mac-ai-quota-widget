@@ -130,6 +130,11 @@ enum HUDPalette {
     static let capsuleDay = adaptive(light: 0x006A75, dark: 0x60E4E9)
     static let capsuleHours = adaptive(light: 0xA02E76, dark: 0xFFA9D9)
 
+    // Small percentage text needs more contrast than the wider quota arcs.
+    static let capsuleGreen = adaptive(light: 0x006535, dark: 0x53DE8A)
+    static let capsuleOrange = adaptive(light: 0x924400, dark: 0xFFC056)
+    static let capsuleRed = adaptive(light: 0xB12923, dark: 0xFF8980)
+
     /// Reset time of an hourly window (#0F766E light / #2DD4BF dark)
     static let hourlyReset = adaptive(light: 0x0F766E, dark: 0x2DD4BF)
 
@@ -529,6 +534,15 @@ struct QuotaDisplay: Equatable {
         return QuotaColors.red
     }
 
+    var capsuleTextColor: Color {
+        switch color {
+        case QuotaColors.green: return HUDPalette.capsuleGreen
+        case QuotaColors.orange: return HUDPalette.capsuleOrange
+        case QuotaColors.red: return HUDPalette.capsuleRed
+        default: return .primary
+        }
+    }
+
     var percent: String? {
         guard let r = remaining else { return nil }
         if r > 0 && r < 0.1 { return "<0.1%" }
@@ -547,6 +561,7 @@ struct QuotaArc: View {
     let reading: QuotaDisplay
     let sweep: CGFloat
     let line: CGFloat
+    var tint: Color? = nil
 
     var body: some View {
         ZStack {
@@ -556,7 +571,7 @@ struct QuotaArc: View {
                                            dash: reading.isUnknown ? [line, line] : []))
             if reading.fraction > 0 {
                 Circle().trim(from: 0, to: sweep * reading.fraction)
-                    .stroke(reading.color, style: StrokeStyle(lineWidth: line, lineCap: .round))
+                    .stroke(tint ?? reading.color, style: StrokeStyle(lineWidth: line, lineCap: .round))
             }
         }
     }
@@ -1175,7 +1190,7 @@ struct CollapsedCapsule: View {
             .help("展开")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .padding(.vertical, CapsuleLayout.padding)
         .frame(width: CapsuleLayout.size.width)
         .frame(minHeight: HUDWindowLayout.collapsedSize.height)
         .background {

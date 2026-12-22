@@ -7,10 +7,12 @@ enum CapsuleLayout {
     static let slot: CGFloat = 40
     static let overflowSlot = slot + 4
     static let stripWidth = CGFloat(capacity - 1) * slot + overflowSlot
-    static let hitHeight = size.height - 8
+    static let padding: CGFloat = 2
+    static let hitHeight = size.height - 2 * padding
     static let timedHitHeight = hitHeight + 8
-    static let diameter: CGFloat = 26
-    static let line: CGFloat = 2.5
+    static let diameter: CGFloat = 32
+    static let line: CGFloat = 2
+    static let pitch = line + 1
     static let icon: CGFloat = 16
 }
 
@@ -39,6 +41,32 @@ struct CapsuleRing: Identifiable, Equatable {
         }
 
         var value: String { QuotaDisplay(remaining).percent ?? "未知" }
+
+        // Only legacy gauges without an ID derive their unit from the label.
+        private var key: String {
+            if let id { return id }
+            return ["月": "month", "周": "week", "日": "day"][title] ?? title
+        }
+
+        var hours: Int? {
+            switch key {
+            case "month": return 30 * 24
+            case "week": return 7 * 24
+            case "day": return 24
+            default: return key.hasSuffix("h") ? Int(key.dropLast()) : nil
+            }
+        }
+
+        var color: Color {
+            switch key {
+            case "month": return HUDPalette.capsuleMonth
+            case "week": return HUDPalette.capsuleWeek
+            case "day": return HUDPalette.capsuleDay
+            default: return hours == nil ? .secondary : HUDPalette.capsuleHours
+            }
+        }
+
+        var isMonthOrWeek: Bool { key == "month" || key == "week" }
     }
 
     struct Channel: Equatable, Identifiable {
@@ -83,6 +111,20 @@ struct CapsuleRing: Identifiable, Equatable {
     var overflow: Int { channels.count > 1 ? channels.count : 0 }
     var width: CGFloat { overflow > 0 ? CapsuleLayout.overflowSlot : CapsuleLayout.slot }
     var remaining: Double? { channels.compactMap(\.remaining).min() }
+    // Keep custom periods in their declared slots. Sort only the known windows,
+    // leaving the full channel (and its original tie order) intact for hover.
+    var layers: [Period] {
+        guard overflow == 0, let channel = channels.first else { return [] }
+        let periods = channel.periods
+        var known = periods.filter { $0.hours != nil }.sorted { ($0.hours ?? 0) > ($1.hours ?? 0) }.makeIterator()
+        let ordered = periods.map { $0.hours == nil ? $0 : known.next() ?? $0 }
+        guard ordered.count > 3 else { return ordered }
+        let limit = channel.limitingPeriod
+        let priority = ordered.indices.filter { ordered[$0].isMonthOrWeek || ordered[$0] == limit }
+        let selected = (priority + ordered.indices.filter { !priority.contains($0) }).prefix(3)
+        return selected.sorted().map { ordered[$0] }
+    }
+
     var resetTime: String? { overflow == 0 ? channels.first?.limitingPeriod?.resetTime : nil }
     var title: String? {
         guard overflow == 0, let period = channels.first?.limitingPeriod else { return nil }
@@ -122,7 +164,8 @@ struct CapsuleRing: Identifiable, Equatable {
 struct CapsuleCaption: View {
     let title: String?
     let percent: String?
-    var periodID: String? = nil
+    var periodColor: Color = .secondary
+    var valueColor: Color = .primary
 
     var body: some View {
         // Compare intrinsic widths, never a truncated string. Two-digit legacy hours
@@ -139,15 +182,7 @@ struct CapsuleCaption: View {
 
     private var label: Text {
         guard let title, let percent else { return Text("—") }
-        let color: Color
-        switch periodID ?? title {
-        case "month", "月": color = HUDPalette.capsuleMonth
-        case "week", "周": color = HUDPalette.capsuleWeek
-        case "day", "日": color = HUDPalette.capsuleDay
-        case "5h": color = HUDPalette.capsuleHours
-        default: color = periodID == nil && title.hasSuffix("h") ? HUDPalette.capsuleHours : .secondary
-        }
-        return Text("\(Text(verbatim: title).foregroundColor(color)) \(percent)")
+        return Text("\(Text(verbatim: title).foregroundColor(periodColor)) \(Text(verbatim: percent).foregroundColor(valueColor))")
     }
 }
 
@@ -180,14 +215,15 @@ struct CapsuleRings: View {
                         }
                     if ring.overflow == 0 {
                         CapsuleCaption(title: ring.title, percent: reading.percent,
-                                       periodID: ring.channels.first?.limitingPeriod?.id)
-                            .frame(width: ring.width - 2, height: timed ? 12 : 14)
+                                       periodColor: ring.channels.first?.limitingPeriod?.color ?? .secondary,
+                                       valueColor: reading.capsuleTextColor)
+                            .frame(width: ring.width - 2, height: timed ? 11 : 14)
                         if timed {
                             Text(verbatim: ring.resetTime ?? "")
                                 .font(.system(size: 10, weight: .medium).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .frame(height: 12)
+                                .frame(height: 11)
                         }
                     }
                 }
@@ -215,15 +251,24 @@ struct CapsuleRings: View {
                 .lineLimit(1).minimumScaleFactor(0.6)
                 .frame(width: CapsuleLayout.overflowSlot - 8, height: CapsuleLayout.diameter)
         } else {
+            let layers = ring.layers
             let line = CapsuleLayout.line
+            let count = max(1, layers.count) // No gauges: one dashed unknown track.
+            let opening = CapsuleLayout.diameter - 2 * (CGFloat(count - 1) * CapsuleLayout.pitch + line)
+            // Fit the entire square by its diagonal, leaving about 1pt at each corner.
+            let icon = min(CapsuleLayout.icon, ((opening - 2) / sqrt(2)).rounded())
             ZStack {
-                QuotaArc(reading: reading, sweep: 1, line: line)
-                    .padding(line / 2)
-                    .rotationEffect(.degrees(-90))
-                    .opacity(ring.isStale ? 0.48 : 1)
+                ForEach(0..<count, id: \.self) { index in
+                    let period = layers.isEmpty ? nil : layers[index]
+                    QuotaArc(reading: QuotaDisplay(period?.remaining), sweep: 1, line: line,
+                             tint: period?.color)
+                        .padding(line / 2 + CGFloat(index) * CapsuleLayout.pitch)
+                        .rotationEffect(.degrees(-90))
+                        .opacity(ring.isStale ? 0.48 : 1)
+                }
                 ChannelIcon(channelID: ring.id, icons: icons, isStale: ring.isStale,
                             defaultIcon: ring.channels.first?.icon)
-                    .frame(width: CapsuleLayout.icon, height: CapsuleLayout.icon)
+                    .frame(width: icon, height: icon)
             }
             .frame(width: CapsuleLayout.diameter, height: CapsuleLayout.diameter)
         }
