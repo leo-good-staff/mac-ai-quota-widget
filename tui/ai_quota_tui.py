@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+from copy import deepcopy
 import signal
 import subprocess
 import sys
@@ -1549,8 +1550,7 @@ DAEMON_CONFIG_LOCK_FILENAME = "daemon-config.json.lock"
 DAEMON_SNAPSHOT_FILENAME = "quota-snapshot.json"
 DAEMON_SCHEMA_VERSION = 1
 
-DAEMON_FAST_RANGE = (60.0, 3600.0)
-DAEMON_SLOW_RANGE = (60.0, 7200.0)
+DAEMON_INTERVAL_RANGE = (60.0, 7200.0)
 DAEMON_TIMEOUT_RANGE = (5.0, 180.0)
 DAEMON_RETRY_RANGE = (0, 3)
 VALID_DAEMON_LANES = frozenset({"fast", "slow"})
@@ -1585,8 +1585,11 @@ class DaemonConfigError(RuntimeError):
 
 @dataclass
 class DaemonSettings:
-    fast_interval_sec: float = 300.0
-    slow_interval_sec: float = 600.0
+    polling_lanes: dict[str, dict] = field(default_factory=lambda: {
+        "fast": dict(id="fast", name="快通道", interval_sec=300.0),
+        "slow": dict(id="slow", name="慢通道", interval_sec=600.0),
+    })
+    baseline: DaemonSettings | None = field(default=None, compare=False, repr=False)
     timeouts: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_DAEMON_TIMEOUTS))
     retries: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_DAEMON_RETRIES))
     lanes: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_DAEMON_LANES))
@@ -1595,8 +1598,6 @@ class DaemonSettings:
     def defaults_for(cls, registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None) -> "DaemonSettings":
         base = list(registry) if registry else list(DEFAULT_DAEMON_REGISTRY)
         return cls(
-            fast_interval_sec=300.0,
-            slow_interval_sec=600.0,
             timeouts={m.id: float(m.default_timeout) for m in base},
             retries={m.id: int(m.default_retries) for m in base},
             lanes={m.id: (m.default_lane if m.default_lane in VALID_DAEMON_LANES else "fast") for m in base},
@@ -1605,20 +1606,20 @@ class DaemonSettings:
 
 @dataclass(frozen=True)
 class SettingsRow:
-    kind: str  # "fast" | "slow" | "timeout" | "retry"
+    kind: str  # "interval" | "timeout" | "retry"
     provider: str | None
     label: str
     range_text: str
+    lane_id: str | None = None
 
 
 def settings_rows(
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
+    settings: DaemonSettings | None = None,
 ) -> list[SettingsRow]:
     providers = list(registry) if registry else list(DEFAULT_DAEMON_REGISTRY)
-    rows = [
-        SettingsRow("fast", None, "快通道周期", "1–60 分钟"),
-        SettingsRow("slow", None, "慢通道周期", "1–120 分钟"),
-    ]
+    rows = [SettingsRow("interval", None, row["name"] + "周期", "1–120 分钟", key)
+            for key, row in (settings or DaemonSettings()).polling_lanes.items()]
     for meta in providers:
         rows.append(SettingsRow("timeout", meta.id, f"{meta.display_name} 超时", "5–180 秒"))
     for meta in providers:
@@ -1717,32 +1718,6 @@ def load_provider_registry(snapshot_path: Path | None = None) -> list[DaemonProv
     return list(DEFAULT_DAEMON_REGISTRY)
 
 
-def effective_daemon_providers(
-    registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None,
-    settings: DaemonSettings | None = None,
-) -> list[DaemonProviderMeta]:
-    providers = list(registry) if registry else list(DEFAULT_DAEMON_REGISTRY)
-    if settings is None:
-        return providers
-    seen = {m.id for m in providers}
-    extras = sorted(
-        k
-        for k in (set(settings.timeouts) | set(settings.retries) | set(settings.lanes))
-        if k not in seen and _VALID_PROVIDER_ID_RE.match(k)
-    )
-    for pid in extras:
-        providers.append(
-            DaemonProviderMeta(
-                id=pid,
-                display_name=pid.title(),
-                default_lane="slow" if settings.lanes.get(pid) == "slow" else "fast",
-                default_timeout=float(settings.timeouts.get(pid, 15.0)),
-                default_retries=int(settings.retries.get(pid, 0)),
-            )
-        )
-    return providers
-
-
 def _tolerant_float(raw: Any, bounds: tuple[float, float], fallback: float) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return fallback
@@ -1800,8 +1775,8 @@ def _read_daemon_document(path: Path) -> dict[str, Any]:
         return {}
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise DaemonConfigError(f"无法读取 {path}: {exc.strerror or exc}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise DaemonConfigError(f"无法读取 {path}: {exc}") from exc
     if not raw.strip():
         raise DaemonConfigError(f"{path} 为空文件，已保留原文件")
     try:
@@ -1820,52 +1795,55 @@ def load_daemon_settings(
 ) -> DaemonSettings:
     """Load effective settings; missing, partial or corrupt input falls back to defaults."""
     target = path or daemon_config_path()
-    settings = DaemonSettings.defaults_for(registry)
     try:
         doc = _read_daemon_document(target)
     except DaemonConfigError:
-        return settings
+        doc = {}
+    settings = _decode_settings(doc, registry)
+    settings.baseline = deepcopy(settings)
+    return settings
 
-    settings.fast_interval_sec = _tolerant_float(
-        doc.get("fast_interval_sec", settings.fast_interval_sec),
-        DAEMON_FAST_RANGE,
-        settings.fast_interval_sec,
-    )
-    settings.slow_interval_sec = _tolerant_float(
-        doc.get("slow_interval_sec", settings.slow_interval_sec),
-        DAEMON_SLOW_RANGE,
-        settings.slow_interval_sec,
-    )
 
-    raw_timeouts = doc.get("provider_timeouts")
-    if isinstance(raw_timeouts, dict):
-        for key, value in raw_timeouts.items():
-            canonical = _canonical_provider(key, registry)
-            if canonical is None:
+def _decode_settings(doc, registry):
+    settings = DaemonSettings.defaults_for(registry)
+    rows = {}
+    for row in _array(doc.get("polling_lanes")):
+        if not isinstance(row, dict):
+            continue
+        key = row.get("id")
+        name = row.get("name")
+        if not isinstance(key, str) or not isinstance(name, str):
+            continue
+        key, name = key.strip().casefold(), name.strip()
+        interval = _tolerant_float(row.get("interval_sec"), DAEMON_INTERVAL_RANGE, -1)
+        if (_VALID_PROVIDER_ID_RE.fullmatch(key) and interval > 0
+                and 1 <= len(name) <= 24 and name.isprintable()):
+            rows.setdefault(key, dict(row, id=key, name=name, interval_sec=interval))
+    if rows:
+        settings.polling_lanes = rows
+    else:
+        for key, row in settings.polling_lanes.items():
+            row["interval_sec"] = _tolerant_float(doc.get(key + "_interval_sec"),
+                                                   DAEMON_INTERVAL_RANGE, row["interval_sec"])
+    for pid, lane in settings.lanes.items():
+        if lane not in settings.polling_lanes:
+            settings.lanes[pid] = "fast" if "fast" in rows else next(iter(settings.polling_lanes))
+    for field in ("timeouts", "retries", "lanes"):
+        raw = doc.get("provider_" + field)
+        values = getattr(settings, field)
+        if not isinstance(raw, dict):
+            continue
+        for key in sorted(raw, key=lambda k: k in values):
+            pid = _canonical_provider(key, registry)
+            if pid not in values:
                 continue
-            settings.timeouts[canonical] = _tolerant_float(
-                value, DAEMON_TIMEOUT_RANGE, settings.timeouts.get(canonical, 15.0)
-            )
-
-    raw_retries = doc.get("provider_retries")
-    if isinstance(raw_retries, dict):
-        for key, value in raw_retries.items():
-            canonical = _canonical_provider(key, registry)
-            if canonical is None:
-                continue
-            settings.retries[canonical] = _tolerant_int(
-                value, DAEMON_RETRY_RANGE, settings.retries.get(canonical, 0)
-            )
-
-    raw_lanes = doc.get("provider_lanes")
-    if isinstance(raw_lanes, dict):
-        for key, value in raw_lanes.items():
-            canonical = _canonical_provider(key, registry)
-            if canonical is None or not isinstance(value, str):
-                continue
-            lane = value.strip().casefold()
-            if lane in VALID_DAEMON_LANES:
-                settings.lanes[canonical] = lane
+            value = raw[key]
+            if field == "timeouts":
+                values[pid] = _tolerant_float(value, DAEMON_TIMEOUT_RANGE, values[pid])
+            elif field == "retries":
+                values[pid] = _tolerant_int(value, DAEMON_RETRY_RANGE, values[pid])
+            elif isinstance(value, str) and value.strip().casefold() in settings.polling_lanes:
+                values[pid] = value.strip().casefold()
     return settings
 
 
@@ -1905,10 +1883,9 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
             handle.flush()
+            os.fchmod(handle.fileno(), 0o600)
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
-        os.chmod(path, 0o600)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -1922,116 +1899,76 @@ def save_daemon_settings(
     path: Path | None = None,
     *,
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
+    reset: bool = False,
 ) -> Path:
-    """Validate, merge over the existing document and atomically write 0600 JSON."""
+    """Compare with the loaded draft, then apply just those changes under the shared lock."""
     target = path or daemon_config_path()
-    fast = _tolerant_float(settings.fast_interval_sec, DAEMON_FAST_RANGE, -1.0)
-    slow = _tolerant_float(settings.slow_interval_sec, DAEMON_SLOW_RANGE, -1.0)
-    if fast < 0 or slow < 0:
-        raise DaemonConfigError("刷新周期超出允许范围")
-
-    providers = effective_daemon_providers(registry, settings)
-    norm_timeouts: dict[str, float] = {}
-    for key, value in settings.timeouts.items():
-        canonical = _canonical_provider(key, registry)
-        if canonical is None:
-            raise DaemonConfigError(f"无效渠道 ID: {key}")
-        checked = _tolerant_float(value, DAEMON_TIMEOUT_RANGE, -1.0)
-        if checked < 0:
-            raise DaemonConfigError(f"{canonical} 超时超出允许范围")
-        norm_timeouts[canonical] = checked
-
-    norm_retries: dict[str, int] = {}
-    for key, value in settings.retries.items():
-        canonical = _canonical_provider(key, registry)
-        if canonical is None:
-            raise DaemonConfigError(f"无效渠道 ID: {key}")
-        checked = _tolerant_int(value, DAEMON_RETRY_RANGE, -1)
-        if checked < 0:
-            raise DaemonConfigError(f"{canonical} 重试次数超出允许范围")
-        norm_retries[canonical] = checked
-
-    norm_lanes: dict[str, str] = {}
-    for key, value in settings.lanes.items():
-        canonical = _canonical_provider(key, registry)
-        if canonical is None:
-            raise DaemonConfigError(f"无效渠道 ID: {key}")
-        if not isinstance(value, str) or value.strip().casefold() not in VALID_DAEMON_LANES:
-            raise DaemonConfigError(f"{canonical} 通道须为 fast 或 slow")
-        norm_lanes[canonical] = value.strip().casefold()
-
-    for meta in providers:
-        norm_timeouts.setdefault(meta.id, float(meta.default_timeout))
-        norm_retries.setdefault(meta.id, int(meta.default_retries))
-        norm_lanes.setdefault(meta.id, meta.default_lane if meta.default_lane in VALID_DAEMON_LANES else "fast")
-
+    base = settings.baseline or DaemonSettings.defaults_for(registry)
     with _daemon_config_lock(target):
         doc = _read_daemon_document(target)
-        merged = dict(doc)
-        merged["version"] = DAEMON_SCHEMA_VERSION
-        merged["fast_interval_sec"] = float(fast)
-        merged["slow_interval_sec"] = float(slow)
-        existing_timeouts = merged.get("provider_timeouts")
-        timeouts = dict(existing_timeouts) if isinstance(existing_timeouts, dict) else {}
-        timeouts.update(norm_timeouts)
-        merged["provider_timeouts"] = timeouts
-        existing_retries = merged.get("provider_retries")
-        retries = dict(existing_retries) if isinstance(existing_retries, dict) else {}
-        retries.update(norm_retries)
-        merged["provider_retries"] = retries
-        existing_lanes = merged.get("provider_lanes")
-        lanes = dict(existing_lanes) if isinstance(existing_lanes, dict) else {}
-        lanes.update(norm_lanes)
-        merged["provider_lanes"] = lanes
-        _atomic_write_json(target, merged)
+        latest = _decode_settings(doc, registry)
+        merged = DaemonSettings.defaults_for(registry) if reset else latest
+        if reset:
+            for key, row in merged.polling_lanes.items():
+                merged.polling_lanes[key] = latest.polling_lanes.get(key, {}) | row
+        elif settings.polling_lanes != base.polling_lanes:
+            if latest.polling_lanes != base.polling_lanes:
+                raise DaemonConfigError("采集通道已变化，请重新打开设置")
+            for key, row in settings.polling_lanes.items():
+                interval = _tolerant_float(row["interval_sec"], DAEMON_INTERVAL_RANGE, -1)
+                if interval < 0 or key not in merged.polling_lanes:
+                    raise DaemonConfigError("通道或刷新周期无效")
+                merged.polling_lanes[key]["interval_sec"] = interval
+
+        for field in ("timeouts", "retries", "lanes"):
+            values = getattr(merged, field)
+            if not reset:
+                for key, value in getattr(settings, field).items():
+                    if value == getattr(base, field).get(key):
+                        continue
+                    if field == "timeouts":
+                        value = _tolerant_float(value, DAEMON_TIMEOUT_RANGE, -1)
+                        if value < 0:
+                            raise DaemonConfigError("超时须为 5–180 秒")
+                    elif field == "retries":
+                        value = _tolerant_int(value, DAEMON_RETRY_RANGE, -1)
+                        if value < 0:
+                            raise DaemonConfigError("重试须为 0–3 次")
+                    elif value not in merged.polling_lanes:
+                        raise DaemonConfigError("目标通道不存在，请重新打开设置")
+                    values[key] = value
+            raw = doc.get("provider_" + field)
+            offline = {k: v for k, v in raw.items()
+                       if _canonical_provider(k, registry) not in values} if isinstance(raw, dict) else {}
+            if reset and field == "lanes":
+                offline = {k: "slow" if str(v).strip().casefold() == "slow" else "fast"
+                           for k, v in offline.items()}
+            doc["provider_" + field] = offline | values
+        doc["version"] = DAEMON_SCHEMA_VERSION
+        doc["polling_lanes"] = list(merged.polling_lanes.values())
+        for key in ("fast", "slow"):
+            doc.pop(key + "_interval_sec", None)
+            if key in merged.polling_lanes:
+                doc[key + "_interval_sec"] = merged.polling_lanes[key]["interval_sec"]
+        _atomic_write_json(target, doc)
     return target
 
 
-def toggle_provider_lane(
-    settings: DaemonSettings,
-    provider: str,
-    *,
-    registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
-) -> str:
-    default_lane = "fast"
-    for meta in registry or DEFAULT_DAEMON_REGISTRY:
-        if meta.id == provider:
-            default_lane = meta.default_lane
-            break
-    current = settings.lanes.get(provider, DEFAULT_DAEMON_LANES.get(provider, default_lane))
-    new_lane = "fast" if current == "slow" else "slow"
-    settings.lanes[provider] = new_lane
-    return new_lane
-
-
-def slow_lane_summary(
-    settings: DaemonSettings,
-    registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
-) -> str:
-    providers = effective_daemon_providers(registry, settings)
-    names = [
-        meta.display_name
-        for meta in providers
-        if settings.lanes.get(meta.id, meta.default_lane) == "slow"
-    ]
-    return " · ".join(names) if names else "无"
+def toggle_provider_lane(settings: DaemonSettings, provider: str) -> str:
+    ids = list(settings.polling_lanes)
+    current = settings.lanes[provider]
+    settings.lanes[provider] = ids[(ids.index(current) + 1) % len(ids)]
+    return settings.lanes[provider]
 
 
 def step_settings_value(settings: DaemonSettings, row: SettingsRow, direction: int) -> bool:
     """Apply one step to the selected row. Returns True when the value changed."""
     step = 1 if direction > 0 else -1
-    if row.kind == "fast":
-        minutes = int(round(settings.fast_interval_sec / 60.0)) + step
-        new_value = float(min(max(minutes, 1), 60) * 60)
-        changed = new_value != settings.fast_interval_sec
-        settings.fast_interval_sec = new_value
-        return changed
-    if row.kind == "slow":
-        minutes = int(round(settings.slow_interval_sec / 60.0)) + step
-        new_value = float(min(max(minutes, 1), 120) * 60)
-        changed = new_value != settings.slow_interval_sec
-        settings.slow_interval_sec = new_value
-        return changed
+    if row.lane_id is not None:
+        lane = settings.polling_lanes[row.lane_id]
+        old = lane["interval_sec"]
+        lane["interval_sec"] = min(120, max(1, round(old / 60) + step)) * 60
+        return lane["interval_sec"] != old
     if row.provider is None:
         return False
     if row.kind == "timeout":
@@ -2050,10 +1987,9 @@ def step_settings_value(settings: DaemonSettings, row: SettingsRow, direction: i
 
 
 def settings_row_value(settings: DaemonSettings, row: SettingsRow) -> str:
-    if row.kind == "fast":
-        return f"{int(round(settings.fast_interval_sec / 60.0))} 分钟（{settings.fast_interval_sec:g}s）"
-    if row.kind == "slow":
-        return f"{int(round(settings.slow_interval_sec / 60.0))} 分钟（{settings.slow_interval_sec:g}s）"
+    if row.lane_id is not None:
+        seconds = settings.polling_lanes[row.lane_id]["interval_sec"]
+        return f"{seconds / 60:g} 分钟（{seconds:g}s）"
     if row.provider is None:
         return "-"
     if row.kind == "timeout":
@@ -2070,24 +2006,25 @@ def build_settings_panel(
     *,
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
 ) -> Panel:
-    providers = effective_daemon_providers(registry, settings)
-    rows = settings_rows(providers)
+    providers = registry or DEFAULT_DAEMON_REGISTRY
+    rows = settings_rows(providers, settings)
     lane_by_id = {m.id: settings.lanes.get(m.id, m.default_lane) for m in providers}
     table = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False, pad_edge=False)
     table.add_column("项目", style="bold", no_wrap=True)
     table.add_column("当前值", justify="right", no_wrap=True)
     table.add_column("通道", justify="center", no_wrap=True)
     table.add_column("可调范围", justify="right", style="grey62", no_wrap=True)
-    for index, row in enumerate(rows):
+    height = max(1, shutil.get_terminal_size().lines - 8)
+    start = max(0, min(selected - height // 2, len(rows) - height))
+    for index, row in enumerate(rows[start:start+height], start):
         style = "bold #38BDF8" if index == selected else ""
         marker = "▶ " if index == selected else "  "
-        if row.kind == "fast":
-            lane_cell = Text("—", style="grey50")
-        elif row.kind == "slow":
-            lane_cell = Text(f"当前: {slow_lane_summary(settings, providers)}", style="grey74")
+        if row.lane_id is not None:
+            names = [p.display_name for p in providers if lane_by_id[p.id] == row.lane_id]
+            lane_cell = Text("当前: " + (" · ".join(names) or "无"), style="grey74")
         else:
-            is_slow = lane_by_id.get(row.provider or "", "fast") == "slow"
-            lane_cell = Text("慢", style="bold #F2A626") if is_slow else Text("快", style="bold #33CC73")
+            lane_id = lane_by_id[row.provider]
+            lane_cell = Text(settings.polling_lanes[lane_id]["name"], style="bold cyan")
         table.add_row(
             Text(marker + row.label, style=style),
             Text(settings_row_value(settings, row), style=style),
@@ -2111,7 +2048,7 @@ def build_settings_footer(status_msg: str | None = None) -> Table:
     for key, desc in (
         ("[↑/↓]", " 选择行  "),
         ("[-/+]", " 调整当前项  "),
-        ("[l/空格]", " 切换快/慢  "),
+        ("[l/空格]", " 切换通道  "),
         ("[r]", " 恢复默认  "),
         ("[s]", " 返回主面板"),
     ):
@@ -2409,7 +2346,6 @@ class TUIController:
         self.settings_error: str | None = None
         self.settings_providers: list[DaemonProviderMeta] = load_provider_registry(snapshot_path)
         self.settings = load_daemon_settings(registry=self.settings_providers)
-        self.settings_providers = effective_daemon_providers(self.settings_providers, self.settings)
 
     def set_status(self, msg: str | None, ttl: float | None = 3.0) -> None:
         with self.lock:
@@ -2671,7 +2607,7 @@ class TUIController:
         with self.lock:
             registry = load_provider_registry(self.snapshot_path)
             loaded = load_daemon_settings(registry=registry)
-            self.settings_providers = effective_daemon_providers(registry, loaded)
+            self.settings_providers = registry
             self.settings = loaded
             self.settings_row = 0
             self.settings_status = None
@@ -2685,9 +2621,10 @@ class TUIController:
             self.settings_status = None
         self.wake_event.set()
 
-    def _persist_settings(self, settings: DaemonSettings, hint: str) -> None:
+    def _persist_settings(self, settings: DaemonSettings, hint: str, *, reset=False) -> None:
         try:
-            save_daemon_settings(settings, registry=self.settings_providers)
+            save_daemon_settings(settings, registry=self.settings_providers, reset=reset)
+            settings = load_daemon_settings(registry=self.settings_providers)
         except (DaemonConfigError, OSError) as exc:
             with self.lock:
                 self.settings_error = str(exc)
@@ -2696,12 +2633,13 @@ class TUIController:
             return
         with self.lock:
             self.settings = settings
+            self.settings_row = min(self.settings_row, len(settings_rows(self.settings_providers, settings)) - 1)
             self.settings_error = None
             self.settings_status = hint
         self.wake_event.set()
 
     def _handle_settings_key(self, key: str) -> bool:
-        rows = settings_rows(self.settings_providers)
+        rows = settings_rows(self.settings_providers, self.settings)
         if key in {"s", "ESC", "q"}:
             self.close_settings()
             return True
@@ -2721,7 +2659,7 @@ class TUIController:
                 row = rows[self.settings_row]
                 if row.provider is None:
                     return True
-                toggle_provider_lane(settings, row.provider, registry=self.settings_providers)
+                toggle_provider_lane(settings, row.provider)
             self._persist_settings(settings, SETTINGS_SAVED_HINT)
             return True
         if key in {"-", "[", "_"}:
@@ -2740,7 +2678,7 @@ class TUIController:
         if key in {"r", "0"}:
             self._persist_settings(
                 DaemonSettings.defaults_for(self.settings_providers),
-                "已恢复默认值 · " + SETTINGS_SAVED_HINT,
+                "已恢复默认值 · " + SETTINGS_SAVED_HINT, reset=True,
             )
             return True
         return True

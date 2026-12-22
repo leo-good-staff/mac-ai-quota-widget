@@ -242,14 +242,14 @@ flowchart TB
 ### 终端仪表盘 (`ai-quota-tui`)
 - `ai-quota-tui`：启动实时交互面板（`--once` 输出单帧退出、`--compact` 紧凑视图）
 - `r`：重载本地快照 &nbsp;|&nbsp; `R`：触发全渠道并发探测 &nbsp;|&nbsp; `p`：暂停/恢复自动刷新
-- `s`：打开 / 关闭「采集设置」面板（`↑`/`↓` 或 `j`/`k` 选行，`-`/`+` 或 `[`/`]` 调整，`l`/`空格` 切换快/慢通道，`r`/`0` 恢复默认，`s`/`Esc` 返回）
+- `s`：打开 / 关闭「采集设置」面板（`↑`/`↓` 或 `j`/`k` 选行，`-`/`+` 或 `[`/`]` 调整，`l`/`空格` 循环切换服务商的采集通道，`r`/`0` 恢复默认，`s`/`Esc` 返回）
 - `v`：切换完整/紧凑模式 &nbsp;|&nbsp; `Tab` / `[` / `]`：切换底部扩展面板或角色池（仅可选插件运行时生效） &nbsp;|&nbsp; `q` / `Esc`：退出
 
 </details>
 
 ## 采集热配置（`~/.config/ai-quota-hud/daemon-config.json`）
 
-采集周期、渠道快/慢通道归属（`provider_lanes`）与渠道超时集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**修改采集参数无需重启 LaunchAgent**。
+采集通道及间隔（`polling_lanes`）、服务商的通道分配（`provider_lanes`）、超时与重试集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**修改采集参数无需重启 LaunchAgent**。
 
 ```bash
 ai-quota-daemon config get                                   # 合并后的有效配置 + 文件路径
@@ -260,8 +260,10 @@ ai-quota-daemon config reset                                 # 恢复默认
 ```
 
 - 默认值：快通道 300s、慢通道 600s；默认 Antigravity 归属慢通道（超时 45s、重试 1 次），其余渠道归属快通道（超时 15s、百炼 30s、不重试），新增插件自动按其元数据接入并随 `provider_registry` 同步展示。
-- 取值范围：快通道 60–3600s、慢通道 60–7200s、渠道超时 5–180s、超时重试 0–3 次、通道 `fast` / `slow`；渠道支持 `agy` / `bailian` / `codebuddy` / `kimi-code` 等别名及合法自定义插件 ID。
-- 三端共用同一把 `daemon-config.json.lock` 文件锁：HUD「采集设置」页（工具箱内置工具行或右键菜单，支持胶囊一键切快/慢）、TUI `s` 面板、CLI 子命令。未知字段会被保留，损坏的 JSON 不会被覆盖。
+- 取值范围：所有通道间隔 60–7200 秒，服务商超时 5–180 秒，重试 0–3 次。服务商支持 `agy` / `bailian` / `codebuddy` / `kimi-code` 等别名及合法自定义插件 ID。
+- 在浮窗「采集设置」中新增、改名或删除通道，调整间隔，从每个服务商的下拉菜单选择通道，然后点「保存采集设置」。同一服务商的多个渠道共用一个采集计划。
+- 在终端按 `s` 调整间隔或分配通道。命令行先用 `ai-quota-daemon config get` 查看通道 ID，再用 `ai-quota-daemon config set --lane PROVIDER=LANE_ID` 分配已有通道。恢复默认会重置为快、慢两条通道。
+- 三端共用 `daemon-config.json.lock` 文件锁。未知字段会被保留，损坏的 JSON 不会被覆盖。
 
 ## 隐私与安全原则
 

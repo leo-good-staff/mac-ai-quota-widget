@@ -124,7 +124,9 @@ struct PeriodColorsTests {
         model.reload(registry: [provider])
         precondition(model.loadError != nil && Store.declaredPeriods(in: model.providers).count == 128)
         let colors = Store(fileURL: dir.appendingPathComponent("ui.json"))
-        let view = DaemonSettingsView(model: model, periodColors: colors, onBack: {}, onLayoutChange: {})
+        let folder = dir.appendingPathComponent("ChannelIcons")
+        let icons = ChannelIconStore(directory: folder)
+        let view = DaemonSettingsView(model: model, icons: icons, periodColors: colors, onBack: {}, onLayoutChange: {})
             .padding(.horizontal, 12).padding(.vertical, 10).frame(width: 356)
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.accessibilityEnabled, true)
@@ -237,6 +239,84 @@ struct PeriodColorsTests {
                     URL(fileURLWithPath: path + "palette-" + name + ".png"))
             }
         }
+        func capture(_ tag: String) async throws {
+            for (mode, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+                panel.appearance = NSAppearance(named: mode)
+                try await Task.sleep(for: .milliseconds(120))
+                panel.setContentSize(host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                precondition(host.fittingSize.width == 356 && host.fittingSize.height <= 640)
+                if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"] {
+                    let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                    host.cacheDisplay(in: host.bounds, to: image)
+                    try image.representation(using: .png, properties: [:])!.write(to:
+                        URL(fileURLWithPath: path + tag + "-" + name + ".png"))
+                }
+            }
+        }
+        func visibleLabels() -> [String] {
+            let nodes = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }
+            return nodes.compactMap { $0.accessibilityLabel?() }
+                + nodes.compactMap { $0.accessibilityValue?() as String? }
+        }
+        func subset(_ count: Int) -> Meta {
+            Meta(id: "fixture", displayName: "样例", channelIDs: channels.prefix(count).map(\.id),
+                 defaultLane: "fast", defaultTimeout: 10, defaultRetries: 0, detected: true,
+                 channels: Array(channels.prefix(count)))
+        }
+        model.reload(registry: [subset(2)])
+        try colors.setChannelColor(jade, channelID: "c0", periodID: "obsolete")
+        try colors.setChannelColor(plum, channelID: "c1", periodID: "p8")
+        try await capture("overflow")
+        precondition(visibleLabels().contains("可滚动"))
+        precondition(PeriodColorSettings.summary(model.providers, colors) == "已改 1/2")
+        model.reload(registry: [subset(1)])
+        try await capture("fits")
+        precondition(!visibleLabels().contains("可滚动"))
+        precondition(PeriodColorSettings.summary(model.providers, colors) == "已改 0/1")
+        try await press("按渠道单独覆盖")
+        model.reload(registry: [subset(2)] + Meta.builtInDefaults)
+        try await capture("plugin-settings")
+        precondition(visibleLabels().contains("选择 c0 图标") && visibleLabels().contains("选择 c1 图标"))
+        model.addLane()
+        try await capture("plugin-edit")
+        model.reload(registry: Meta.builtInDefaults)
+        let sample = dir.appendingPathComponent("sample.png")
+        let rect = NSRect(x: 0, y: 0, width: 16, height: 16)
+        let image = host.bitmapImageRepForCachingDisplay(in: rect)!
+        host.cacheDisplay(in: rect, to: image)
+        try image.representation(using: .png, properties: [:])!.write(to: sample)
+        try icons.replace("offline", with: sample)
+        func iconFiles() throws -> [URL:Data] {
+            let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            return try Dictionary(uniqueKeysWithValues: files.map { ($0, try Data(contentsOf: $0)) })
+        }
+        let originalIcons = try iconFiles()
+        let originalColors = try Data(contentsOf: dir.appendingPathComponent("ui.json"))
+        model.addLane()
+        model.renameText = "每小时"
+        precondition(model.commitRename())
+        let target = model.pollingLanes[2].id
+        model.setMinutes(target, 60)
+        model.setLane("kimi", to: target)
+        model.requestDeletion("slow")
+        model.destination = target
+        try await capture("reassign")
+        precondition(visibleLabels().contains("确认删除"))
+        try await press("确认删除")
+        precondition(model.lane(for: "antigravity") == target)
+        for _ in 3...16 { model.addLane() }
+        try await capture("scroll")
+        func fields(_ view: NSView) -> [NSTextField] {
+            if let field = view as? NSTextField, field.isEditable { return [field] }
+            return view.subviews.flatMap(fields)
+        }
+        precondition(fields(host).contains { $0.stringValue == "通道 16" && !$0.visibleRect.isEmpty })
         precondition(!FileManager.default.fileExists(atPath: daemon.path))
+        precondition(model.save())
+        let after = try Data(contentsOf: dir.appendingPathComponent("ui.json"))
+        let savedIcons = try iconFiles()
+        precondition(originalColors == after && savedIcons == originalIcons)
+        print("Settings: 2x8 overflow, 1x8 fit, reassignment, lane 16 visible, colors and icons unchanged")
     }
 }

@@ -47,8 +47,8 @@ struct DaemonConfigTests {
 
         // 1. Default constants match the Python daemon
         let defaults = DaemonSettings.defaults
-        check(defaults.fastIntervalSec == 300, "default fast interval")
-        check(defaults.slowIntervalSec == 600, "default slow interval")
+        check(defaults.pollingLanes[0].intervalSec == 300, "default fast interval")
+        check(defaults.pollingLanes[1].intervalSec == 600, "default slow interval")
         check(defaults.timeouts["codex"] == 15, "default codex timeout")
         check(defaults.timeouts["antigravity"] == 45, "default antigravity timeout")
         check(defaults.timeouts["alibabatokenplan"] == 30, "default bailian timeout")
@@ -72,8 +72,8 @@ struct DaemonConfigTests {
 
         // 3. Save writes a private file plus the shared lock
         var custom = defaults
-        custom.fastIntervalSec = 240
-        custom.slowIntervalSec = 900
+        custom.pollingLanes[0].intervalSec = 240
+        custom.pollingLanes[1].intervalSec = 900
         custom.timeouts["antigravity"] = 50
         custom.retries["kimi"] = 2
         custom.providerLanes["alibabatokenplan"] = "slow"
@@ -101,10 +101,10 @@ struct DaemonConfigTests {
             check(threw, "rejects \(name)")
             check(!FileManager.default.fileExists(atPath: target.fileURL.path), "no file written for \(name)")
         }
-        rejects({ $0.fastIntervalSec = 59 }, "fast too small")
-        rejects({ $0.fastIntervalSec = 3601 }, "fast too large")
-        rejects({ $0.slowIntervalSec = 59 }, "slow too small")
-        rejects({ $0.slowIntervalSec = 7201 }, "slow too large")
+        rejects({ $0.pollingLanes[0].intervalSec = 59 }, "fast too small")
+        rejects({ $0.pollingLanes[0].intervalSec = 7201 }, "fast too large")
+        rejects({ $0.pollingLanes[1].intervalSec = 59 }, "slow too small")
+        rejects({ $0.pollingLanes[1].intervalSec = 7201 }, "slow too large")
         rejects({ $0.timeouts["codex"] = 4 }, "timeout too small")
         rejects({ $0.timeouts["codex"] = 181 }, "timeout too large")
         rejects({ $0.retries["codex"] = -1 }, "retry negative")
@@ -112,8 +112,8 @@ struct DaemonConfigTests {
         rejects({ $0.providerLanes["codex"] = "turbo" }, "invalid lane")
 
         var edge = defaults
-        edge.fastIntervalSec = 60
-        edge.slowIntervalSec = 7200
+        edge.pollingLanes[0].intervalSec = 60
+        edge.pollingLanes[1].intervalSec = 7200
         edge.timeouts["codex"] = 5
         edge.timeouts["kimi"] = 180
         edge.retries["codex"] = 3
@@ -128,8 +128,8 @@ struct DaemonConfigTests {
          "provider_lanes":{"codex":"invalid","agy":"fast","bailian":"slow"}}
         """, to: wild)
         let wildSettings = try? wild.load()
-        check(wildSettings?.fastIntervalSec == 300, "out-of-range fast falls back")
-        check(wildSettings?.slowIntervalSec == 600, "non-numeric slow falls back")
+        check(wildSettings?.pollingLanes[0].intervalSec == 300, "out-of-range fast falls back")
+        check(wildSettings?.pollingLanes[1].intervalSec == 600, "non-numeric slow falls back")
         check(wildSettings?.timeouts["codex"] == 15, "out-of-range timeout falls back")
         check(wildSettings?.timeouts["antigravity"] == 60, "alias timeout honoured")
         check(wildSettings?.retries["codex"] == 0, "out-of-range retry falls back")
@@ -149,7 +149,7 @@ struct DaemonConfigTests {
         var updated = try? unknown.load()
         check(updated?.timeouts["future-provider"] == 12, "future plugin timeout loaded")
         check(updated?.providerLanes["future-provider"] == "slow", "future plugin lane loaded")
-        updated?.fastIntervalSec = 180
+        updated?.pollingLanes[0].intervalSec = 180
         _ = try? unknown.save(updated ?? defaults)
         var unknownDoc = document(unknown)
         check(unknownDoc["future_flag"] != nil, "unknown top-level key preserved")
@@ -194,6 +194,71 @@ struct DaemonConfigTests {
         do { _ = try empty.load() } catch { emptyThrew = true }
         check(emptyThrew, "empty file treated as corrupt")
 
+        let race = store("race")
+        let deleting = DaemonSettingsModel(store: race, snapshotURL: nil)
+        deleting.reload()
+        deleting.addLane()
+        check(deleting.save(), "third lane saved")
+        let third = deleting.pollingLanes[2].id
+        deleting.deleteLane("fast", reassignTo: "slow")
+        let other = DaemonSettingsModel(store: race, snapshotURL: nil)
+        other.reload()
+        other.setLane("codex", to: third)
+        other.setLane("antigravity", to: "fast")
+        check(other.save() && deleting.save(), "merge concurrent assignments")
+        check(deleting.lane(for: "codex") == third && deleting.lane(for: "antigravity") == "slow",
+              "reassign only members still in deleted lane")
+
+        let lanes = store("lanes")
+        write("""
+        {"polling_lanes":[{"id":"a","name":"甲","interval_sec":61.5},
+          {"id":"b","name":"乙","interval_sec":7200},{"id":"c","name":"丙","interval_sec":119.5,"next":42}],
+          "provider_lanes":{"offline":"a","codex":"b","agy":"b","antigravity":"a"},
+          "provider_timeouts":{"antigravity":78,"agy":22,"offline":77}}
+        """, to: lanes)
+        let editor = DaemonSettingsModel(store: lanes, snapshotURL: nil)
+        editor.reload()
+        check(editor.lane(for: "antigravity") == "a" && editor.timeouts["antigravity"] == 78,
+              "valid canonical provider wins")
+        check(editor.lane(for: "kimi") == "a", "first lane when both defaults deleted")
+        let concurrent = DaemonSettingsModel(store: lanes, snapshotURL: nil)
+        concurrent.reload()
+        editor.deleteLane("a", reassignTo: "b")
+        editor.deleteLane("b", reassignTo: "c")
+        editor.deleteLane("c", reassignTo: nil)
+        check(editor.save(), "chain deletes leave last lane")
+        let merged = document(lanes)
+        check((merged["provider_lanes"] as? [String:String])?["offline"] == "c", "offline chain")
+        check((merged["provider_lanes"] as? [String:String])?["agy"] == nil, "alias removed")
+        check(merged["fast_interval_sec"] == nil && merged["slow_interval_sec"] == nil, "no stale mirrors")
+        let rows = merged["polling_lanes"] as? [[String:Any]]
+        check(rows?.count == 1 && number(rows?.first?["next"]) == 42 &&
+              number(rows?.first?["interval_sec"]) == 119.5, "surviving row lossless")
+        concurrent.setLane("codex", to: "a")
+        let original = try? Data(contentsOf: lanes.fileURL)
+        check(!concurrent.save() && concurrent.lane(for: "codex") == "a", "deleted target conflict")
+        check(original == (try? Data(contentsOf: lanes.fileURL)), "conflict does not write")
+        concurrent.reload()
+        concurrent.stepTimeout("codex", by: 5)
+        check(concurrent.save(), "timeout edit")
+        editor.beginRename("c")
+        editor.renameText = "  "
+        check(!editor.save() && editor.renameText == "  ", "invalid pending edit retained")
+        editor.renameText = " 自定义 "
+        check(editor.save() && editor.timeouts["codex"] == 20, "merge latest timeout")
+        for _ in 1...19 { editor.addLane() }
+        check(editor.save() && (try? lanes.load())?.pollingLanes.count == 20, "20 lanes round trip")
+        check(editor.pollingLanes.first?.name == "自定义", "pending rename trimmed")
+        concurrent.setMinutes("c", 8)
+        check(!concurrent.save(), "lane collection conflict")
+        editor.restoreDefaults()
+        editor.setMinutes("fast", 120)
+        check(editor.save(), "explicit reset then edit")
+        let resetDoc = document(lanes)
+        check(number(resetDoc["fast_interval_sec"]) == 7200 &&
+              (resetDoc["provider_lanes"] as? [String:String])?["offline"] == "fast" &&
+              number((resetDoc["provider_timeouts"] as? [String:Any])?["offline"]) == 77, "reset fallback")
+
         // 8. Parse provider_registry with a 7th dynamic plugin (cursor) & legacy fallback
         let snapWithCursor: [String: Any] = [
             "schema_version": 2,
@@ -228,7 +293,7 @@ struct DaemonConfigTests {
         ])
         check(legacySnap.providerRegistry.isEmpty, "legacy snapshot yields empty registry")
 
-        // 9. Model: dynamic registry, minute stepping, lane toggle, slow-lane summary & 356pt view layout
+        // 9. Model: dynamic registry, minute stepping, lane assignment, counts & 356pt view layout
         let modelDir = root.appendingPathComponent("model")
         try? FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         let modelSnapURL = modelDir.appendingPathComponent("quota-snapshot.json")
@@ -242,36 +307,28 @@ struct DaemonConfigTests {
         check(model.providers.map(\.id) == ["codex", "antigravity", "cursor"], "model uses snapshot provider_registry")
         check(model.timeouts["cursor"] == 22, "model adopts dynamic cursor default timeout")
         check(model.retries["cursor"] == 2, "model adopts dynamic cursor default retries")
-        check(model.slowLaneSummaryText == "当前：Antigravity", "slow lane subtitle starts with Antigravity")
-
-        model.toggleLane("cursor")
-        check(model.lane(for: "cursor") == "slow", "cursor toggled to slow")
-        check(model.slowLaneSummaryText == "当前：Antigravity · Cursor", "slow lane subtitle includes Cursor")
-        model.toggleLane("antigravity")
-        model.toggleLane("cursor")
-        check(model.slowLaneSummaryText == "当前：无", "all fast shows 当前：无")
-        model.toggleLane("antigravity")
-        model.toggleLane("cursor")
-
-        model.stepFastMinutes(by: -10)
-        check(model.fastMinutes == 1, "fast minutes clamp at 1")
-        model.stepFastMinutes(by: 500)
-        check(model.fastMinutes == 60, "fast minutes clamp at 60")
-        model.stepSlowMinutes(by: 500)
-        check(model.slowMinutes == 120, "slow minutes clamp at 120")
+        check(model.count("slow") == 1, "one slow provider")
+        model.setLane("cursor", to: "slow")
+        check(model.lane(for: "cursor") == "slow" && model.count("slow") == 2, "cursor assigned")
+        model.setMinutes("fast", -10)
+        check(model.pollingLanes[0].minutes == 1, "fast minutes clamp at 1")
+        model.setMinutes("fast", 500)
+        check(model.pollingLanes[0].minutes == 120, "fast minutes clamp at 120")
+        model.setMinutes("slow", 500)
+        check(model.pollingLanes[1].minutes == 120, "slow minutes clamp at 120")
         model.stepTimeout("antigravity", by: -500)
         check(model.timeouts["antigravity"] == 5, "timeout clamps at 5s")
         model.stepTimeout("antigravity", by: 500)
         check(model.timeouts["antigravity"] == 180, "timeout clamps at 180s")
         model.stepRetries("cursor", by: 5)
         check(model.retries["cursor"] == 3, "retries clamp at 3")
-        model.setFastMinutes(4)
-        model.setSlowMinutes(20)
+        model.setMinutes("fast", 4)
+        model.setMinutes("slow", 20)
         check(model.save(), "model save succeeds")
         check(model.message == DaemonSettingsModel.savedHint, "save hint shown")
         let modelSettings = try? modelStore.load(registry: model.providers)
-        check(modelSettings?.fastIntervalSec == 240, "model saved fast interval")
-        check(modelSettings?.slowIntervalSec == 1200, "model saved slow interval")
+        check(modelSettings?.pollingLanes[0].intervalSec == 240, "model saved fast interval")
+        check(modelSettings?.pollingLanes[1].intervalSec == 1200, "model saved slow interval")
         check(modelSettings?.retries["cursor"] == 3, "model saved cursor retries")
         check(modelSettings?.providerLanes["cursor"] == "slow", "model saved cursor lane")
 
@@ -286,7 +343,7 @@ struct DaemonConfigTests {
         check(host.fittingSize.height > 200, "DaemonSettingsView renders non-zero height")
 
         model.restoreDefaults()
-        check(model.fastMinutes == 5 && model.slowMinutes == 10, "restore defaults resets form")
+        check(model.pollingLanes == DaemonSettings.initialLanes, "restore defaults resets form")
         check(model.retries["cursor"] == 2, "restore defaults restores cursor default retries")
         check(model.lane(for: "cursor") == "fast", "restore defaults restores cursor default lane")
         check((try? modelStore.load(registry: model.providers))?.providerLanes["cursor"] == "slow",

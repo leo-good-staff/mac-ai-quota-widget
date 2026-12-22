@@ -231,13 +231,13 @@ A plugin can define multiple channels, each with its own name, ordered windows a
 <summary>Menu Bar HUD & Terminal TUI Controls</summary>
 
 - **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA / Collection Settings, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
-- **Terminal dashboard (`ai-quota-tui`)** — `--once` for one frame · `--compact` for compact mode · `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Collection Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` toggle fast/slow lane, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
+- **Terminal dashboard (`ai-quota-tui`)** — `--once` for one frame · `--compact` for compact mode · `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Collection Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` cycle through the provider’s polling lanes, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
 
 </details>
 
 ## Hot Collection Config (`~/.config/ai-quota-hud/daemon-config.json`)
 
-Poll intervals, per-provider fast/slow lane assignments (`provider_lanes`), and per-provider timeouts live in one hot-reloadable file. The daemon exports `provider_registry` in each snapshot so HUD and TUI sync dynamically with registered plugins, and re-reads the config between polls. **Changing polling settings requires no LaunchAgent restart.**
+Polling lanes and intervals (`polling_lanes`), provider assignments (`provider_lanes`), timeouts and retries live in one hot-reloadable file. The daemon exports `provider_registry` in each snapshot so HUD and TUI sync dynamically with registered plugins, and re-reads the config between polls. **Changing polling settings requires no LaunchAgent restart.**
 
 ```bash
 ai-quota-daemon config get                                   # merged effective config + file path
@@ -248,8 +248,10 @@ ai-quota-daemon config reset                                 # back to defaults
 ```
 
 - Defaults: fast lane 300s, slow lane 600s; Antigravity defaults to the slow lane (45s timeout, 1 retry), other providers default to the fast lane (15s timeout, Bailian 30s, 0 retries), and new plugins auto-register from `provider_registry`.
-- Ranges: fast 60–3600s, slow 60–7200s, timeout 5–180s, retries 0–3, lane `fast` / `slow`; providers accept aliases (`agy` / `bailian` / `codebuddy` / `kimi-code`) plus any valid plugin ID.
-- The HUD Collection Settings page (toolbox built-in row or context menu, with one-click fast/slow lane pill), the TUI `s` panel, and the CLI subcommand all share one `daemon-config.json.lock` flock. Unknown keys are preserved and a corrupt JSON file is never overwritten.
+- Ranges: 60–7200s for every lane, 5–180s for timeouts and 0–3 retries. Providers accept aliases (`agy` / `bailian` / `codebuddy` / `kimi-code`) plus any valid plugin ID.
+- In the HUD’s Collection Settings, add, rename or delete lanes, adjust intervals, choose a lane from each provider’s dropdown and save. All channels from the same provider share one polling schedule.
+- Press `s` in the TUI to adjust intervals or assign lanes. On the command line, run `ai-quota-daemon config get` to find lane IDs, then `ai-quota-daemon config set --lane PROVIDER=LANE_ID` to assign an existing lane. Restoring defaults resets the list to fast and slow.
+- All three interfaces share the `daemon-config.json.lock` file lock. Unknown keys are preserved and a corrupt JSON file is never overwritten.
 
 ## Privacy & Security
 

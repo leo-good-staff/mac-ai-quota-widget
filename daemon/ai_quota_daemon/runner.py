@@ -24,9 +24,8 @@ from .config import (
 from .credentials import resolve_home, sanitize_error_text
 from .providers import builtin_plugins
 from .scheduler import (
-    compute_next_interval,
+    LaneState,
     is_auto_refresh_enabled,
-    is_screen_locked,
     should_run_scheduled_poll,
 )
 from .schema import VALID_ERROR_CODES, VALID_STATUSES, SnapshotV2, to_utc_iso, utc_iso
@@ -62,18 +61,25 @@ def default_plugins() -> tuple[ProviderPlugin, ...]:
     return builtin_plugins()
 
 
-def _split_lanes(
-    active_plugins: Sequence[ProviderPlugin],
-    cfg: DaemonConfig,
-) -> tuple[list[ProviderPlugin], list[ProviderPlugin]]:
-    fast: list[ProviderPlugin] = []
-    slow: list[ProviderPlugin] = []
-    for plugin in active_plugins:
-        if cfg.lane_for(plugin.provider_id, default_slow=plugin.slow) == "slow":
-            slow.append(plugin)
+def _reconcile_lanes(config, assignments, states, last_poll, rng):
+    members = {}
+    for pid, lane_id in assignments.items():
+        members.setdefault(lane_id, []).append(pid)
+    active = {}
+    for lane in config.polling_lanes:
+        if lane.id not in members:
+            continue
+        state = states.get(lane.id)
+        if state is None:
+            state = LaneState(lane.interval_sec)
+            if all(pid in last_poll for pid in members[lane.id]):
+                state.schedule(min(last_poll[p] for p in members[lane.id]), rng)
         else:
-            fast.append(plugin)
-    return fast, slow
+            state.interval_sec = lane.interval_sec
+            if any(pid not in last_poll for pid in members[lane.id]):
+                state.last_at = None
+        active[lane.id] = state
+    return active
 
 
 def filter_plugins(
@@ -187,10 +193,11 @@ def run_refresh(
     lock_timeout: float = 0.0,
     lock_checker: Callable[[], bool] | None = None,
     config: DaemonConfig | None = None,
+    scheduled: bool = False,
     retry_delay_sec: float = DEFAULT_RETRY_DELAY_SEC,
     sleep_fn: Callable[[float], None] = time.sleep,
     stats_out: dict[str, str] | None = None,
-) -> SnapshotV2:
+) -> SnapshotV2 | None:
     """Run a single concurrent refresh across all detected selected providers.
 
     Timeouts and timeout-retries come from daemon-config.json, re-read on every
@@ -200,13 +207,13 @@ def run_refresh(
     all_registered = list(registry_plugins or plugins or default_plugins())
     selected = filter_plugins(plugins or all_registered, provider_filter)
     target_stream = (out_stream or sys.stdout) if stream else None
-    active_config = (
-        config if config is not None else load_daemon_config(home, plugins=all_registered)
-    )
-
     with acquire_refresh_lock(home, timeout=lock_timeout):
-        auto_enabled = is_auto_refresh_enabled(home)
-        screen_locked = bool(lock_checker()) if lock_checker is not None else is_screen_locked()
+        allowed, reason, screen_locked = should_run_scheduled_poll(home, lock_checker=lock_checker)
+        auto_enabled = reason != "auto_refresh_disabled"
+        if scheduled and not allowed:
+            _update_auto_refresh_metadata(home, enabled=auto_enabled, screen_locked=screen_locked)
+            return None
+        active_config = config or load_daemon_config(home, plugins=all_registered)
 
         detected_map: dict[str, bool] = {}
         detected_plugins: list[ProviderPlugin] = []
@@ -396,14 +403,14 @@ def run_daemon(
     stop_event: threading.Event | None = None,
     once: bool = False,
 ) -> int:
-    """Run the periodic fast/slow polling loop with hot-reloadable intervals.
+    """Run the periodic multi-lane polling loop with hot-reloadable intervals.
 
     Intervals, per-provider timeouts and timeout retries come from
     daemon-config.json and are re-read while the loop waits, so a config change
     takes effect without restarting the LaunchAgent.
     """
     stopper = stop_event or threading.Event()
-    active_plugins = list(plugins or default_plugins())
+    active_plugins = list({p.provider_id: p for p in (plugins or default_plugins())}.values())
 
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:
@@ -413,62 +420,22 @@ def run_daemon(
         signal.signal(signal.SIGINT, _handle_signal)
 
     append_daemon_log("daemon started", home)
-    next_fast_due = 0.0
-    next_slow_due = 0.0
-    last_fast_at: float | None = None
-    last_slow_at: float | None = None
-    last_skip_reason: str | None = None
-    config = load_daemon_config(home, plugins=active_plugins)
-    fast_plugins, slow_plugins = _split_lanes(active_plugins, config)
-    config_stamp = (config_mtime_ns(home), config.fingerprint())
+    states: dict[str, LaneState] = {}
+    last_poll: dict[str, float] = {}
+    assignments: dict[str, str] = {}
+    last_skip_reason = None
+    config_stamp = None
 
     while not stopper.is_set():
-        # Hot reload: daemon-config.json is re-read on every loop pass (at most
-        # every 5s), so interval or lane changes take effect without a restart.
-        current = load_daemon_config(home, plugins=active_plugins)
-        stamp = (config_mtime_ns(home), current.fingerprint())
+        config = load_daemon_config(home, plugins=active_plugins)
+        stamp = (config_mtime_ns(home), config.fingerprint())
         if stamp != config_stamp:
-            previous = config
-            config = current
+            assignments = {p.provider_id: config.lane_for(p.provider_id, p.slow) for p in active_plugins}
+            states = _reconcile_lanes(config, assignments, states, last_poll, rng)
+            if config_stamp is not None:
+                intervals = {k: v.interval_sec for k, v in states.items()}
+                append_daemon_log(f"hot reload: intervals={intervals} providers={assignments}", home)
             config_stamp = stamp
-            now = time.monotonic()
-            new_fast, new_slow = _split_lanes(active_plugins, current)
-            if (
-                [p.provider_id for p in new_fast] != [p.provider_id for p in fast_plugins]
-                or [p.provider_id for p in new_slow] != [p.provider_id for p in slow_plugins]
-            ):
-                fast_plugins, slow_plugins = new_fast, new_slow
-                slow_ids = ", ".join(p.provider_id for p in slow_plugins)
-                append_daemon_log(f"hot reload: provider lanes updated (slow=[{slow_ids}])", home)
-            if (
-                fast_plugins
-                and last_fast_at is not None
-                and current.fast_interval_sec != previous.fast_interval_sec
-            ):
-                next_fast_due = last_fast_at + compute_next_interval(current.fast_interval_sec, rng=rng)
-                append_daemon_log(
-                    f"hot reload: fast_interval {previous.fast_interval_sec:g}s -> "
-                    f"{current.fast_interval_sec:g}s "
-                    f"(next fast poll in {max(0.0, next_fast_due - now):.1f}s)",
-                    home,
-                )
-            if (
-                slow_plugins
-                and last_slow_at is not None
-                and current.slow_interval_sec != previous.slow_interval_sec
-            ):
-                next_slow_due = last_slow_at + compute_next_interval(current.slow_interval_sec, rng=rng)
-                append_daemon_log(
-                    f"hot reload: slow_interval {previous.slow_interval_sec:g}s -> "
-                    f"{current.slow_interval_sec:g}s "
-                    f"(next slow poll in {max(0.0, next_slow_due - now):.1f}s)",
-                    home,
-                )
-            if (current.provider_timeouts, current.provider_retries) != (
-                previous.provider_timeouts,
-                previous.provider_retries,
-            ):
-                append_daemon_log("hot reload: provider timeouts/retries updated", home)
 
         allowed, reason, locked = should_run_scheduled_poll(home, lock_checker=lock_checker)
         if not allowed:
@@ -483,57 +450,46 @@ def run_daemon(
 
         last_skip_reason = None
         now = time.monotonic()
-        due_plugins: list[ProviderPlugin] = []
-        ran_fast = False
-        ran_slow = False
-        if fast_plugins and now >= next_fast_due:
-            due_plugins.extend(fast_plugins)
-            ran_fast = True
-        if slow_plugins and now >= next_slow_due:
-            due_plugins.extend(slow_plugins)
-            ran_slow = True
-
-        if due_plugins:
+        due = {key for key, state in states.items() if now >= state.next_due}
+        if due:
+            due_plugins = [p for p in active_plugins if assignments[p.provider_id] in due]
             stats: dict[str, str] = {}
             try:
                 snap = run_refresh(
-                    home,
-                    plugins=due_plugins,
-                    registry_plugins=active_plugins,
-                    lock_timeout=2.0,
-                    lock_checker=lock_checker,
-                    config=config,
-                    stats_out=stats,
+                    home, plugins=due_plugins, registry_plugins=active_plugins,
+                    lock_timeout=2.0, lock_checker=lock_checker, config=config,
+                    stats_out=stats, scheduled=True,
                 )
-                ok_cnt = sum(1 for ch in snap.channels if ch.status == "ok")
-                timing = ", ".join(stats[key] for key in sorted(stats))
-                append_daemon_log(
-                    f"poll complete: providers={[p.provider_id for p in due_plugins]} "
-                    f"ok={ok_cnt} timing=[{timing}]",
-                    home,
-                )
-            except RefreshLockedError:
-                append_daemon_log("poll skipped: refresh-now.lock busy", home)
             except Exception as exc:
-                append_daemon_log(f"poll error: {sanitize_error_text(str(exc))}", home)
-
-            after = time.monotonic()
-            if ran_fast:
-                last_fast_at = after
-                next_fast_due = after + compute_next_interval(config.fast_interval_sec, rng=rng)
-            if ran_slow:
-                last_slow_at = after
-                next_slow_due = after + compute_next_interval(config.slow_interval_sec, rng=rng)
+                # No completed batch. Back off only these lanes, preserving the cycle.
+                after = time.monotonic()
+                for key in due:
+                    states[key].retry_at = after + 10.0
+                message = ("poll skipped: refresh-now.lock busy" if isinstance(exc, RefreshLockedError)
+                           else f"poll error: {sanitize_error_text(str(exc))}")
+                append_daemon_log(message, home)
+            else:
+                if snap is not None:
+                    after = time.monotonic()
+                    for plugin in due_plugins:
+                        last_poll[plugin.provider_id] = after
+                    for key, state in states.items():
+                        if key in due:
+                            state.schedule(after, rng)
+                    ok_cnt = sum(1 for ch in snap.channels if ch.status == "ok")
+                    timing = ", ".join(stats[key] for key in sorted(stats))
+                    append_daemon_log(
+                        f"poll complete: providers={[p.provider_id for p in due_plugins]} "
+                        f"ok={ok_cnt} timing=[{timing}]", home,
+                    )
+            if once:
+                break
+            # Immediately recheck config and deadlines crossed during synchronous I/O.
+            continue
 
         if once:
             break
-
-        next_due_candidates = []
-        if fast_plugins:
-            next_due_candidates.append(next_fast_due)
-        if slow_plugins:
-            next_due_candidates.append(next_slow_due)
-        wait_sec = max(0.5, min(next_due_candidates) - time.monotonic()) if next_due_candidates else 5.0
+        wait_sec = min((s.next_due - now for s in states.values()), default=5.0)
         stopper.wait(timeout=min(wait_sec, 5.0))
 
     append_daemon_log("daemon stopped", home)

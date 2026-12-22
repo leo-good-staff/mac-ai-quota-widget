@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 import random
+from dataclasses import dataclass
 import sys
 
 from .credentials import atomic_write_json, read_json_dict
@@ -19,9 +20,31 @@ def compute_next_interval(base_seconds: float, *, rng: random.Random | None = No
     """Compute next poll delay in seconds with ±25% uniform jitter."""
     if base_seconds <= 0:
         raise ValueError("base_seconds must be positive")
+    return float(base_seconds) * sample_jitter_factor(rng)
+
+
+def sample_jitter_factor(rng: random.Random | None = None) -> float:
     generator = rng if rng is not None else random
-    factor = generator.uniform(1.0 - JITTER_RATIO, 1.0 + JITTER_RATIO)
-    return float(base_seconds) * factor
+    return generator.uniform(1.0 - JITTER_RATIO, 1.0 + JITTER_RATIO)
+
+
+@dataclass
+class LaneState:
+    interval_sec: float
+    last_at: float | None = None
+    jitter_factor: float = 1.0
+    retry_at: float = 0.0
+
+    @property
+    def next_due(self) -> float:
+        # Changing the interval never redraws the current cycle's jitter.
+        due = 0.0 if self.last_at is None else self.last_at + self.interval_sec * self.jitter_factor
+        return max(due, self.retry_at)
+
+    def schedule(self, base: float, rng: random.Random | None):
+        self.last_at = base
+        self.jitter_factor = sample_jitter_factor(rng)
+        self.retry_at = 0.0
 
 
 def is_screen_locked() -> bool:

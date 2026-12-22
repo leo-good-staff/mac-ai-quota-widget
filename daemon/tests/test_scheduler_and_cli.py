@@ -178,3 +178,20 @@ def test_reinstall_retries_transient_bootstrap_error(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     assert cli_main(["install-launchd"]) == 0
     assert len(attempts) == 2 and attempts[0] == attempts[1]
+
+
+@pytest.mark.parametrize("screen", [True, False])
+def test_scheduled_rechecks_inside_lock_and_manual_bypasses(tmp_path, screen):
+    plugin = _DummyProvider("codex", ("codex",))
+    calls = []
+    def check():
+        calls.append(True)
+        return screen and len(calls) == 2
+    if screen:
+        run_daemon(tmp_path, plugins=[plugin], once=True, lock_checker=check)
+    else:
+        set_auto_refresh_enabled(tmp_path, False)
+        run_refresh(tmp_path, plugins=[plugin], scheduled=True, lock_checker=check)
+    assert plugin.calls == 0
+    run_refresh(tmp_path, plugins=[plugin], lock_checker=lambda: True)
+    assert plugin.calls == 1

@@ -31,22 +31,22 @@ def hud_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_defaults_and_rows() -> None:
     settings = tui.DaemonSettings()
-    assert settings.fast_interval_sec == 300.0
-    assert settings.slow_interval_sec == 600.0
+    assert settings.polling_lanes["fast"]["interval_sec"] == 300.0
+    assert settings.polling_lanes["slow"]["interval_sec"] == 600.0
     assert settings.timeouts["antigravity"] == 45.0
     assert settings.retries["antigravity"] == 1
     assert settings.retries["codex"] == 0
 
     rows = tui.settings_rows()
     assert len(rows) == 14
-    assert [r.kind for r in rows[:2]] == ["fast", "slow"]
+    assert [r.lane_id for r in rows[:2]] == ["fast", "slow"]
     assert sum(1 for r in rows if r.kind == "timeout") == 6
     assert sum(1 for r in rows if r.kind == "retry") == 6
 
 
 def test_render_shows_all_values(hud_home: Path) -> None:
     settings = tui.DaemonSettings()
-    settings.fast_interval_sec = 240.0
+    settings.polling_lanes["fast"]["interval_sec"] = 240.0
     out = render_to_str(tui.build_settings_renderable(settings, selected=0, status_msg="已保存"))
     for name in ("Codex", "Antigravity", "Kimi", "百炼", "MiniMax", "WorkBuddy"):
         assert name in out
@@ -77,12 +77,12 @@ def test_footer_lists_settings_shortcut() -> None:
 def test_step_values_and_clamping() -> None:
     settings = tui.DaemonSettings()
     rows = tui.settings_rows()
-    by_key = {(r.kind, r.provider): r for r in rows}
+    by_key = {(r.lane_id or r.kind, r.provider): r for r in rows}
 
     assert tui.step_settings_value(settings, by_key[("fast", None)], 1) is True
-    assert settings.fast_interval_sec == 360.0
+    assert settings.polling_lanes["fast"]["interval_sec"] == 360.0
     assert tui.step_settings_value(settings, by_key[("slow", None)], -1) is True
-    assert settings.slow_interval_sec == 540.0
+    assert settings.polling_lanes["slow"]["interval_sec"] == 540.0
     assert tui.step_settings_value(settings, by_key[("timeout", "antigravity")], 1) is True
     assert settings.timeouts["antigravity"] == 50.0
     assert tui.step_settings_value(settings, by_key[("retry", "antigravity")], -1) is True
@@ -90,10 +90,10 @@ def test_step_values_and_clamping() -> None:
 
     for _ in range(100):
         tui.step_settings_value(settings, by_key[("fast", None)], -1)
-    assert settings.fast_interval_sec == 60.0
+    assert settings.polling_lanes["fast"]["interval_sec"] == 60.0
     for _ in range(200):
         tui.step_settings_value(settings, by_key[("slow", None)], 1)
-    assert settings.slow_interval_sec == 7200.0
+    assert settings.polling_lanes["slow"]["interval_sec"] == 7200.0
     for _ in range(100):
         tui.step_settings_value(settings, by_key[("timeout", "codex")], 1)
     assert settings.timeouts["codex"] == 180.0
@@ -127,7 +127,7 @@ def test_save_is_atomic_private_and_preserves_unknown_keys(hud_home: Path) -> No
     assert settings.timeouts["codex"] == 20.0
     assert settings.retries["codex"] == 2
 
-    settings.fast_interval_sec = 240.0
+    settings.polling_lanes["fast"]["interval_sec"] = 240.0
     tui.save_daemon_settings(settings)
 
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -172,8 +172,8 @@ def test_load_tolerates_out_of_range_values(hud_home: Path) -> None:
         encoding="utf-8",
     )
     settings = tui.load_daemon_settings()
-    assert settings.fast_interval_sec == 300.0
-    assert settings.slow_interval_sec == 600.0
+    assert settings.polling_lanes["fast"]["interval_sec"] == 300.0
+    assert settings.polling_lanes["slow"]["interval_sec"] == 600.0
     assert settings.timeouts["codex"] == 15.0
     assert settings.timeouts["antigravity"] == 60.0
     assert settings.retries["codex"] == 0
@@ -182,7 +182,7 @@ def test_load_tolerates_out_of_range_values(hud_home: Path) -> None:
 
 def test_save_rejects_out_of_range_values(hud_home: Path) -> None:
     settings = tui.DaemonSettings()
-    settings.fast_interval_sec = 10.0
+    settings.polling_lanes["fast"]["interval_sec"] = 10.0
     with pytest.raises(tui.DaemonConfigError):
         tui.save_daemon_settings(settings)
     settings = tui.DaemonSettings()
@@ -217,10 +217,10 @@ def test_controller_settings_flow(hud_home: Path, tmp_path: Path) -> None:
 
     # fast interval row: +1 minute, saved immediately
     assert ctrl.handle_key("+") is True
-    assert ctrl.settings.fast_interval_sec == 360.0
+    assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 360.0
     assert ctrl.settings_status == tui.SETTINGS_SAVED_HINT
     assert ctrl.handle_key("-") is True
-    assert ctrl.settings.fast_interval_sec == 300.0
+    assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 300.0
 
     # move to the antigravity timeout row and step by 5 seconds
     rows = tui.settings_rows()
@@ -240,9 +240,9 @@ def test_controller_settings_flow(hud_home: Path, tmp_path: Path) -> None:
     # restore defaults with r and 0
     ctrl.settings_row = 0
     ctrl.handle_key("+")
-    assert ctrl.settings.fast_interval_sec == 360.0
+    assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 360.0
     ctrl.handle_key("r")
-    assert ctrl.settings.fast_interval_sec == 300.0
+    assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 300.0
     assert ctrl.settings.timeouts["antigravity"] == 45.0
     assert ctrl.settings.retries["antigravity"] == 1
     doc = json.loads(path.read_text(encoding="utf-8"))
@@ -267,7 +267,7 @@ def test_controller_settings_reload_and_corrupt_protection(hud_home: Path, tmp_p
 
     ctrl = tui.TUIController(tmp_path / "snap.json", "http://127.0.0.1:1", 2.0, False)
     ctrl.handle_key("s")
-    assert ctrl.settings.fast_interval_sec == 120.0
+    assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 120.0
 
     path.write_text("{broken", encoding="utf-8")
     ctrl.handle_key("+")
@@ -277,7 +277,7 @@ def test_controller_settings_reload_and_corrupt_protection(hud_home: Path, tmp_p
     ctrl.handle_key("s")  # close
     ctrl.handle_key("s")  # reopen reloads from disk and clears the error
     assert ctrl.settings_error is None
-    assert ctrl.settings.fast_interval_sec == 300.0
+    assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 300.0
 
 
 def test_dynamic_seventh_provider_and_lane_toggle(hud_home: Path, tmp_path: Path) -> None:
@@ -384,3 +384,43 @@ def test_invalid_provider_lane_rejected_and_tolerated(hud_home: Path) -> None:
     assert loaded.lanes["codex"] == "fast"
     assert loaded.lanes["alibabatokenplan"] == "slow"
     assert loaded.lanes["antigravity"] == "fast"
+
+
+def test_custom_settings_stale_merge_and_reset(hud_home, tmp_path):
+    path = tui.daemon_config_path()
+    path.parent.mkdir(parents=True)
+    rows = [dict(id=f"x{i}", name=f"计划{i}", interval_sec=65.25+i, extra=i) for i in range(20)]
+    doc = dict(polling_lanes=rows, provider_lanes={"codex":"x18", "offline":"x5", "gone":"slow"},
+               provider_timeouts={"antigravity":72, "agy":55, "offline":44})
+    path.write_text(json.dumps(doc))
+    ctrl = tui.TUIController(tmp_path / "snap", "http://127.0.0.1:1", 2, False)
+    ctrl.handle_key("s")
+    assert ctrl.settings.timeouts["antigravity"] == 72
+    ctrl.settings_row = 19
+    assert "计划19" in render_to_str(ctrl.snapshot_renderable(108))
+    ctrl.handle_key("+")
+    rows[19]["interval_sec"] = 120
+    assert json.loads(path.read_text())["polling_lanes"] == rows
+    ctrl.handle_key("DOWN")
+    ctrl.handle_key("l")
+    assert ctrl.settings.lanes["codex"] == "x19"
+    stale = tui.load_daemon_settings()
+    doc = json.loads(path.read_text())
+    assert "agy" not in doc["provider_timeouts"]
+    doc["polling_lanes"].pop()
+    doc["provider_lanes"]["codex"] = "x3"
+    path.write_text(json.dumps(doc))
+    ctrl.handle_key("+")
+    saved = json.loads(path.read_text())
+    assert saved["polling_lanes"] == rows[:-1] and saved["provider_lanes"]["codex"] == "x3"
+    assert saved["provider_timeouts"]["codex"] == 20
+    stale.lanes["kimi"] = "x19"
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(stale)
+    assert json.loads(path.read_text()) == saved
+    ctrl.handle_key("0")
+    ctrl.handle_key("+")
+    saved = json.loads(path.read_text())
+    assert [r["id"] for r in saved["polling_lanes"]] == ["fast", "slow"]
+    assert saved["provider_lanes"]["offline"] == "fast" and saved["provider_lanes"]["gone"] == "slow"
+    assert saved["provider_timeouts"]["offline"] == 44

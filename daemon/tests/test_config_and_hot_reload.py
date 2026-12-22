@@ -104,7 +104,7 @@ def test_out_of_range_values_rejected_on_write(tmp_path: Path) -> None:
     with pytest.raises(DaemonConfigError):
         update_daemon_config(tmp_path, fast_interval_sec=59.0)
     with pytest.raises(DaemonConfigError):
-        update_daemon_config(tmp_path, fast_interval_sec=3601.0)
+        update_daemon_config(tmp_path, fast_interval_sec=7201.0)
     with pytest.raises(DaemonConfigError):
         update_daemon_config(tmp_path, slow_interval_sec=7201.0)
     with pytest.raises(DaemonConfigError):
@@ -364,7 +364,7 @@ def test_shortened_interval_hot_reloads_without_restart(
     )
 
     log_text = (tmp_path / ".config" / "ai-quota-hud" / "daemon.log").read_text(encoding="utf-8")
-    assert "hot reload: fast_interval 3600s -> 60s" in log_text
+    assert "hot reload: intervals={'fast': 60.0}" in log_text
     assert plugin.calls >= 2, "shortened interval must trigger a new poll without a daemon restart"
 
 
@@ -750,7 +750,7 @@ def test_provider_lanes_hot_reload_without_restart(
     )
 
     log_text = (tmp_path / ".config" / "ai-quota-hud" / "daemon.log").read_text(encoding="utf-8")
-    assert "hot reload: provider lanes updated (slow=[codex])" in log_text
+    assert "providers={'codex': 'slow', 'antigravity': 'fast'}" in log_text
     # Pass 1 polled both; after flip, fast lane (60s) polls agy again while codex stays on slow (3600s)
     assert agy.calls >= 2
     assert codex.calls == 1
@@ -760,3 +760,119 @@ def test_provider_lanes_hot_reload_without_restart(
         (tmp_path / ".config" / "ai-quota-hud" / "quota-snapshot.json").read_text(encoding="utf-8")
     )
     assert [item["id"] for item in snap_data["provider_registry"]] == ["codex", "antigravity"]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_custom_cli_roundtrip_and_explicit_reset(tmp_path, monkeypatch, capsys, reverse):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    path = config_path()
+    rows = [dict(id=f"n{i}", name="分钟", interval_sec=61.5+i, extra=i) for i in range(20)]
+    def pair(v, other):
+        items = [("alibabatokenplan", v), ("bailian", other)]
+        return dict(reversed(items) if reverse else items)
+    path.write_text(json.dumps(dict(
+        polling_lanes=rows, future=True, slow_interval_sec=300,
+        provider_lanes=dict(pair("n9", "n0"), offline="n7", gone="slow"),
+        provider_timeouts=dict(pair(33, 10), offline=123),
+        provider_retries=pair(2, 0))))
+    assert cli_main(["config", "get", "--json"]) == 0
+    cfg = json.loads(capsys.readouterr().out)
+    assert len(cfg["polling_lanes"]) == 20 and "slow_interval_sec" not in cfg
+    assert cfg["provider_lanes"]["alibabatokenplan"] == "n9"
+    assert cfg["provider_lanes"]["antigravity"] == "n0"
+    before = path.read_bytes()
+    for args in (["--fast-interval", "90"], ["--lane", "codex=slow"]):
+        assert cli_main(["config", "set", *args]) == 2
+        assert path.read_bytes() == before
+    assert cli_main(["config", "set", "--lane", "bailian=N19"]) == 0
+    doc = json.loads(path.read_bytes())
+    assert doc["polling_lanes"] == rows and doc["future"]
+    for field, expected in (("lanes", "n19"), ("timeouts", 33), ("retries", 2)):
+        values = doc["provider_" + field]
+        assert "bailian" not in values and values["alibabatokenplan"] == expected
+    assert cli_main(["config", "reset"]) == 0
+    doc = json.loads(path.read_bytes())
+    assert [r["interval_sec"] for r in doc["polling_lanes"]] == [300, 600]
+    assert doc["provider_lanes"]["offline"] == "fast" and doc["provider_lanes"]["gone"] == "slow"
+    assert doc["provider_timeouts"]["offline"] == 123
+
+
+def test_registered_alias_and_tolerant_lanes(tmp_path):
+    orbit = _DummyProvider("orbit", ("north", "south"))
+    orbit.aliases = ("legacy",)
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    row = dict(id=" Local ", name=" 自定义 ", interval_sec=7200)
+    path.write_text(json.dumps(dict(polling_lanes=[dict(row, interval_sec=True),
+        dict(row, name="a\nb"), row, dict(row, interval_sec=60)],
+        provider_timeouts={"legacy": 77})))
+    cfg = update_daemon_config(tmp_path, plugins=[orbit], provider_retries={"legacy": 2})
+    assert cfg.timeout_for("orbit") == 77 and cfg.retries_for("orbit") == 2
+    assert cfg.lane_for("orbit") == "local"
+    assert read_config_document(tmp_path)["polling_lanes"] == [dict(row, id="local", name="自定义")]
+
+
+def test_cli_merges_concurrent_edit_at_lock(tmp_path, monkeypatch):
+    import contextlib
+    from ai_quota_daemon import config
+    path = config_path(tmp_path)
+    real = config.config_lock
+
+    @contextlib.contextmanager
+    def edited(home):
+        with real(home):
+            path.write_text('{"polling_lanes":[{"id":"x","name":"X","interval_sec":120}],"provider_retries":{"codex":3}}')
+            yield
+    monkeypatch.setattr(config, "config_lock", edited)
+    cfg = update_daemon_config(tmp_path, provider_timeouts={"codex": 88})
+    assert cfg.retries_for("codex") == 3 and cfg.lane_for("codex") == "x"
+
+
+def test_joint_due_reanchor_and_catch_up(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ai_quota_daemon.store import RefreshLockedError
+    clock = _Clock(0)
+    monkeypatch.setattr(runner_mod, "time", clock)
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    def write(intervals, assignments):
+        path.write_text(json.dumps(dict(polling_lanes=[
+            dict(id=k, name=k, interval_sec=v) for k, v in intervals.items()],
+            provider_lanes=dict(zip(("codex", "kimi", "workbuddy"), assignments)))))
+    write(dict(a=60, b=120, c=180), "bac")
+    polls = []
+    def refresh(home, *, plugins, **kwargs):
+        polls.append((clock.now, [p.provider_id for p in plugins]))
+        if clock.now == 60:
+            raise RefreshLockedError("busy")
+        if clock.now == 70:
+            clock.sleep(65)
+        elif clock.now == 135:
+            # Delete b and c. The new lane is anchored on the older member at t=0.
+            write(dict(a=60, d=170), "dad")
+        return SimpleNamespace(channels=[])
+    monkeypatch.setattr(runner_mod, "run_refresh", refresh)
+    providers = [_DummyProvider(k, (k,)) for k in ("codex", "kimi", "workbuddy")]
+    run_daemon(tmp_path, plugins=providers, stop_event=_Stopper(clock, 25),
+               rng=SimpleNamespace(uniform=lambda *_: 1), lock_checker=lambda: False)
+    assert polls == [(0, ["codex", "kimi", "workbuddy"]), (60, ["kimi"]),
+                     (70, ["kimi"]), (135, ["codex"]), (170, ["codex", "workbuddy"])]
+
+
+@pytest.mark.parametrize("interval", [360, 120])
+def test_retime_keeps_cycle_jitter(tmp_path, monkeypatch, interval):
+    from types import SimpleNamespace
+    clock = _Clock(0)
+    monkeypatch.setattr(runner_mod, "time", clock)
+    polls = []
+    def refresh(home, **kwargs):
+        polls.append(clock.now)
+        if len(polls) == 1:
+            update_daemon_config(home, fast_interval_sec=interval)
+        return SimpleNamespace(channels=[])
+    monkeypatch.setattr(runner_mod, "run_refresh", refresh)
+    factors = iter([1.2, 0.8, 1, 1, 1, 1])
+    run_daemon(tmp_path, plugins=[_DummyProvider("codex", ("codex",))],
+               stop_event=_Stopper(clock, 90), rng=SimpleNamespace(uniform=lambda *_: next(factors)),
+               lock_checker=lambda: False)
+    assert polls[:2] == [0, interval * 1.2]

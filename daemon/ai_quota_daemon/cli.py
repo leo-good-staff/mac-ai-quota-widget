@@ -213,7 +213,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 provider_lanes=lanes,
             )
             sys.stdout.write("daemon-config.json updated (daemon hot-reloads; no restart needed)\n")
-    except DaemonConfigError as exc:
+    except (DaemonConfigError, OSError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 
@@ -223,8 +223,12 @@ def _cmd_config(args: argparse.Namespace) -> int:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 0
     sys.stdout.write(f"path: {payload['path']}\n")
-    sys.stdout.write(f"fast_interval_sec: {payload['fast_interval_sec']:g}\n")
-    sys.stdout.write(f"slow_interval_sec: {payload['slow_interval_sec']:g}\n")
+    for key in ("fast_interval_sec", "slow_interval_sec"):
+        if key in payload:
+            sys.stdout.write(f"{key}: {payload[key]:g}\n")
+    sys.stdout.write("polling_lanes:\n")
+    for row in effective.polling_lanes:
+        sys.stdout.write(f"  {row.id}: {row.name} ({row.interval_sec:g}s)\n")
     sys.stdout.write("provider_timeouts:\n")
     for key, value in payload["provider_timeouts"].items():
         sys.stdout.write(f"  {key}: {value:g}\n")
@@ -300,15 +304,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg = sub.add_parser("config", help="Inspect or change hot-reloadable collection settings")
     p_cfg.add_argument("action", choices=("get", "set", "reset"))
     p_cfg.add_argument("--fast-interval", type=float, default=None,
-                       help="Fast-lane poll interval in seconds (60-3600)")
+                       help="Fast-lane poll interval in seconds (60-7200)")
     p_cfg.add_argument("--slow-interval", type=float, default=None,
                        help="Slow-lane poll interval in seconds (60-7200)")
     p_cfg.add_argument("--timeout", action="append", metavar="PROVIDER=SEC", default=None,
                        help="Per-provider timeout in seconds (5-180); repeatable")
     p_cfg.add_argument("--retry", action="append", metavar="PROVIDER=N", default=None,
                        help="Per-provider timeout retries (0-3); repeatable")
-    p_cfg.add_argument("--lane", action="append", metavar="PROVIDER=fast|slow", default=None,
-                       help="Per-provider polling lane (fast or slow); repeatable")
+    p_cfg.add_argument("--lane", action="append", metavar="PROVIDER=LANE_ID", default=None,
+                       help="Per-provider polling lane ID; repeatable")
     p_cfg.add_argument("--json", action="store_true", help="Output JSON")
     p_cfg.set_defaults(func=_cmd_config)
 

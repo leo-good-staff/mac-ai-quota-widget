@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 import fcntl
 import json
 import os
@@ -32,11 +32,9 @@ SCHEMA_VERSION = 1
 
 DEFAULT_FAST_INTERVAL_SEC = 300.0
 DEFAULT_SLOW_INTERVAL_SEC = 600.0
-FAST_INTERVAL_RANGE = (60.0, 3600.0)
-SLOW_INTERVAL_RANGE = (60.0, 7200.0)
+INTERVAL_RANGE = (60.0, 7200.0)
 TIMEOUT_RANGE = (5.0, 180.0)
 RETRY_RANGE = (0, 3)
-VALID_LANES: frozenset[str] = frozenset({"fast", "slow"})
 VALID_PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
@@ -85,22 +83,32 @@ class CorruptConfigError(DaemonConfigError):
 
 
 @dataclass(frozen=True)
+class PollingLane:
+    id: str
+    name: str
+    interval_sec: float
+
+
+DEFAULT_LANES = (
+    PollingLane("fast", "快通道", DEFAULT_FAST_INTERVAL_SEC),
+    PollingLane("slow", "慢通道", DEFAULT_SLOW_INTERVAL_SEC),
+)
+
+
+@dataclass(frozen=True)
 class DaemonConfig:
-    """Effective settings after merging the file over the built-in defaults."""
+    provider_timeouts: dict[str, float]
+    provider_retries: dict[str, int]
+    provider_lanes: dict[str, str]
+    polling_lanes: tuple[PollingLane, ...] = DEFAULT_LANES
 
-    fast_interval_sec: float = DEFAULT_FAST_INTERVAL_SEC
-    slow_interval_sec: float = DEFAULT_SLOW_INTERVAL_SEC
-    provider_timeouts: dict[str, float] | None = None
-    provider_retries: dict[str, int] | None = None
-    provider_lanes: dict[str, str] | None = None
+    @property
+    def fast_interval_sec(self) -> float | None:
+        return next((x.interval_sec for x in self.polling_lanes if x.id == "fast"), None)
 
-    def __post_init__(self) -> None:
-        if self.provider_timeouts is None:
-            object.__setattr__(self, "provider_timeouts", dict(DEFAULT_PROVIDER_TIMEOUTS))
-        if self.provider_retries is None:
-            object.__setattr__(self, "provider_retries", dict(DEFAULT_PROVIDER_RETRIES))
-        if self.provider_lanes is None:
-            object.__setattr__(self, "provider_lanes", dict(DEFAULT_PROVIDER_LANES))
+    @property
+    def slow_interval_sec(self) -> float | None:
+        return next((x.interval_sec for x in self.polling_lanes if x.id == "slow"), None)
 
     def timeout_for(self, provider_id: str, *, default_timeout: float = 15.0) -> float:
         key = _canonical_key(provider_id)
@@ -114,30 +122,27 @@ class DaemonConfig:
 
     def lane_for(self, provider_id: str, default_slow: bool = False) -> str:
         key = _canonical_key(provider_id)
-        lanes = self.provider_lanes or {}
-        lane = lanes.get(key)
-        if lane in VALID_LANES:
-            return lane
-        default_lane = DEFAULT_PROVIDER_LANES.get(key)
-        if default_lane in VALID_LANES:
-            return default_lane
-        return "slow" if default_slow else "fast"
+        ids = {x.id for x in self.polling_lanes}
+        default = DEFAULT_PROVIDER_LANES.get(key, "slow" if default_slow else "fast")
+        return next((x for x in (self.provider_lanes.get(key), default, "fast") if x in ids),
+                    self.polling_lanes[0].id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": SCHEMA_VERSION,
-            "fast_interval_sec": self.fast_interval_sec,
-            "slow_interval_sec": self.slow_interval_sec,
-            "provider_timeouts": dict(self.provider_timeouts or {}),
-            "provider_retries": dict(self.provider_retries or {}),
-            "provider_lanes": dict(self.provider_lanes or {}),
+            "polling_lanes": [asdict(x) for x in self.polling_lanes],
+            **{x.id + "_interval_sec": x.interval_sec for x in self.polling_lanes
+               if x.id in ("fast", "slow")},
+            "provider_timeouts": dict(self.provider_timeouts),
+            "provider_retries": dict(self.provider_retries),
+            "provider_lanes": dict(self.provider_lanes),
         }
 
     def fingerprint(self) -> tuple[Any, ...]:
         timeouts = tuple(sorted((self.provider_timeouts or {}).items()))
         retries = tuple(sorted((self.provider_retries or {}).items()))
         lanes = tuple(sorted((self.provider_lanes or {}).items()))
-        return (self.fast_interval_sec, self.slow_interval_sec, timeouts, retries, lanes)
+        return (self.polling_lanes, timeouts, retries, lanes)
 
 
 def _canonical_key(name: str) -> str:
@@ -172,13 +177,6 @@ def normalize_provider(name: str) -> str:
     raise DaemonConfigError(f"unknown provider: {name}")
 
 
-def _normalize_provider_or_none(name: str) -> str | None:
-    try:
-        return normalize_provider(name)
-    except DaemonConfigError:
-        return None
-
-
 def _check_float(value: Any, label: str, bounds: tuple[float, float]) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DaemonConfigError(f"{label} must be a number, got {value!r}")
@@ -207,24 +205,15 @@ def _check_int(value: Any, label: str, bounds: tuple[int, int]) -> int:
 
 
 def _check_lane(value: Any, label: str) -> str:
-    if not isinstance(value, str):
-        raise DaemonConfigError(f"{label} must be 'fast' or 'slow', got {value!r}")
-    lane = value.strip().casefold()
-    if lane not in VALID_LANES:
-        raise DaemonConfigError(f"{label} must be 'fast' or 'slow', got {value!r}")
+    lane = value.strip().casefold() if isinstance(value, str) else ""
+    if not VALID_PROVIDER_ID_RE.fullmatch(lane):
+        raise DaemonConfigError(f"{label}: invalid lane id")
     return lane
 
 
 def _tolerant_float(value: Any, bounds: tuple[float, float], fallback: float) -> float:
     try:
         return _check_float(value, "value", bounds)
-    except DaemonConfigError:
-        return fallback
-
-
-def _tolerant_int(value: Any, bounds: tuple[int, int], fallback: int) -> int:
-    try:
-        return _check_int(value, "value", bounds)
     except DaemonConfigError:
         return fallback
 
@@ -263,8 +252,8 @@ def read_config_document(home: Path | None = None) -> dict[str, Any]:
         if not path.is_file():
             return {}
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise CorruptConfigError(f"cannot read {path}: {exc.strerror or exc}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise CorruptConfigError(f"cannot read {path}: {exc}") from exc
     if not raw.strip():
         raise CorruptConfigError(f"{path} is empty")
     try:
@@ -276,67 +265,76 @@ def read_config_document(home: Path | None = None) -> dict[str, Any]:
     return data
 
 
+def _lane_rows(doc):
+    rows = doc.get("polling_lanes")
+    result = {}
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            continue
+        name = row["name"].strip()
+        if not 1 <= len(name) <= 24 or not name.isprintable():
+            continue
+        try:
+            key = _check_lane(row.get("id"), "id")
+            interval = _check_float(row.get("interval_sec"), "interval_sec", INTERVAL_RANGE)
+        except DaemonConfigError:
+            continue
+        result.setdefault(key, dict(row, id=key, name=name, interval_sec=interval))
+    return result
+
+
+def _read_lanes(doc):
+    rows = _lane_rows(doc)
+    if rows:
+        return tuple(PollingLane(k, v["name"], v["interval_sec"]) for k, v in rows.items())
+    return tuple(replace(x, interval_sec=_tolerant_float(
+        doc.get(x.id + "_interval_sec"), INTERVAL_RANGE, x.interval_sec)) for x in DEFAULT_LANES)
+
+
+def _validated(field, value, ids):
+    if field == "provider_timeouts":
+        return _check_float(value, field, TIMEOUT_RANGE)
+    if field == "provider_retries":
+        return _check_int(value, field, RETRY_RANGE)
+    lane = _check_lane(value, field)
+    if lane not in ids:
+        raise DaemonConfigError(f"unknown polling lane: {lane}")
+    return lane
+
+
+def _effective(doc, plugins, aliases):
+    rows = _read_lanes(doc)
+    ids = {x.id for x in rows}
+    timeouts, retries, lanes = defaults_for_plugins(plugins)
+    for pid, lane in lanes.items():
+        if lane not in ids:
+            lanes[pid] = "fast" if "fast" in ids else rows[0].id
+    for field, values in (("provider_timeouts", timeouts), ("provider_retries", retries),
+                          ("provider_lanes", lanes)):
+        raw = doc.get(field)
+        if not isinstance(raw, dict):
+            continue
+        # Apply valid canonical entries last, independently of JSON key order.
+        for key in sorted(raw, key=lambda k: aliases.get(k) == k):
+            pid = aliases.get(key.strip().casefold())
+            if pid is not None:
+                try:
+                    values[pid] = _validated(field, raw[key], ids)
+                except DaemonConfigError:
+                    continue
+    return DaemonConfig(timeouts, retries, lanes, rows)
+
+
 def load_daemon_config(
     home: Path | None = None,
     *,
     plugins: Sequence[ProviderPlugin] | None = None,
 ) -> DaemonConfig:
-    """Load the effective configuration. Never raises; invalid input falls back."""
-    base = default_config(plugins=plugins)
     try:
         doc = read_config_document(home)
     except DaemonConfigError:
-        return base
-
-    fast = _tolerant_float(
-        doc.get("fast_interval_sec", DEFAULT_FAST_INTERVAL_SEC),
-        FAST_INTERVAL_RANGE,
-        DEFAULT_FAST_INTERVAL_SEC,
-    )
-    slow = _tolerant_float(
-        doc.get("slow_interval_sec", DEFAULT_SLOW_INTERVAL_SEC),
-        SLOW_INTERVAL_RANGE,
-        DEFAULT_SLOW_INTERVAL_SEC,
-    )
-
-    raw_timeouts = doc.get("provider_timeouts")
-    timeouts = dict(base.provider_timeouts or {})
-    if isinstance(raw_timeouts, dict):
-        for key, value in raw_timeouts.items():
-            canonical = _normalize_provider_or_none(key)
-            if canonical is None:
-                continue
-            fallback = timeouts.get(canonical, 15.0)
-            timeouts[canonical] = _tolerant_float(value, TIMEOUT_RANGE, fallback)
-
-    raw_retries = doc.get("provider_retries")
-    retries = dict(base.provider_retries or {})
-    if isinstance(raw_retries, dict):
-        for key, value in raw_retries.items():
-            canonical = _normalize_provider_or_none(key)
-            if canonical is None:
-                continue
-            fallback = retries.get(canonical, 0)
-            retries[canonical] = _tolerant_int(value, RETRY_RANGE, fallback)
-
-    raw_lanes = doc.get("provider_lanes")
-    lanes = dict(base.provider_lanes or {})
-    if isinstance(raw_lanes, dict):
-        for key, value in raw_lanes.items():
-            canonical = _normalize_provider_or_none(key)
-            if canonical is None or not isinstance(value, str):
-                continue
-            lane = value.strip().casefold()
-            if lane in VALID_LANES:
-                lanes[canonical] = lane
-
-    return DaemonConfig(
-        fast_interval_sec=fast,
-        slow_interval_sec=slow,
-        provider_timeouts=timeouts,
-        provider_retries=retries,
-        provider_lanes=lanes,
-    )
+        return default_config(plugins)
+    return _effective(doc, plugins, PROVIDER_ALIASES | provider_aliases(plugins or ()))
 
 
 def config_mtime_ns(home: Path | None = None) -> int:
@@ -346,26 +344,23 @@ def config_mtime_ns(home: Path | None = None) -> int:
         return -1
 
 
-def _merge_document(doc: dict[str, Any], config: DaemonConfig) -> dict[str, Any]:
+def _merge_document(doc, config, aliases, *, reset=False):
     merged = dict(doc)
-    merged["version"] = SCHEMA_VERSION
-    merged["fast_interval_sec"] = config.fast_interval_sec
-    merged["slow_interval_sec"] = config.slow_interval_sec
-
-    existing_timeouts = merged.get("provider_timeouts")
-    timeouts = dict(existing_timeouts) if isinstance(existing_timeouts, dict) else {}
-    timeouts.update(dict(config.provider_timeouts or {}))
-    merged["provider_timeouts"] = timeouts
-
-    existing_retries = merged.get("provider_retries")
-    retries = dict(existing_retries) if isinstance(existing_retries, dict) else {}
-    retries.update(dict(config.provider_retries or {}))
-    merged["provider_retries"] = retries
-
-    existing_lanes = merged.get("provider_lanes")
-    lanes = dict(existing_lanes) if isinstance(existing_lanes, dict) else {}
-    lanes.update(dict(config.provider_lanes or {}))
-    merged["provider_lanes"] = lanes
+    rows = _lane_rows(doc)
+    for name in ("fast_interval_sec", "slow_interval_sec"):
+        merged.pop(name, None)
+    for field, value in config.to_dict().items():
+        if field == "polling_lanes":
+            value = [rows.get(row["id"], {}) | row for row in value]
+        elif field.startswith("provider_"):
+            raw = doc.get(field)
+            offline = {k: v for k, v in raw.items()
+                       if k.strip().casefold() not in aliases} if isinstance(raw, dict) else {}
+            if reset and field == "provider_lanes":
+                offline = {k: "slow" if str(v).strip().casefold() == "slow" else "fast"
+                           for k, v in offline.items()}
+            value = offline | value
+        merged[field] = value
     return merged
 
 
@@ -375,26 +370,11 @@ def _write_document(doc: dict[str, Any], home: Path | None) -> Path:
 
 
 def save_daemon_config(config: DaemonConfig, home: Path | None = None) -> Path:
-    """Validate and atomically persist ``config``, preserving unknown keys."""
-    validated = DaemonConfig(
-        fast_interval_sec=_check_float(config.fast_interval_sec, "fast_interval_sec", FAST_INTERVAL_RANGE),
-        slow_interval_sec=_check_float(config.slow_interval_sec, "slow_interval_sec", SLOW_INTERVAL_RANGE),
-        provider_timeouts={
-            normalize_provider(key): _check_float(value, f"provider_timeouts[{key}]", TIMEOUT_RANGE)
-            for key, value in (config.provider_timeouts or {}).items()
-        },
-        provider_retries={
-            normalize_provider(key): _check_int(value, f"provider_retries[{key}]", RETRY_RANGE)
-            for key, value in (config.provider_retries or {}).items()
-        },
-        provider_lanes={
-            normalize_provider(key): _check_lane(value, f"provider_lanes[{key}]")
-            for key, value in (config.provider_lanes or {}).items()
-        },
-    )
-    with config_lock(home):
-        doc = read_config_document(home)
-        return _write_document(_merge_document(doc, validated), home)
+    """Full provider update. Never replace the lane collection from a stale snapshot."""
+    update_daemon_config(home, provider_timeouts=config.provider_timeouts,
+                         provider_retries=config.provider_retries, provider_lanes=config.provider_lanes,
+                         expected_lanes=config.polling_lanes)
+    return config_path(home)
 
 
 def update_daemon_config(
@@ -405,40 +385,30 @@ def update_daemon_config(
     provider_timeouts: dict[str, float] | None = None,
     provider_retries: dict[str, int] | None = None,
     provider_lanes: dict[str, str] | None = None,
+    expected_lanes: tuple[PollingLane, ...] | None = None,
     plugins: Sequence[ProviderPlugin] | None = None,
 ) -> DaemonConfig:
-    """Apply partial overrides on top of the current effective configuration."""
-    current = load_daemon_config(home, plugins=plugins)
-    timeouts = dict(current.provider_timeouts or {})
-    for key, value in (provider_timeouts or {}).items():
-        canonical = normalize_provider(key)
-        timeouts[canonical] = _check_float(value, f"provider_timeouts[{key}]", TIMEOUT_RANGE)
-    retries = dict(current.provider_retries or {})
-    for key, value in (provider_retries or {}).items():
-        canonical = normalize_provider(key)
-        retries[canonical] = _check_int(value, f"provider_retries[{key}]", RETRY_RANGE)
-    lanes = dict(current.provider_lanes or {})
-    for key, value in (provider_lanes or {}).items():
-        canonical = normalize_provider(key)
-        lanes[canonical] = _check_lane(value, f"provider_lanes[{key}]")
-
-    updated = DaemonConfig(
-        fast_interval_sec=(
-            current.fast_interval_sec
-            if fast_interval_sec is None
-            else _check_float(fast_interval_sec, "fast_interval_sec", FAST_INTERVAL_RANGE)
-        ),
-        slow_interval_sec=(
-            current.slow_interval_sec
-            if slow_interval_sec is None
-            else _check_float(slow_interval_sec, "slow_interval_sec", SLOW_INTERVAL_RANGE)
-        ),
-        provider_timeouts=timeouts,
-        provider_retries=retries,
-        provider_lanes=lanes,
-    )
-    save_daemon_config(updated, home)
-    return updated
+    aliases = PROVIDER_ALIASES | provider_aliases(plugins or ())
+    with config_lock(home):
+        doc = read_config_document(home)
+        current = _effective(doc, plugins, aliases)
+        if expected_lanes is not None and expected_lanes != current.polling_lanes:
+            raise DaemonConfigError("polling lanes changed; reload settings")
+        intervals = {"fast": fast_interval_sec, "slow": slow_interval_sec}
+        ids = {x.id for x in current.polling_lanes}
+        for key, interval in intervals.items():
+            if interval is not None and key not in ids:
+                raise DaemonConfigError(f"unknown polling lane: {key}")
+        rows = tuple(replace(x, interval_sec=_check_float(intervals[x.id], x.id, INTERVAL_RANGE))
+                     if intervals.get(x.id) is not None else x for x in current.polling_lanes)
+        for field, updates in (("provider_timeouts", provider_timeouts), ("provider_retries", provider_retries),
+                               ("provider_lanes", provider_lanes)):
+            for key, value in (updates or {}).items():
+                pid = normalize_provider(key)
+                getattr(current, field)[aliases.get(pid, pid)] = _validated(field, value, ids)
+        updated = replace(current, polling_lanes=rows)
+        _write_document(_merge_document(doc, updated, aliases), home)
+        return updated
 
 
 def reset_daemon_config(
@@ -450,7 +420,8 @@ def reset_daemon_config(
     defaults = default_config(plugins=plugins)
     with config_lock(home):
         doc = read_config_document(home)
-        _write_document(_merge_document(doc, defaults), home)
+        aliases = PROVIDER_ALIASES | provider_aliases(plugins or ())
+        _write_document(_merge_document(doc, defaults, aliases, reset=True), home)
     return defaults
 
 

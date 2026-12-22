@@ -3,13 +3,17 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class DaemonSettingsModel: ObservableObject {
-    static let fastMinuteRange = 1...60
-    static let slowMinuteRange = 1...120
     static let savedHint = "已保存 · 守护进程自动热生效（无需重启）"
 
     @Published var providers: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults
-    @Published var fastMinutes: Int = 5
-    @Published var slowMinutes: Int = 10
+    @Published var pollingLanes = DaemonSettings.initialLanes
+    @Published var renaming: String?
+    @Published var renameText = ""
+    @Published var deleting: String?
+    @Published var destination: String?
+    private var baseline = DaemonSettings.defaults
+    private var reassignments: [String:String] = [:]
+    private var isResetDraft = false
     @Published var timeouts: [String: Double] = DaemonSettings.defaultTimeouts
     @Published var retries: [String: Int] = DaemonSettings.defaultRetries
     @Published var providerLanes: [String: String] = DaemonSettings.defaultLanes
@@ -43,7 +47,7 @@ final class DaemonSettingsModel: ObservableObject {
 
         do {
             let loaded = try store.load(registry: baseRegistry)
-            providers = DaemonConfigStore.effectiveProviders(registry: baseRegistry, settings: loaded)
+            providers = baseRegistry
             apply(loaded)
             loadError = nil
         } catch {
@@ -52,66 +56,91 @@ final class DaemonSettingsModel: ObservableObject {
         }
     }
 
-    private func apply(_ settings: DaemonSettings) {
-        fastMinutes = Self.minutes(settings.fastIntervalSec, in: Self.fastMinuteRange)
-        slowMinutes = Self.minutes(settings.slowIntervalSec, in: Self.slowMinuteRange)
+    private func apply(_ settings: DaemonSettings, reset: Bool = false) {
+        if !reset { baseline = settings }
+        isResetDraft = reset
+        reassignments.removeAll()
+        renaming = nil
+        deleting = nil
+        destination = nil
+        message = nil
+        pollingLanes = settings.pollingLanes
         timeouts = settings.timeouts
         retries = settings.retries
         providerLanes = settings.providerLanes
     }
 
-    private static func minutes(_ seconds: Double, in range: ClosedRange<Int>) -> Int {
-        let value = Int((seconds / 60).rounded())
-        return min(max(value, range.lowerBound), range.upperBound)
+    func lane(for providerID: String) -> String {
+        providerLanes[providerID] ?? pollingLanes[0].id
     }
 
-    func lane(for providerID: String, defaultLane: String? = nil) -> String {
-        let fallback = defaultLane
-            ?? providers.first(where: { $0.id == providerID })?.defaultLane
-            ?? DaemonSettings.defaultLanes[providerID]
-            ?? "fast"
-        if let configured = providerLanes[providerID], DaemonSettings.validLanes.contains(configured) {
-            return configured
+    func count(_ id: String) -> Int {
+        providerLanes.values.filter { $0 == id }.count
+    }
+
+    func menuTitle(_ lane: PollingLane) -> String {
+        let duplicate = pollingLanes.contains {
+            $0.id != lane.id && $0.name == lane.name && $0.minutes == lane.minutes
         }
-        return fallback == "slow" ? "slow" : "fast"
+        return "\(lane.name) · \(lane.minutes)分钟" + (duplicate ? " · \(lane.id)" : "")
     }
 
-    var slowLaneSummaryText: String {
-        let names = providers
-            .filter { lane(for: $0.id, defaultLane: $0.defaultLane) == "slow" }
-            .map(\.displayName)
-        return names.isEmpty ? "当前：无" : "当前：\(names.joined(separator: " · "))"
-    }
-
-    func currentSettings() -> DaemonSettings {
-        var settings = DaemonSettings.defaults(for: providers)
-        settings.fastIntervalSec = Double(fastMinutes) * 60
-        settings.slowIntervalSec = Double(slowMinutes) * 60
-        settings.timeouts = timeouts
-        settings.retries = retries
-        settings.providerLanes = providerLanes
-        return settings
-    }
-
-    func stepFastMinutes(by delta: Int) {
-        fastMinutes = min(max(fastMinutes + delta, Self.fastMinuteRange.lowerBound),
-                          Self.fastMinuteRange.upperBound)
+    func setMinutes(_ id: String, _ minutes: Int) {
+        guard let index = pollingLanes.firstIndex(where: { $0.id == id }) else { return }
+        pollingLanes[index].intervalSec = Double(min(120, max(1, minutes))) * 60
         message = nil
     }
 
-    func stepSlowMinutes(by delta: Int) {
-        slowMinutes = min(max(slowMinutes + delta, Self.slowMinuteRange.lowerBound),
-                          Self.slowMinuteRange.upperBound)
+    func addLane() {
+        guard commitRename() else { return }
+        var id: String
+        repeat { id = "lane-" + UUID().uuidString.prefix(8).lowercased() }
+        while pollingLanes.contains(where: { $0.id == id }) || reassignments[id] != nil
+        pollingLanes.append(PollingLane(id: id, name: "通道 \(pollingLanes.count + 1)", intervalSec: 300))
+        beginRename(id)
+    }
+
+    func beginRename(_ id: String) {
+        guard commitRename(), let row = pollingLanes.first(where: { $0.id == id }) else { return }
+        deleting = nil
+        renameText = row.name
+        renaming = id
         message = nil
     }
 
-    func setFastMinutes(_ value: Int) {
-        fastMinutes = min(max(value, Self.fastMinuteRange.lowerBound), Self.fastMinuteRange.upperBound)
+    @discardableResult
+    func commitRename() -> Bool {
+        guard let id = renaming, let index = pollingLanes.firstIndex(where: { $0.id == id }) else { return true }
+        let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PollingLane.validName(name) else {
+            message = "通道名须为 1–24 个可打印字符。"
+            return false
+        }
+        pollingLanes[index].name = name
+        renaming = nil
         message = nil
+        return true
     }
 
-    func setSlowMinutes(_ value: Int) {
-        slowMinutes = min(max(value, Self.slowMinuteRange.lowerBound), Self.slowMinuteRange.upperBound)
+    func requestDeletion(_ id: String) {
+        guard pollingLanes.count > 1, commitRename() else { return }
+        if count(id) == 0 && !reassignments.values.contains(id) {
+            deleteLane(id, reassignTo: nil)
+        } else {
+            destination = nil
+            deleting = id
+        }
+    }
+
+    func deleteLane(_ id: String, reassignTo target: String?) {
+        guard pollingLanes.count > 1, pollingLanes.contains(where: { $0.id == id }) else { return }
+        if let target, target != id, pollingLanes.contains(where: { $0.id == target }) {
+            reassignments = reassignments.mapValues { $0 == id ? target : $0 }
+            reassignments[id] = target
+            providerLanes = providerLanes.mapValues { $0 == id ? target : $0 }
+        } else if count(id) != 0 || reassignments.values.contains(id) { return }
+        pollingLanes.removeAll { $0.id == id }
+        deleting = nil
         message = nil
     }
 
@@ -141,16 +170,8 @@ final class DaemonSettingsModel: ObservableObject {
         message = nil
     }
 
-    func toggleLane(_ providerID: String) {
-        let current = lane(for: providerID)
-        setLane(providerID, to: current == "slow" ? "fast" : "slow")
-    }
-
     func setLane(_ providerID: String, to newLane: String) {
-        let normalized = (newLane == "slow") ? "slow" : "fast"
-        var copy = providerLanes
-        copy[providerID] = normalized
-        providerLanes = copy
+        providerLanes[providerID] = newLane
         message = nil
     }
 
@@ -161,7 +182,11 @@ final class DaemonSettingsModel: ObservableObject {
             return false
         }
         do {
-            try store.save(currentSettings(), registry: providers)
+            guard commitRename() else { return false }
+            let draft = DaemonSettings(pollingLanes: pollingLanes, timeouts: timeouts,
+                                       retries: retries, providerLanes: providerLanes)
+            apply(try store.save(draft, registry: providers, baseline: baseline,
+                                 reassignments: reassignments, reset: isResetDraft))
             loadError = nil
             message = Self.savedHint
             return true
@@ -172,7 +197,7 @@ final class DaemonSettingsModel: ObservableObject {
     }
 
     func restoreDefaults() {
-        apply(DaemonSettings.defaults(for: providers))
+        apply(DaemonSettings.defaults(for: providers), reset: true)
         message = "已恢复默认值，点击「保存采集设置」生效"
     }
 
@@ -212,15 +237,24 @@ struct DaemonSettingsView: View {
     let onBack: () -> Void
     let onLayoutChange: () -> Void
 
+    private var providerHeight: CGFloat {
+        if showPeriodChannels { return 86 }
+        if model.loadError != nil || model.message != nil { return 180 }
+        // Keep the original two-lane viewport. Each additional visible row uses 28pt.
+        let editing = model.renaming != nil || model.deleting != nil
+        let rows = model.pollingLanes.count > 3 ? 3 : model.pollingLanes.count + (editing ? 1 : 0)
+        return 356 - 28 * CGFloat(max(0, rows - 2))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             intervalSection
             ViewThatFits(in: .vertical) {
                 providerSection.fixedSize(horizontal: false, vertical: true)
-                ScrollView { providerSection }.frame(height: showPeriodChannels ? 90 : 180)
+                ScrollView { providerSection }.frame(height: showPeriodChannels ? 86 : 180)
             }
-            .frame(maxHeight: showPeriodChannels ? 90 : (model.loadError == nil ? 356 : 180))
+            .frame(maxHeight: providerHeight)
             PeriodColorSettings(providers: model.providers, icons: icons, colors: periodColors,
                                 expanded: $showPeriodChannels)
             footer
@@ -257,68 +291,91 @@ struct DaemonSettingsView: View {
     }
 
     private var intervalSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("刷新周期")
-            intervalRow(title: "快通道周期", subtitle: nil, minutes: model.fastMinutes, unit: "分钟",
-                        presets: [1, 5, 10, 30],
-                        onStep: { model.stepFastMinutes(by: $0) },
-                        onPreset: { model.setFastMinutes($0) })
-            intervalRow(title: "慢通道周期", subtitle: model.slowLaneSummaryText,
-                        minutes: model.slowMinutes, unit: "分钟",
-                        presets: [10, 20, 60],
-                        onStep: { model.stepSlowMinutes(by: $0) },
-                        onPreset: { model.setSlowMinutes($0) })
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                sectionTitle("采集通道")
+                Spacer()
+                Button(action: model.addLane) { Label("新增通道", systemImage: "plus") }
+                    .buttonStyle(.plain).foregroundStyle(Color.accentColor)
+            }
+            Group {
+                if model.pollingLanes.count > 3 {
+                    ScrollViewReader { reader in
+                        ScrollView { laneRows }
+                            .frame(height: 84)
+                            .onChange(of: model.renaming ?? model.deleting, initial: true) { _, id in
+                                if let id { reader.scrollTo(id, anchor: .bottom) }
+                            }
+                    }
+                } else { laneRows }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
-    private func intervalRow(
-        title: String,
-        subtitle: String?,
-        minutes: Int,
-        unit: String,
-        presets: [Int],
-        onStep: @escaping (Int) -> Void,
-        onPreset: @escaping (Int) -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+    private var laneRows: some View {
+        VStack(spacing: 0) {
+            ForEach(model.pollingLanes) { row in
+                VStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        if model.renaming == row.id {
+                            TextField("通道名", text: $model.renameText)
+                                .onSubmit { model.commitRename() }
+                        } else {
+                            Text(row.name).fontWeight(.medium).lineLimit(1).help(row.name)
+                            Text("\(model.count(row.id)) 个").font(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        stepper("\(row.minutes) 分钟",
+                                minus: { model.setMinutes(row.id, row.minutes - 1) },
+                                plus: { model.setMinutes(row.id, row.minutes + 1) })
+                        Button {
+                            if model.renaming == row.id { model.commitRename() }
+                            else { model.beginRename(row.id) }
+                        } label: {
+                            Image(systemName: model.renaming == row.id ? "checkmark" : "pencil")
+                                .frame(width: 20, height: 22).contentShape(Rectangle())
+                        }.help(model.renaming == row.id ? "完成改名" : "改名与预设")
+                        Button { model.requestDeletion(row.id) } label: {
+                            Image(systemName: "trash").frame(width: 20, height: 22).contentShape(Rectangle())
+                        }.disabled(model.pollingLanes.count == 1).help("删除 \(row.name)")
+                    }.buttonStyle(.plain).frame(height: 28)
+                    if model.renaming == row.id {
+                        HStack(spacing: 4) {
+                            ForEach([1, 5, 10, 20, 60], id: \.self) { n in
+                                Button { model.setMinutes(row.id, n) } label: {
+                                    Text("\(n)").frame(maxWidth: .infinity, minHeight: 19)
+                                        .foregroundStyle(row.minutes == n ? Color.white : .primary)
+                                        .background(row.minutes == n ? Color.accentColor : .primary.opacity(0.06),
+                                                    in: RoundedRectangle(cornerRadius: 5))
+                                }
+                            }
+                        }.buttonStyle(.plain).padding(.vertical, 3)
+                    } else if model.deleting == row.id {
+                        HStack(spacing: 5) {
+                            Text("改派至")
+                            Menu {
+                                forEachLane(excluding: row.id) { model.destination = $0 }
+                            } label: {
+                                Text(model.pollingLanes.first { $0.id == model.destination }?.name ?? "选择通道")
+                                    .lineLimit(1)
+                            }
+                            Button("取消") { model.deleting = nil }
+                            Button("确认删除", role: .destructive) {
+                                model.deleteLane(row.id, reassignTo: model.destination)
+                            }.disabled(model.destination == nil)
+                        }.frame(height: 28)
                     }
-                }
-                Spacer(minLength: 4)
-                stepper("\(minutes) \(unit)", minus: { onStep(-1) }, plus: { onStep(1) })
-            }
-            HStack(spacing: 4) {
-                ForEach(presets, id: \.self) { preset in
-                    Button {
-                        onPreset(preset)
-                    } label: {
-                        Text("\(preset)")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(minutes == preset ? Color.white : Color.primary)
-                            .frame(maxWidth: .infinity, minHeight: 20)
-                            .background(
-                                minutes == preset ? Color.accentColor : Color.primary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 5)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                }.id(row.id)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func forEachLane(excluding: String? = nil, select: @escaping (String) -> Void) -> some View {
+        ForEach(model.pollingLanes.filter { $0.id != excluding }) { row in
+            Button(model.menuTitle(row)) { select(row.id) }
+        }
     }
 
     private var providerSection: some View {
@@ -338,19 +395,19 @@ struct DaemonSettingsView: View {
                     Text("渠道")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .frame(width: 110, alignment: .leading)
+                        .frame(width: 94, alignment: .leading)
                     Text("超时")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .frame(width: 76)
+                        .frame(width: 68)
                     Text("重试")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .frame(width: 70)
+                        .frame(width: 62)
                     Text("通道")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .frame(width: 44)
+                        .frame(width: 76)
                 }
                 ForEach(model.providers) { provider in
                     providerRow(provider)
@@ -365,7 +422,7 @@ struct DaemonSettingsView: View {
     private func providerRow(_ provider: DaemonProviderMeta) -> some View {
         let timeout = Int((model.timeouts[provider.id] ?? provider.defaultTimeout).rounded())
         let retry = model.retries[provider.id] ?? provider.defaultRetries
-        let isSlow = model.lane(for: provider.id, defaultLane: provider.defaultLane) == "slow"
+        let isSlow = model.lane(for: provider.id) == "slow"
         let channels = provider.iconChannels
         return HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 2) {
@@ -378,17 +435,17 @@ struct DaemonSettingsView: View {
                                 icon: info?.icon)
                 }
             }
-            .frame(width: 110, alignment: .leading)
+            .frame(width: 94, alignment: .leading)
             stepper("\(timeout)s",
                     minus: { model.stepTimeout(provider.id, by: -5) },
                     plus: { model.stepTimeout(provider.id, by: 5) })
-                .frame(width: 76)
+                .frame(width: 68)
             stepper("\(retry) 次",
                     minus: { model.stepRetries(provider.id, by: -1) },
                     plus: { model.stepRetries(provider.id, by: 1) })
-                .frame(width: 70)
+                .frame(width: 62)
             laneCapsule(provider, isSlow: isSlow)
-                .frame(width: 44)
+                .frame(width: 76)
         }
     }
 
@@ -453,25 +510,19 @@ struct DaemonSettingsView: View {
     }
 
     private func laneCapsule(_ provider: DaemonProviderMeta, isSlow: Bool) -> some View {
-        Button {
-            model.toggleLane(provider.id)
+        let current = model.pollingLanes.first { $0.id == model.lane(for: provider.id) }
+        return Menu {
+            forEachLane { model.setLane(provider.id, to: $0) }
         } label: {
-            Text(isSlow ? "慢" : "快")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(isSlow ? SettingsLaneColors.slowText : SettingsLaneColors.fastText)
-                .frame(width: 40, height: 20)
-                .background(
-                    (isSlow ? Color.orange : Color.teal).opacity(0.15),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder((isSlow ? Color.orange : Color.teal).opacity(0.35), lineWidth: 0.6)
-                )
-                .contentShape(Capsule())
+            Text(current?.name ?? "").lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .help(isSlow ? "当前慢通道，点击切换至快通道" : "当前快通道，点击切换至慢通道")
+        .menuStyle(.borderlessButton)
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(isSlow ? SettingsLaneColors.slowText : SettingsLaneColors.fastText)
+        .padding(.horizontal, 4).frame(width: 76, height: 21)
+        .background((isSlow ? Color.orange : Color.teal).opacity(0.15), in: Capsule())
+        .overlay(Capsule().strokeBorder((isSlow ? Color.orange : Color.teal).opacity(0.35), lineWidth: 0.6))
+        .help(current.map(model.menuTitle) ?? "")
     }
 
     private var footer: some View {
@@ -502,18 +553,18 @@ struct DaemonSettingsView: View {
             Button(action: minus) {
                 Image(systemName: "minus")
                     .font(.system(size: 9, weight: .semibold))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16, height: 18)
                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
             }
             Text(text)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
-                .frame(minWidth: 34)
+                .minimumScaleFactor(0.85).frame(minWidth: 24)
             Button(action: plus) {
                 Image(systemName: "plus")
                     .font(.system(size: 9, weight: .semibold))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16, height: 18)
                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
             }
@@ -528,7 +579,24 @@ struct DaemonSettingsView: View {
     }
 }
 
-private struct PeriodColorSettings: View {
+struct PeriodColorSettings: View {
+    @State private var overflows = false
+
+    static func summary(_ providers: [Meta], _ colors: PeriodColorStore) -> String {
+        var declared = Set<String>(), changed = Set<String>()
+        for provider in providers {
+            for id in provider.iconChannels {
+                let periods = PeriodColorStore.declaredPeriods(for: id, in: provider)
+                guard !periods.isEmpty else { continue }
+                declared.insert(id)
+                if periods.contains(where: { colors.overrides(id)[$0.id] != nil }) {
+                    changed.insert(id)
+                }
+            }
+        }
+        return "已改 \(changed.count)/\(declared.count)"
+    }
+
     typealias Meta = DaemonProviderMeta
     let providers: [Meta]
     let icons: ChannelIconStore
@@ -557,24 +625,34 @@ private struct PeriodColorSettings: View {
             } else {
                 grid(periods)
             }
-            Button { expanded.toggle() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 10)
-                    Text("按渠道单独覆盖")
-                    if colors.channelCount > 0 { Text("· \(colors.channelCount)").foregroundStyle(.secondary) }
-                    Spacer()
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("按渠道单独覆盖")
+            HStack {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 10)
+                        Text("按渠道单独覆盖")
+                        Text("· " + Self.summary(providers, colors)).foregroundStyle(.secondary)
+                        Spacer()
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel("按渠道单独覆盖")
+                if expanded && overflows { Text("可滚动").foregroundStyle(.secondary) }
+            }
             if expanded {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
                         ForEach(providers) { provider in
                             ForEach(provider.iconChannels, id: \.self) { id in
                                 channel(id, in: provider)
                             }
                         }
                     }
-                }.frame(height: 126)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                                overflows = height > 126
+                            }
+                        }
+                    }
+                }.frame(height: 126).scrollIndicators(overflows ? .visible : .hidden)
             }
         }
         .font(.system(size: 11))
