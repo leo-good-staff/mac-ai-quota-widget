@@ -329,11 +329,12 @@ struct CapsuleRingsTests {
         defer { loader.stop() }
         state.observeOverview(loader)
         let icons = ChannelIconStore(directory: dir.appendingPathComponent("icons"))
+        let colors = PeriodColorStore(fileURL: dir.appendingPathComponent("colors.json"))
         let root = HUDRootView(loader: loader, state: state,
             toolboxModel: ToolboxModel(store: ToolboxStore(fileURL: dir.appendingPathComponent("tools.json"))),
             totpModel: TOTPModel(store: EmptyAccounts()),
             daemonSettingsModel: DaemonSettingsModel(
-                store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil), icons: icons)
+                store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil), icons: icons, periodColors: colors)
         let size = CGSize(width: 368, height: 52)
         check(CapsuleLayout.hitHeight >= 42 && CapsuleLayout.slot >= 40 &&
               CapsuleLayout.diameter == 32 && CapsuleLayout.line == 2 && CapsuleLayout.icon == 16,
@@ -597,6 +598,17 @@ struct CapsuleRingsTests {
                                             HUDPalette.capsuleHours, QuotaColors.green, QuotaColors.orange, QuotaColors.red],
                                            appearance: panel.appearance)
             let (monthC, weekC, dayC, hoursC) = (swatches[0], swatches[1], swatches[2], swatches[3])
+            let baseline = mode == .aqua ? [0x7031AD, 0x1255AB, 0x006A75, 0xA02E76]
+                                           : [0xD5ADFF, 0x83BDFF, 0x60E4E9, 0xFFA9D9]
+            // The shipped defaults use NSColor(red:...), unlike user-supplied sRGB hex.
+            let referenceColors = baseline.map { rgb in
+                Color(nsColor: NSColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
+                                       blue: CGFloat(rgb & 255) / 255, alpha: 1))
+            }
+            let expected = resolveSwatches(referenceColors, appearance: panel.appearance)
+            for (actual, original) in zip(swatches, expected) {
+                check(rgbDistance(actual, original) < 0.04, "baseline period color \(suffix)")
+            }
             let (greenC, orangeC, redC) = (swatches[4], swatches[5], swatches[6])
             for timed in [false, true] {
                 let tag = "\(suffix)-\(timed ? 60 : 52)"
@@ -1019,6 +1031,81 @@ struct CapsuleRingsTests {
             print(String(format: "switch %d %.2f ms", index, delay))
             check(matches(all[index]) && delay < 80, "immediate switch \(index)")
             if index == 4 { try capture("stale") }
+        }
+        // A mounted card must update without pointer motion, a new snapshot or a new panel.
+        let jade = PeriodRGB(hex: "#008A65")!
+        let plum = PeriodRGB(hex: "#BC247A")!
+        func bitmap(_ view: NSView) -> NSBitmapImageRep {
+            view.layoutSubtreeIfNeeded()
+            let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: image)
+            return image
+        }
+        func containsInk(_ image: NSBitmapImageRep, width: CGFloat, rect: CGRect, ink: NSColor) -> Bool {
+            let scale = CGFloat(image.pixelsWide) / width
+            for x in Int(rect.minX * scale)..<Int(rect.maxX * scale) {
+                for y in Int(rect.minY * scale)..<Int(rect.maxY * scale) {
+                    if let c = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), rgbDistance(c, ink) < 0.04 {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            panel.appearance = NSAppearance(named: mode)
+            card.appearance = panel.appearance
+            let inks = resolveSwatches([jade.color, plum.color], appearance: panel.appearance)
+            for timed in [false, true] {
+                let tag = "\(suffix)-\(timed ? 60 : 52)"
+                let labels = try await render(timed ? timedCycles : cycles, "baseline-" + tag, timed: timed)
+                panel.sendEvent(event(17))
+                try await Task.sleep(for: .milliseconds(80))
+                let original = bitmap(content)
+                let data = try Data(contentsOf: url)
+                let layoutBytes = defaults.data(forKey: OverviewStore.key)
+                let titleArea = CGRect(x: 10, y: 32, width: 20, height: content.bounds.height - 33)
+                func verifyTitle(_ ink: NSColor, _ stage: String) async throws {
+                    try await Task.sleep(for: .milliseconds(90))
+                    check(matches(labels[0]) && containsInk(bitmap(content), width: content.bounds.width,
+                          rect: titleArea, ink: ink), "stationary hover \(stage) \(tag)")
+                }
+                try colors.setGlobalColor(jade, periodID: "week")
+                try await verifyTitle(inks[0], "global")
+                try colors.setChannelColor(plum, channelID: "codex", periodID: "week")
+                try colors.setGlobalColor(jade, periodID: "day")
+                try colors.setGlobalColor(PeriodRGB(hex: "#8964DA")!, periodID: "month")
+                try await verifyTitle(inks[1], "override")
+                let sample = bitmap(host)
+                let scale = CGFloat(sample.pixelsWide) / host.bounds.width
+                let slots = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.width == 40 }
+                guard slots.count == 7 else { check(false, "custom slots \(tag)"); return }
+                for (index, layer, ink) in [(0, 1, inks[1]), (1, 0, inks[0]), (2, 0, inks[0])] {
+                    let arc = ringPixel(sample, slot: slots[index], layer: layer, scale: scale)
+                    check(rgbDistance(arc, ink) < 0.04, "custom arc \(index) \(tag)")
+                }
+                let label = CGRect(x: slots[0].minX - panel.frame.minX, y: 35, width: 19, height: 13)
+                check(containsInk(sample, width: host.bounds.width, rect: label, ink: inks[1]), "custom caption \(tag)")
+                for index in [3, 4] {
+                    check(ringPixel(sample, slot: slots[index], layer: 0, scale: scale).saturationComponent < 0.12,
+                          "custom gray track \(index) \(tag)")
+                }
+                if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"] {
+                    try sample.representation(using: .png, properties: [:])?.write(to:
+                        URL(fileURLWithPath: path + "colors-" + tag + ".png"))
+                }
+                try capture("hover-" + tag)
+                try colors.resetChannel("codex")
+                try await verifyTitle(inks[0], "fallback")
+                try colors.resetAll()
+                try await Task.sleep(for: .milliseconds(90))
+                let restored = bitmap(content)
+                check(matches(labels[0]) && restored.representation(using: .png, properties: [:]) ==
+                      original.representation(using: .png, properties: [:]), "complete hover restoration \(tag)")
+                let unchanged = try Data(contentsOf: url)
+                check(unchanged == data && layoutBytes == defaults.data(forKey: OverviewStore.key),
+                      "display edits leave snapshot and layout unchanged \(tag)")
+            }
         }
         for (mode, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
             panel.appearance = NSAppearance(named: mode)

@@ -250,7 +250,9 @@ struct CapsuleCard: View {
         ForEach(item.periods.indices, id: \.self) { index in
             let period = item.periods[index]
             HStack(spacing: 6) {
-                Text(verbatim: period.title).foregroundStyle(.secondary).frame(minWidth: 20, alignment: .leading)
+                Text(verbatim: period.title)
+                    .foregroundStyle(period.customColor.map { AnyShapeStyle($0.color) } ?? AnyShapeStyle(.secondary))
+                    .frame(minWidth: 20, alignment: .leading)
                 marker(period.remaining)
                 Text(period.value).fontWeight(.medium)
                 Spacer(minLength: 2)

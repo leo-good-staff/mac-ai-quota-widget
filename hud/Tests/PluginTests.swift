@@ -38,6 +38,18 @@ struct PluginTests {
         model.reload()
         precondition(model.timeouts["orbit"] == 28 && model.providers.first?.iconChannels == ["north", "south"])
         precondition(model.providers[0].channels.map(\.name) == ["北星", "南星"])
+        let colors = PeriodColorStore(fileURL: dir.appendingPathComponent("period-colors.json"))
+        let quarter = PeriodRGB(hex: "#088572")!
+        let local = PeriodRGB(hex: "#BE3687")!
+        let registered = PeriodColorStore.declaredPeriods(in: model.providers)
+        precondition(registered.map(\.id) == ["quarter", "day", "month", "week", "5h"])
+        precondition(PeriodColorStore.declaredPeriods(in: [model.providers[0]]).map(\.id) == ["quarter", "day"])
+        try colors.setGlobalColor(quarter, periodID: "quarter")
+        try colors.setChannelColor(local, channelID: "north", periodID: "quarter")
+        let custom = CapsuleRing.project(widget: widget, layout: OverviewLayout(), ao: nil, aoOnline: false,
+                                         periodColors: colors)
+        precondition(custom[0].layers[0].color == local.color && custom[1].layers[1].color == quarter.color)
+        precondition(custom[0].layers[1].color == HUDPalette.capsuleDay)
         let icons = ChannelIconStore(directory: dir.appendingPathComponent("icons"))
         func pixels(_ i: Int) -> Data {
             let card = widget.channels[i]
@@ -59,7 +71,7 @@ struct PluginTests {
         let defaults = UserDefaults(suiteName: "test.plugins." + UUID().uuidString)!
         let overview = OverviewSession(defaults: defaults)
         let sample = HStack(alignment: .top, spacing: 24) {
-            DaemonSettingsView(model: model, icons: icons, onBack: {}, onLayoutChange: {})
+            DaemonSettingsView(model: model, icons: icons, periodColors: colors, onBack: {}, onLayoutChange: {})
                 .frame(width: 332)
             VStack(alignment: .leading, spacing: 16) {
                 Text("展开").font(.headline)
@@ -69,11 +81,11 @@ struct PluginTests {
                     }
                 }.environment(\.channelIcons, icons)
                 Text("折叠").font(.headline)
-                CapsuleRings(loader: loader, overview: overview, icons: icons)
+                CapsuleRings(loader: loader, overview: overview, icons: icons, periodColors: colors)
                     .padding(.horizontal, 14).padding(.vertical, 4)
                     .background(Color.primary.opacity(0.06), in: Capsule())
                 Text("悬停").font(.headline)
-                ForEach(rings) { ring in CapsuleCard(ring: ring, icons: icons) }
+                ForEach(custom) { ring in CapsuleCard(ring: ring, icons: icons) }
             }
         }
         .padding(20)

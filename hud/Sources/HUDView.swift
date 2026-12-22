@@ -112,23 +112,15 @@ enum HUDPalette {
             : NSColor.white.withAlphaComponent(0.68)
     }))
 
-    /// Hex color that resolves to `light` in light mode and `dark` in dark mode.
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-            let hex = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-            return NSColor(
-                red: CGFloat((hex >> 16) & 0xFF) / 255,
-                green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255,
-                alpha: 1)
-        }))
+        PeriodColorStore.adaptive(light: light, dark: dark)
     }
 
     // Capsule period labels are independent of the remaining-quota scale.
-    static let capsuleMonth = adaptive(light: 0x7031AD, dark: 0xD5ADFF)
-    static let capsuleWeek = adaptive(light: 0x1255AB, dark: 0x83BDFF)
-    static let capsuleDay = adaptive(light: 0x006A75, dark: 0x60E4E9)
-    static let capsuleHours = adaptive(light: 0xA02E76, dark: 0xFFA9D9)
+    static let capsuleMonth = PeriodColorStore.builtInColor(forKey: "month")
+    static let capsuleWeek = PeriodColorStore.builtInColor(forKey: "week")
+    static let capsuleDay = PeriodColorStore.builtInColor(forKey: "day")
+    static let capsuleHours = PeriodColorStore.builtInColor(forKey: "5h")
 
     // Small percentage text needs more contrast than the wider quota arcs.
     static let capsuleGreen = adaptive(light: 0x006535, dark: 0x53DE8A)
@@ -236,11 +228,12 @@ struct HUDRootView: View {
     @ObservedObject var totpModel: TOTPModel
     @ObservedObject var daemonSettingsModel: DaemonSettingsModel
     @StateObject var icons = ChannelIconStore()
+    @StateObject var periodColors = PeriodColorStore()
 
     var body: some View {
         Group {
             if state.collapsed {
-                CollapsedCapsule(loader: loader, state: state, icons: icons)
+                CollapsedCapsule(loader: loader, state: state, icons: icons, periodColors: periodColors)
             } else if state.activePage == .workbuddyAuth {
                 WorkBuddyAuthView(onBack: { state.activePage = .overview }, onRefresh: loader.refresh)
             } else if state.activePage == .aoPacing {
@@ -265,6 +258,7 @@ struct HUDRootView: View {
                 DaemonSettingsView(
                     model: daemonSettingsModel,
                     icons: icons,
+                    periodColors: periodColors,
                     onBack: { state.activePage = .overview },
                     onLayoutChange: state.onLayoutChange
                 )
@@ -1166,6 +1160,7 @@ struct CollapsedCapsule: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
     let icons: ChannelIconStore
+    var periodColors = PeriodColorStore()
 
     var body: some View {
         HStack(spacing: 4) {
@@ -1175,7 +1170,7 @@ struct CollapsedCapsule: View {
                     .frame(width: 6, height: 6)
                     .help(RolePoolFormatter.watchdogLabels(snapshot: loader.aoOnline ? loader.ao : nil).detail)
             }
-            CapsuleRings(loader: loader, overview: state.overview, icons: icons)
+            CapsuleRings(loader: loader, overview: state.overview, icons: icons, periodColors: periodColors)
             Spacer(minLength: 2)
             SpinningRefreshButton(isRefreshing: loader.manualRefreshing) { state.onRefresh() }
                 .accessibilityLabel("刷新全部渠道")

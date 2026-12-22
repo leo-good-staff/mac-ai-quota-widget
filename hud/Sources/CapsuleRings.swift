@@ -25,7 +25,12 @@ struct CapsuleRing: Identifiable, Equatable {
         let resetLabel: String?
         let hourly: Bool
 
-        init(_ gauge: GaugeDatum) {
+        // Part of Equatable so both hover caches see a change even for a stationary pointer.
+        let customColor: PeriodRGB?
+
+        init(_ gauge: GaugeDatum, channelID: String? = nil, colors: PeriodColorStore? = nil) {
+            let key = PeriodColorStore.periodKey(periodID: gauge.periodID, label: gauge.period)
+            customColor = colors?.customColor(channelID: channelID, key: key)
             title = gauge.period
             id = gauge.periodID
             remaining = QuotaDisplay(gauge.remaining).remaining
@@ -42,11 +47,7 @@ struct CapsuleRing: Identifiable, Equatable {
 
         var value: String { QuotaDisplay(remaining).percent ?? "未知" }
 
-        // Only legacy gauges without an ID derive their unit from the label.
-        private var key: String {
-            if let id { return id }
-            return ["月": "month", "周": "week", "日": "day"][title] ?? title
-        }
+        private var key: String { PeriodColorStore.periodKey(periodID: id, label: title) }
 
         var hours: Int? {
             switch key {
@@ -57,14 +58,7 @@ struct CapsuleRing: Identifiable, Equatable {
             }
         }
 
-        var color: Color {
-            switch key {
-            case "month": return HUDPalette.capsuleMonth
-            case "week": return HUDPalette.capsuleWeek
-            case "day": return HUDPalette.capsuleDay
-            default: return hours == nil ? .secondary : HUDPalette.capsuleHours
-            }
-        }
+        var color: Color { customColor?.color ?? PeriodColorStore.builtInColor(forKey: key) }
 
         var isMonthOrWeek: Bool { key == "month" || key == "week" }
     }
@@ -143,7 +137,8 @@ struct CapsuleRing: Identifiable, Equatable {
     }
     var help: String { channels.map { $0.help(folded: overflow > 0) }.joined(separator: "\n") }
 
-    static func project(widget: WidgetSnapshot?, layout: OverviewLayout, ao: AOSnapshot?, aoOnline: Bool) -> [Self] {
+    static func project(widget: WidgetSnapshot?, layout: OverviewLayout, ao: AOSnapshot?, aoOnline: Bool,
+                        periodColors: PeriodColorStore? = nil) -> [Self] {
         let cards = OverviewCards(widget, ao: false)
         let ordered = layout.project(cards.ids).flatMap(\.cards)
         let channels = ordered.compactMap { id -> Channel? in
@@ -151,7 +146,8 @@ struct CapsuleRing: Identifiable, Equatable {
             let reading = OverviewCards.resolve(channel: channel, widget: widget, ao: ao, aoOnline: aoOnline)
             let card = reading.channel
             let credits = reading.credits?.compactText ?? card.subText
-            return Channel(id: key, name: card.name, periods: card.gauges.map(Period.init), icon: card.defaultIcon,
+            let periods = card.gauges.map { Period($0, channelID: key, colors: periodColors) }
+            return Channel(id: key, name: card.name, periods: periods, icon: card.defaultIcon,
                            credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
         }
         let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
@@ -190,10 +186,11 @@ struct CapsuleRings: View {
     @ObservedObject var loader: DataLoader
     @ObservedObject var overview: OverviewSession
     let icons: ChannelIconStore
+    @ObservedObject var periodColors = PeriodColorStore()
 
     var body: some View {
         let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
-                                        ao: loader.ao, aoOnline: loader.aoOnline)
+                                        ao: loader.ao, aoOnline: loader.aoOnline, periodColors: periodColors)
         let timed = rings.contains { $0.resetTime != nil }
         let height = timed ? CapsuleLayout.timedHitHeight : CapsuleLayout.hitHeight
         HStack(spacing: 0) {

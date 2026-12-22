@@ -14,7 +14,7 @@ APP_DIR="$BUILD_DIR/$APP_NAME.app"
 
 TOTP_SOURCES=(Sources/TOTP.swift Sources/QRImport.swift Sources/AccountStore.swift Sources/TOTPView.swift)
 TOOLBOX_SOURCES=(Sources/ToolboxStore.swift Sources/ToolboxView.swift Sources/WebRuntime.swift Sources/CommandToolView.swift)
-DAEMON_CONFIG_SOURCES=(Sources/ChannelIcons.swift Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
+DAEMON_CONFIG_SOURCES=(Sources/PeriodColors.swift Sources/ChannelIcons.swift Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
 
 OVERVIEW_SOURCES=(
     Sources/OverviewLayout.swift Sources/OverviewDrag.swift Sources/OverviewStore.swift
@@ -62,6 +62,10 @@ run_tests() (
     swiftc -O -target "$TARGET_TRIPLE" \
         -o "$BUILD_DIR/DaemonConfigTests" Sources/Models.swift "${DAEMON_CONFIG_SOURCES[@]}" Tests/DaemonConfigTests.swift
     "$BUILD_DIR/DaemonConfigTests"
+    echo "== building and running period color tests =="
+    swiftc -target "$TARGET_TRIPLE" \
+        -o "$BUILD_DIR/PeriodColorsTests" Sources/Models.swift "${DAEMON_CONFIG_SOURCES[@]}" Tests/PeriodColorsTests.swift
+    "$BUILD_DIR/PeriodColorsTests"
     echo "== building and running channel icon tests =="
     swiftc -target "$TARGET_TRIPLE" \
         -o "$BUILD_DIR/ChannelIconsTests" Sources/Models.swift "${DAEMON_CONFIG_SOURCES[@]}" Tests/ChannelIconsTests.swift

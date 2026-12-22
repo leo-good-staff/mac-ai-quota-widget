@@ -191,20 +191,8 @@ final class DaemonSettingsModel: ObservableObject {
 }
 
 private enum SettingsLaneColors {
-    private static func adaptive(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-            let hex = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-            return NSColor(
-                red: CGFloat((hex >> 16) & 0xFF) / 255,
-                green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255,
-                alpha: 1
-            )
-        }))
-    }
-
-    static let fastText = adaptive(light: 0x0F766E, dark: 0x2DD4BF)
-    static let slowText = adaptive(light: 0xB45309, dark: 0xFBBF24)
+    static let fastText = PeriodColorStore.adaptive(light: 0x0F766E, dark: 0x2DD4BF)
+    static let slowText = PeriodColorStore.adaptive(light: 0xB45309, dark: 0xFBBF24)
 }
 
 extension DaemonProviderMeta {
@@ -218,6 +206,8 @@ extension DaemonProviderMeta {
 struct DaemonSettingsView: View {
     @ObservedObject var model: DaemonSettingsModel
     @ObservedObject var icons = ChannelIconStore()
+    var periodColors = PeriodColorStore()
+    @State private var showPeriodChannels = false
     @State private var iconError: String?
     let onBack: () -> Void
     let onLayoutChange: () -> Void
@@ -226,7 +216,13 @@ struct DaemonSettingsView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             intervalSection
-            providerSection
+            ViewThatFits(in: .vertical) {
+                providerSection.fixedSize(horizontal: false, vertical: true)
+                ScrollView { providerSection }.frame(height: showPeriodChannels ? 90 : 180)
+            }
+            .frame(maxHeight: showPeriodChannels ? 90 : (model.loadError == nil ? 356 : 180))
+            PeriodColorSettings(providers: model.providers, icons: icons, colors: periodColors,
+                                expanded: $showPeriodChannels)
             footer
         }
         .font(.system(size: 12))
@@ -529,5 +525,216 @@ struct DaemonSettingsView: View {
         Text(title)
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(.secondary)
+    }
+}
+
+private struct PeriodColorSettings: View {
+    typealias Meta = DaemonProviderMeta
+    let providers: [Meta]
+    let icons: ChannelIconStore
+    @ObservedObject var colors: PeriodColorStore
+    @Binding var expanded: Bool
+    @State private var error: String?
+
+    var body: some View {
+        let periods = PeriodColorStore.declaredPeriods(in: providers)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("周期配色").fontWeight(.semibold)
+                preview(periods)
+                Text("仅本机即时生效").font(.system(size: 10)).foregroundStyle(.secondary)
+                Spacer()
+                if colors.hasAnyCustomization || colors.isDamaged {
+                    Button("全部还原") { save { try colors.resetAll() } }
+                }
+            }
+            if colors.isDamaged {
+                Text("配色文件损坏，全部还原后可重新设置。").foregroundStyle(.orange)
+            }
+            if let error { Text(error).foregroundStyle(.orange) }
+            if periods.count > 4 {
+                ScrollView { grid(periods) }.frame(height: 52)
+            } else {
+                grid(periods)
+            }
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 10)
+                    Text("按渠道单独覆盖")
+                    if colors.channelCount > 0 { Text("· \(colors.channelCount)").foregroundStyle(.secondary) }
+                    Spacer()
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("按渠道单独覆盖")
+            if expanded {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(providers) { provider in
+                            ForEach(provider.iconChannels, id: \.self) { id in
+                                channel(id, in: provider)
+                            }
+                        }
+                    }
+                }.frame(height: 126)
+            }
+        }
+        .font(.system(size: 11))
+    }
+
+    @ViewBuilder private func channel(_ id: String, in provider: Meta) -> some View {
+        let periods = PeriodColorStore.declaredPeriods(for: id, in: provider)
+        let info = provider.channels.first { $0.id == id }
+        if !periods.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    ChannelIcon(channelID: id, icons: icons, defaultIcon: info?.icon).frame(width: 14, height: 14)
+                    Text(verbatim: info?.name ?? id).fontWeight(.medium).lineLimit(1)
+                    if info?.name != id {
+                        Text(verbatim: id).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    preview(periods, channel: id)
+                    Spacer()
+                    if !colors.overrides(id).isEmpty {
+                        Button("还原渠道") { save { try colors.resetChannel(id) } }
+                    }
+                }
+                grid(periods, channel: id)
+            }
+            .padding(5)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func preview(_ periods: [Meta.Period], channel: String? = nil) -> some View {
+        ZStack {
+            ForEach(Array(periods.prefix(3).enumerated()), id: \.element.id) { index, period in
+                Circle().strokeBorder(colors.color(channelID: channel, periodID: period.id, label: period.label),
+                                      lineWidth: 2).padding(CGFloat(index) * 3)
+            }
+        }.frame(width: 19, height: 19).accessibilityHidden(true)
+    }
+
+    private func grid(_ periods: [Meta.Period], channel: String? = nil) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
+            ForEach(Array(stride(from: 0, to: periods.count, by: 4)), id: \.self) { start in
+                GridRow {
+                    ForEach(Array(periods.dropFirst(start).prefix(4)), id: \.id) { period in
+                        cell(period, channel: channel)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .disabled(colors.isDamaged)
+    }
+
+    private func cell(_ period: Meta.Period, channel: String?) -> some View {
+        let key = period.id
+        let title = "\(channel ?? "全局") \(key)"
+        let tint = colors.color(channelID: channel, periodID: key, label: period.label)
+        let hasOverride = channel.map { colors.overrides($0)[key] != nil }
+            ?? (colors.customColor(channelID: nil, key: key) != nil)
+        return HStack(spacing: 3) {
+            PeriodWell(title: title, tint: tint) { rgb in
+                save {
+                    if let channel { try colors.setChannelColor(rgb, channelID: channel, periodID: key) }
+                    else { try colors.setGlobalColor(rgb, periodID: key) }
+                }
+            }.frame(width: 21, height: 21)
+            Text(verbatim: period.label).lineLimit(1).minimumScaleFactor(0.7).foregroundStyle(tint)
+            if hasOverride {
+                Spacer(minLength: 0)
+                Button {
+                    save {
+                        if let channel { try colors.resetChannelColor(channelID: channel, periodID: key) }
+                        else { try colors.resetGlobalColor(periodID: key) }
+                    }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward.circle").frame(width: 15, height: 18)
+                }.buttonStyle(.plain).accessibilityLabel("还原 \(title)")
+            }
+        }
+        .frame(width: 70, height: 24, alignment: .leading)
+        .help(title)
+    }
+
+    private func save(_ update: () throws -> Void) {
+        do { try update(); error = nil }
+        catch { self.error = "无法保存配色，请检查本机文件权限。" }
+    }
+}
+
+private struct PeriodWell: NSViewRepresentable {
+    let title: String
+    let tint: Color
+    let change: (PeriodRGB) -> Void
+    @Environment(\.isEnabled) private var enabled
+
+    final class Well: NSColorWell {
+        private static weak var panelOwner: Well?
+        var change: ((PeriodRGB) -> Void)?
+
+        // AppKit normally allows Shift-click to bind multiple wells to one color panel.
+        override func activate(_ exclusive: Bool) {
+            super.activate(true)
+            Self.panelOwner = self
+        }
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            if Self.panelOwner !== self { Self.panelOwner?.dismiss() }
+            if NSApp.activationPolicy() != .prohibited { NSApp.activate() }
+            super.mouseDown(with: event)
+        }
+
+        @objc func picked() {
+            if let rgb = PeriodRGB(color) { change?(rgb) }
+        }
+
+        func dismiss() {
+            // The minimal popover is owned by AppKit. Only an active well owns the shared panel.
+            guard Self.panelOwner === self, isActive else { return }
+            Self.panelOwner = nil
+            deactivate()
+            if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.orderOut(nil) }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { dismiss() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            dismiss()
+        }
+    }
+
+    func makeNSView(context: Context) -> Well {
+        let well = Well(frame: .zero)
+        well.colorWellStyle = .minimal
+        well.supportsAlpha = false
+        well.isContinuous = true
+        well.target = well
+        well.action = #selector(Well.picked)
+        return well
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Well, context: Context) -> CGSize? {
+        CGSize(width: 21, height: 21)
+    }
+
+    func updateNSView(_ well: Well, context: Context) {
+        well.setAccessibilityLabel(title)
+        well.isEnabled = enabled
+        well.change = change
+        let color = tint == .secondary ? NSColor.secondaryLabelColor : NSColor(tint)
+        if PeriodRGB(well.color) != PeriodRGB(color) { well.color = color }
+    }
+
+    static func dismantleNSView(_ well: Well, coordinator: ()) {
+        well.change = nil
+        well.dismiss()
     }
 }
