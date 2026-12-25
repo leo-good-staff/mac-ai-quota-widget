@@ -71,6 +71,20 @@ class GaugeDatum:
 
 
 @dataclass(frozen=True)
+class AccountReading:
+    key: str
+    label: str
+    gauges: list[GaugeDatum]
+    credits: str | None
+    badge: str | None
+    stale: bool
+    default: bool
+    identity_verified: bool = False
+    claim_digest: str | None = None
+    error_code: str = ""
+
+
+@dataclass(frozen=True)
 class ChannelQuota:
     id: str
     name: str
@@ -79,6 +93,17 @@ class ChannelQuota:
     is_stale: bool = False
     badge: str | None = None
     symbol: str = ""
+    accounts: tuple[AccountReading, ...] = ()
+    selected_key: str = ""
+    account_label: str = ""
+    account_mode: str = ""  # "anonymous_single" | "verified_multi" | "unverified_multi" | ""
+    identity_verified: bool = False
+    claim_digest: str | None = None
+    quota_scope: str = "single_only"
+    manage_mode: str = "local_registry"
+    isolation_verified: bool = False
+    supports_add_remove: bool = False
+    channel_isolation_unverified: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +121,8 @@ class PreviewEntry:
     score: float | None
     quota_pct: float | None
     quota_state: str
+    candidate_key: str = ""
+    account: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +151,8 @@ class CandidateEntry:
     effort: str | None = None
     channel: str | None = None
     fast: bool = False
+    candidate_key: str = ""
+    account: str = ""
 
 
 @dataclass(frozen=True)
@@ -178,6 +207,9 @@ class AOSnapshot:
     omitted_count: int = 0
     health: HealthStatus | None = None
     kimi_monthly_reset_at: datetime | None = None
+    pools_path: str = ""
+    pools_revision: str = ""
+    pools_source_mismatch: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -353,10 +385,211 @@ def _gauges(raw: Any, spec: ChannelMeta | None, now: datetime) -> list[GaugeDatu
     return [gauges[k] for k in periods if k in gauges] if spec else list(gauges.values())
 
 
+def account_key(raw: Any) -> str:
+    key = _text(raw)
+    return key if _VALID_PROVIDER_ID_RE.fullmatch(key) and not re.search("[0-9a-f]{16}", key) else ""
+
+
+def public_text(raw: Any) -> str:
+    text = _text(raw, 96)
+    return "" if re.search(r"@|[0-9a-f]{16}|external_ref|sk-|bearer |(?:token|cookie|key)[=:]", text, re.I) else text
+
+
+def account_text(raw: Any) -> str:
+    text = public_text(raw)
+    return text if re.fullmatch(r"[\w .()·-]+", text) else ""
+
+
+def account_label(row: dict, key: str) -> str:
+    alias = account_text(row.get("alias") or row.get("account_alias"))
+    org = account_text(row.get("org_name"))
+    return " · ".join(filter(None, (alias or key, org)))
+
+
+_CLAIM_DIGEST_RE = re.compile(r"^v1:[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}$")
+
+
+def claim_digest(raw: Any, *, identity_verified: bool) -> str | None:
+    if not identity_verified or not isinstance(raw, str):
+        return None
+    return raw if _CLAIM_DIGEST_RE.fullmatch(raw) else None
+
+
+def view_selection_path(cid: str) -> Path:
+    return daemon_config_dir() / "view-selection" / "local" / f"{cid}.json"
+
+
+def _ensure_local_view_dir(path: Path) -> None:
+    legacy_dir = path.parent.parent
+    created_legacy = not legacy_dir.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if created_legacy:
+        try:
+            os.chmod(legacy_dir, 0o700)
+        except OSError:
+            pass
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+
+
+def _account_mode_label(channel: ChannelQuota) -> str:
+    if channel.account_mode == "anonymous_single":
+        return "当前单号（匿名/未证多号）"
+    if channel.account_mode == "verified_multi":
+        return "逐号已证"
+    if channel.account_mode == "unverified_multi":
+        return "未证多号"
+    return ""
+
+
+def read_view(cid: str) -> str | None:
+    path = view_selection_path(cid)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        return ""
+    if (isinstance(doc, dict) and type(doc.get("version")) is int and doc["version"] == 1
+            and parse_iso(doc.get("updated_at"))):
+        return account_key(doc.get("account_key"))
+    return ""
+
+
+def _reading(row: dict, spec: ChannelMeta | None, now: datetime, key: str = "") -> AccountReading:
+    badges = {"timeout": "刷新超时", "auth_required": "需重登", "error": "同步异常",
+              "network": "同步异常", "parse": "同步异常", "limits_missing": "余量未知",
+              "auth_blocked": "认证异常", "signed_out": "需重登", "unauthorized": "认证异常",
+              "broken": "认证异常", "account_missing": "账号缺失", "unsupported": "不支持",
+              "unknown": "余量未知", "isolation_unverified": "隔离未证"}
+    gauges = _gauges(row.get("gauges"), spec, now)
+    credits = row.get("credits")
+    text = None
+    if isinstance(credits, dict):
+        left, total = credits.get("remaining"), credits.get("total")
+        if (type(left) in (int, float) and type(total) in (int, float)
+                and 0 <= left < 2**63 and 0 < total < 2**63):
+            text = format_full_credits(left, total)
+    error_code = _text(row.get("error_code"))
+    status = _text(row.get("status"))
+    iso_unverified = error_code == "isolation_unverified" or status == "isolation_unverified"
+    verified = (row.get("identity_verified") is True) and not iso_unverified
+    if iso_unverified or (key and not verified):
+        gauges = []
+        text = None
+    badge = badges.get(error_code) or badges.get(status)
+    if key and not verified and not badge:
+        badge = "未证"
+    elif key and not gauges and not text and not badge:
+        badge = "余量未知"
+    digest = claim_digest(row.get("claim_digest"), identity_verified=verified)
+    return AccountReading(key, account_label(row, key) if key else "", gauges, text, badge,
+                          status == "stale", row.get("is_default") is True,
+                          identity_verified=verified, claim_digest=digest, error_code=error_code)
+
+
+def _channel_reading(
+    ch: dict,
+    cid: str,
+    spec: ChannelMeta | None,
+    now: datetime,
+    owner: DaemonProviderMeta | None = None,
+) -> ChannelQuota:
+    name = spec.name if spec else _text(ch.get("name")) or cid
+    symbol = spec.symbol if spec else ""
+    cap_kwargs = (
+        dict(
+            quota_scope=owner.quota_scope,
+            manage_mode=owner.manage_mode,
+            isolation_verified=owner.isolation_verified,
+            supports_add_remove=owner.supports_add_remove,
+        )
+        if owner is not None
+        else {}
+    )
+    members = {}
+    accounts_error = _text(ch.get("accounts_error"))
+    duplicate_invalid = False
+    invalid = bool(ch.get("accounts_error"))
+    seen = set()
+    for row in _array(ch.get("accounts")):
+        key = account_key(row.get("account_key")) if isinstance(row, dict) else ""
+        if not key or key in seen:
+            invalid = True
+            duplicate_invalid = True
+            members.pop(key, None)
+            continue
+        seen.add(key)
+        if row.get("error_code") == "account_missing" or row.get("status") == "account_missing":
+            continue
+        members[key] = _reading(row, spec, now, key)
+    provider_iso_unverified = bool(
+        owner and owner.capabilities_declared
+        and owner.quota_scope == "multi_isolated" and not owner.isolation_verified
+    )
+    channel_iso_unverified = (accounts_error == "isolation_unverified") or provider_iso_unverified
+    saved = read_view(cid)
+    if invalid or saved == "":
+        if accounts_error == "isolation_unverified":
+            return ChannelQuota(
+                cid, name, [], badge="隔离未证", symbol=symbol, accounts=tuple(members.values()),
+                account_label="账号列表异常" if duplicate_invalid else "隔离未证",
+                account_mode="unverified_multi",
+                channel_isolation_unverified=True, **cap_kwargs,
+            )
+        return ChannelQuota(
+            cid, name, [], badge="隔离未证" if channel_iso_unverified else None,
+            symbol=symbol, accounts=tuple(members.values()),
+            account_label="账号列表异常" if invalid else "选择文件损坏",
+            account_mode="unverified_multi" if invalid or "accounts" in ch else "",
+            channel_isolation_unverified=channel_iso_unverified, **cap_kwargs,
+        )
+    # An unregistered single account has neither a directory nor a top-level identity.
+    identity_fields = ("account_key", "account_fp8", "org_id", "identity_verified")
+    if ("accounts" not in ch and not any(k in ch for k in identity_fields)
+            and "account_missing" not in (ch.get("status"), ch.get("error_code"))):
+        current = _reading(ch, spec, now)
+        return ChannelQuota(
+            cid, name, current.gauges, current.credits, current.stale, current.badge,
+            symbol, (), "", "", account_mode="anonymous_single",
+            identity_verified=False, claim_digest=None,
+            channel_isolation_unverified=False, **cap_kwargs,
+        )
+    if len(members) == 1:
+        current = next(iter(members.values()))
+    else:
+        default = account_key(ch.get("account_key"))
+        if default not in members:
+            default = next((k for k, item in members.items() if item.default), "")
+        current = members.get(default if saved is None else saved)
+        if current is None:
+            return ChannelQuota(
+                cid, name, [], badge="隔离未证" if channel_iso_unverified else None,
+                symbol=symbol, accounts=tuple(members.values()),
+                account_label="所选账号已移除", account_mode="unverified_multi",
+                channel_isolation_unverified=channel_iso_unverified, **cap_kwargs,
+            )
+    label = current.label if len(members) > 1 else ""
+    if label and sum(item.label == label for item in members.values()) > 1:
+        label = f"{current.key} · {label}"
+    badge = current.badge or ("隔离未证" if channel_iso_unverified else None)
+    verified = current.identity_verified and not channel_iso_unverified and badge != "隔离未证"
+    gauges = [] if (channel_iso_unverified or not verified) else current.gauges
+    credits = None if (channel_iso_unverified or not verified) else current.credits
+    mode = "verified_multi" if verified else "unverified_multi"
+    digest = current.claim_digest if verified else None
+    return ChannelQuota(
+        cid, name, gauges, credits, current.stale, badge,
+        symbol, tuple(members.values()), current.key, label,
+        account_mode=mode, identity_verified=verified, claim_digest=digest,
+        channel_isolation_unverified=channel_iso_unverified, **cap_kwargs,
+    )
+
+
 def parse_v2(root: dict[str, Any], now: datetime) -> WidgetSnapshot:
     cards = []
-    badges = {"timeout": "刷新超时", "auth_required": "需重登", "error": "同步异常",
-              "network": "同步异常", "parse": "同步异常"}
     registry = parse_provider_registry(root)
     owners = {cid: p for p in (*DEFAULT_DAEMON_REGISTRY, *registry) for cid in p.channel_ids or (p.id,)}
     declared = {p.id for p in registry if p.channels}
@@ -375,17 +608,7 @@ def parse_v2(root: dict[str, Any], now: datetime) -> WidgetSnapshot:
             continue
         seen.add(cid)
         spec = owner.channels.get(cid) if owner and owner.id in declared else None
-        gauges = _gauges(ch.get("gauges"), spec, now)
-        credits = ch.get("credits")
-        text = None
-        if isinstance(credits, dict):
-            left, total = credits.get("remaining"), credits.get("total")
-            if (type(left) in (int, float) and type(total) in (int, float)
-                    and 0 <= left < 2**63 and 0 < total < 2**63):
-                text = format_full_credits(left, total)
-        badge = badges.get(_text(ch.get("error_code"))) or badges.get(_text(ch.get("status")))
-        cards.append(ChannelQuota(cid, spec.name if spec else _text(ch.get("name")) or cid, gauges, text,
-                                  ch.get("status") == "stale", badge, spec.symbol if spec else ""))
+        cards.append(_channel_reading(ch, cid, spec, now, owner=owner))
     auto = root.get("auto_refresh")
     return WidgetSnapshot(parse_iso(root.get("generated_at")), cards,
                           not isinstance(auto, dict) or auto.get("enabled") is not False)
@@ -624,6 +847,14 @@ def parse_health(root: dict[str, Any] | None) -> HealthStatus | None:
     )
 
 
+def runtime_account(item: dict) -> str:
+    identity = _text(item.get("candidate_key"), 512)
+    if not identity:
+        return ""
+    key = account_key(identity.rpartition("|")[2])
+    return account_label(item, key) if key else ""
+
+
 def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotationPool:
     raw_preview = rot_dict.get("preview") if isinstance(rot_dict.get("preview"), list) else []
     preview: list[PreviewEntry] = []
@@ -635,6 +866,8 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
             continue
         preview.append(
             PreviewEntry(
+                candidate_key=_text(item.get("candidate_key"), 512),
+                account=runtime_account(item),
                 step=int(item.get("step", idx)) if isinstance(item.get("step"), int) else idx,
                 model=model,
                 provider=str(item.get("provider") or ""),
@@ -672,6 +905,8 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
         candidates.append(
             CandidateEntry(
                 model=model,
+                candidate_key=_text(item.get("candidate_key"), 512),
+                account=runtime_account(item),
                 provider=str(item.get("provider") or ""),
                 weight=as_float(item.get("weight")),
                 used=int(item.get("used", 0)) if isinstance(item.get("used"), int) else 0,
@@ -827,6 +1062,9 @@ def parse_ao_snapshot(
 
     return AOSnapshot(
         online=True,
+        pools_path=_text(root.get("pools_path"), 4096),
+        pools_revision=_text(root.get("pools_revision"), 128),
+        pools_source_mismatch=root.get("error") == "POOLS_SOURCE_MISMATCH",
         generated_at=generated_at,
         next_model=next_model,
         next_model_remaining=next_remaining,
@@ -1087,6 +1325,31 @@ def _render_provider_card(
         title_line.append(" (陈旧)", style="bright_black")
     lines.append(_pad_card_line(title_line, inner_width, soft_indent))
 
+    mode_label = _account_mode_label(channel)
+    if channel.account_label:
+        label = Text(channel.account_label, style="cyan" if channel.selected_key else "yellow")
+        show_inline_mode = bool(channel.selected_key and mode_label)
+        if show_inline_mode and cell_len(channel.account_label) + 3 + cell_len(mode_label) <= inner_width:
+            label.append(" · ", style="grey50")
+            label.append(mode_label, style="#33CC73" if channel.account_mode == "verified_multi" else "yellow")
+            lines.append(_pad_card_line(label, inner_width, soft_indent))
+        else:
+            label.truncate(inner_width, overflow="ellipsis")
+            lines.append(_pad_card_line(label, inner_width, soft_indent))
+            if show_inline_mode:
+                m_line = Text(mode_label, style="#33CC73" if channel.account_mode == "verified_multi" else "yellow")
+                m_line.truncate(inner_width, overflow="ellipsis")
+                lines.append(_pad_card_line(m_line, inner_width, soft_indent))
+    elif mode_label:
+        m_style = (
+            "#33CC73"
+            if channel.account_mode == "verified_multi"
+            else ("yellow" if channel.account_mode == "unverified_multi" else "grey62")
+        )
+        m_line = Text(mode_label, style=m_style)
+        m_line.truncate(inner_width, overflow="ellipsis")
+        lines.append(_pad_card_line(m_line, inner_width, soft_indent))
+
     for g in channel.gauges:
         row = Text()
         row.append(f"{g.period:<2}", style="grey74")
@@ -1272,7 +1535,7 @@ def _translate_candidate_pacing(p: PacingInfo | None) -> tuple[str, str]:
 
 def _translate_candidate_status(c: CandidateEntry) -> tuple[str, str]:
     if not c.eligible:
-        reason = c.skip_reason or "不可用"
+        reason = public_text(c.skip_reason) or "不可用"
         return (f"跳过:{reason}", "#F56157")
     if c.routing_effect == "unknown" or c.quota_state == "unknown":
         return ("未知", "bright_black")
@@ -1345,6 +1608,8 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
             omitted_count=ao.omitted_count,
         )
 
+    cands = active_pool.candidates if active_pool else []
+    labels = {c.candidate_key: c.account for c in cands if c.candidate_key and c.account}
     next_items = (active_pool.preview if active_pool else [])[:5]
     next_line = Text()
     next_line.append("Next 5: ", style="bold grey78")
@@ -1355,6 +1620,9 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
             if idx > 0:
                 next_line.append("  →  ", style="grey50")
             name = short_model_name(p.model) or p.model
+            account = labels.get(p.candidate_key, p.account)
+            if account:
+                name += f" · {account}"
             pct = f"{p.quota_pct:.0f}%" if p.quota_pct is not None else "--"
             style = "bold cyan" if idx == 0 else "white"
             next_line.append(f"{p.step}. {name} ", style=style)
@@ -1364,7 +1632,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         box=box.SIMPLE_HEAD,
         expand=True,
         pad_edge=False,
-        padding=(0, 1),
+        padding=(0, 0 if labels else 1),
         header_style="bold grey74",
     )
     table.add_column("模型", overflow="ellipsis", no_wrap=True, ratio=2)
@@ -1377,7 +1645,6 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
     table.add_column("配速", justify="left", overflow="ellipsis", no_wrap=True)
     table.add_column("状态", justify="left", no_wrap=True)
 
-    cands = active_pool.candidates if active_pool else []
     for c in cands:
         w_str = f"{c.weight:g}" if c.weight is not None else "--"
         think_str = _format_candidate_thinking(c)
@@ -1386,7 +1653,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         pace_str, pace_style = _translate_candidate_pacing(c.pacing)
         status_str, status_style = _translate_candidate_status(c)
         table.add_row(
-            c.model,
+            Text(f"{c.account} · {c.model}" if c.account else c.model),
             c.provider,
             w_str,
             Text(think_str, style="#2DD4BF" if c.fast else ("white" if c.effort else "bright_black")),
@@ -1511,7 +1778,7 @@ def build_details_panel(ao: AOSnapshot, active_tab: int, selected_role: str = "w
     )
 
 
-def build_footer(status_msg: str | None = None, online: bool = True, editable: bool = False) -> Table:
+def build_footer(status_msg: str | None = None, online: bool = True, editable: bool = False, accounts: bool = False) -> Table:
     hints = Text()
     pairs = [
         ("[r]", " 刷新快照  "),
@@ -1523,6 +1790,9 @@ def build_footer(status_msg: str | None = None, online: bool = True, editable: b
         ("[s]", " 采集设置  "),
         ("[q]", " 退出"),
     ]
+    if accounts:
+        pairs[2] = ("[p]", " 自动刷新开关  ")
+        pairs.insert(1, ("[a]", " 账号  "))
     if editable and online:
         pairs.insert(-1, ("[m]", " 模型池  "))
     for key, desc in pairs:
@@ -1574,6 +1844,11 @@ class DaemonProviderMeta:
     aliases: tuple[str, ...] = ()
     channel_ids: tuple[str, ...] = ()
     channels: dict[str, ChannelMeta] = field(default_factory=dict)
+    quota_scope: str = "single_only"
+    manage_mode: str = "local_registry"
+    isolation_verified: bool = False
+    supports_add_remove: bool = False
+    capabilities_declared: bool = False
 
 
 SETTINGS_SAVED_HINT = "已保存 · 守护进程自动热生效（无需重启）"
@@ -1693,6 +1968,14 @@ def parse_provider_registry(root: dict[str, Any] | None) -> list[DaemonProviderM
         for ch in _array(row.get("channels")):
             if isinstance(ch, dict) and ch.get("id") in ids and (meta := _channel_meta(ch)):
                 channels.setdefault(ch["id"], meta)
+        cap_keys = ("quota_scope", "manage_mode", "isolation_verified", "supports_add_remove")
+        capabilities_declared = any(k in row for k in cap_keys)
+        raw_scope = row.get("quota_scope")
+        quota_scope = raw_scope if raw_scope in ("single_only", "multi_isolated") else "single_only"
+        raw_manage = row.get("manage_mode")
+        manage_mode = "local_registry" if raw_manage in (None, "local_registry") else ""
+        isolation_verified = (quota_scope == "multi_isolated") and (row.get("isolation_verified") is True)
+        supports_add_remove = (quota_scope == "multi_isolated") and (row.get("supports_add_remove") is True)
         result.append(DaemonProviderMeta(
             id=pid, display_name=_text(row.get("display_name")) or (old.display_name if old else pid.title()),
             default_lane="slow" if row.get("default_lane") == "slow" else "fast",
@@ -1701,6 +1984,9 @@ def parse_provider_registry(root: dict[str, Any] | None) -> list[DaemonProviderM
             aliases=tuple(a for a in aliases[:16] if isinstance(a, str) and _VALID_PROVIDER_ID_RE.fullmatch(a)
                           and owners.get(a, pid) == pid),
             channel_ids=ids, channels=channels,
+            quota_scope=quota_scope, manage_mode=manage_mode,
+            isolation_verified=isolation_verified, supports_add_remove=supports_add_remove,
+            capabilities_declared=capabilities_declared,
         ))
     return result
 
@@ -2095,7 +2381,8 @@ def build_renderable(
     ]
     if not compact and ao.online:
         items.append(build_details_panel(ao, active_tab=active_tab, selected_role=selected_role))
-    items.append(build_footer(status_msg=status_msg, online=ao.online, editable=editable))
+    items.append(build_footer(status_msg=status_msg, online=ao.online, editable=editable,
+                              accounts=any(ch.account_label for ch in widget.channels)))
     return Group(*items)
 
 
@@ -2204,13 +2491,27 @@ def save_pool(ao_url: str, change: dict) -> tuple[dict | None, str]:
         except urllib.error.HTTPError as exc:
             if exc.code == 400:
                 with exc:
-                    return None, json.load(exc).get("error", "提交失败")
+                    return None, public_text(json.load(exc).get("error")) or "提交失败"
             raise
         if result.get("ok") and isinstance(result.get("pools"), dict):
             return result["pools"], "已保存"
     except (OSError, ValueError, AttributeError):
         pass
     return None, "未确认保存结果，请刷新后检查"
+
+
+def binding_error(member: dict) -> str:
+    if member.get("quota_scope") == "single_only":
+        return "单账号来源不支持固定账号"
+    if member.get("exec_scope") not in ("native_selectable", "isolated_exec"):
+        return "仅查看，不能固定账号执行"
+    if member.get("runtime_lock_basis") != "platform_native_lock" or member.get("runtime_lock_verified") is not True:
+        return "尚未验证运行期全程锁定，不能固定账号"
+    if member.get("exec_verified") is not True:
+        return "账号执行能力未验证"
+    if member.get("auth_state") in ("signed_out", "broken", "unauthorized", "auth_blocked", "account_missing"):
+        return "账号缺失或认证异常"
+    return ""
 
 
 class PoolPanel:
@@ -2221,6 +2522,7 @@ class PoolPanel:
         self.role = self.roles[0]
         self.index = 0
         self.message = ""
+        self.confirm_delete = False
 
     @property
     def rows(self) -> list[dict]:
@@ -2230,7 +2532,66 @@ class PoolPanel:
     def cycle(items, current):
         return items[(items.index(current) + 1) % len(items)] if current in items else items[0]
 
+    def members(self, channel: str) -> dict[str, dict]:
+        directory = self.data.get("channel_accounts")
+        rows = _array(directory.get(channel)) if isinstance(directory, dict) else []
+        return {key: row for row in rows if isinstance(row, dict)
+                and (key := account_key(row.get("account_key"))) and key != "default"}
+
+    def account_display(self, row: dict) -> tuple[str, str]:
+        channel = row["channel"]
+        members = self.members(channel)
+        raw = row.get("account") or "default"
+        automatic = raw == "default"
+        key = account_key(row.get("resolved_account") if automatic else raw)
+        if automatic and not key:
+            key = next((k for k, m in members.items() if m.get("is_default") is True), "")
+        member = members.get(key, {})
+        label = account_label(member or row, key) if key else ""
+        if label and any(k != key and account_label(m, k) == label for k, m in members.items()):
+            label = f"{key} · {label}"
+        if automatic:
+            label = "自动" + ("→" + label if label else "")
+        cap = self.data["model_capabilities"].get(channel, {}).get(row["model"], {})
+        provider = _text(cap.get("quota_provider"))
+        buckets = member.get("buckets")
+        bucket = buckets.get(provider) if provider and isinstance(buckets, dict) else None
+        pct = bucket.get("remaining_pct") if isinstance(bucket, dict) else None
+        quota = format_percent(pct).strip() if type(pct) in (float, int) and 0 <= pct <= 100 else "未知"
+        return label or "账号缺失", quota
+
+    def next_account(self, row: dict, copy: bool) -> str | None:
+        if "channel_accounts" not in self.data:
+            self.message = "当前桥接版本不支持账号选择"
+            return None
+        members = self.members(row["channel"])
+        current = row.get("account") or "default"
+        choices = ["default", *(k for k, member in members.items() if not binding_error(member))]
+        if len(choices) == 1 and (current == "default" or copy):
+            self.message = next((binding_error(m) for m in members.values()), "没有可执行账号")
+            return None
+        occupied = {r.get("account") or "default" for r in self.rows
+                    if r["enabled"] and row["enabled"] and r["channel"] == row["channel"]
+                    and r["model"] == row["model"]}
+        if copy:
+            occupied.update(("default", row.get("resolved_account")))
+        start = choices.index(current) + 1 if current in choices else 0
+        for key in choices[start:] + choices[:start]:
+            if key != current and key not in occupied:
+                return key
+        self.message = "没有其他可用账号，不能重复启用相同配置"
+        return None
+
+    def source_matches(self, ao: AOSnapshot) -> bool:
+        if not ao.online or ao.pools_source_mismatch:
+            return False
+        if ao.pools_path:
+            return ao.pools_path == self.data.get("pools_path")
+        # Only legacy single-account bridges omit source metadata on both endpoints.
+        return not ao.pools_revision and "pools_path" not in self.data and "channel_accounts" not in self.data
+
     def handle(self, key: str, url: str) -> bool:
+        confirm, self.confirm_delete = self.confirm_delete, False
         self.message = ""
         if key in ("[", "]"):
             step = 1 if key == "]" else -1
@@ -2244,7 +2605,22 @@ class PoolPanel:
             return True
         row = self.rows[self.index]
         change = dict(role=self.role, action="update", index=row["index"], revision=self.data.get("revision"))
-        if key == "e":
+        if key in ("a", "A"):
+            account = self.next_account(row, copy=key == "A")
+            if not account:
+                return True
+            change["account"] = account
+            if key == "A":
+                del change["index"]
+                change.update(action="add", **{field: row.get(field) for field in
+                              ("channel", "model", "weight", "enabled", "effort", "fast")})
+        elif key == "d":
+            if not confirm:
+                self.confirm_delete = True
+                self.message = "再按 d 删除当前行，其他键取消"
+                return True
+            change["action"] = "delete"
+        elif key == "e":
             efforts = row["allowed_efforts"]
             if row["effort_mode"] == "none" or not efforts:
                 self.message = row["effort_hint"]
@@ -2279,8 +2655,45 @@ class PoolPanel:
                 change["effort"] = row.get("effort") if row.get("effort") in options else options[0]
         else:
             return True
+        if not change["revision"]:
+            self.message = "缺少模型池版本，请重新打开"
+            return True
+        account = change.get("account", row.get("account")) or "default"
+        if account != "default" and change["action"] != "delete" and change.get("enabled") is not False:
+            if change.get("channel", row["channel"]) != row["channel"]:
+                self.message = "固定账号不可跨来源，请先切回自动"
+                return True
+            member = self.members(row["channel"]).get(account_key(account))
+            self.message = binding_error(member) if member else "固定账号已不可用"
+            if self.message:
+                return True
+        old_path = self.data.get("pools_path")
+        latest = load_pools(url)
+        preview = parse_ao_snapshot(fetch_json_no_proxy(ao_endpoints(url)[0]))
+        if (not latest or not self.source_matches(preview) or latest.get("pools_path") != old_path
+                or (not old_path and "channel_accounts" in latest)):
+            self.message = "预览和编辑配置来源不一致，无法保存"
+            return False
+        if latest.get("revision") != change["revision"] or (
+            preview.pools_revision and preview.pools_revision != change["revision"]
+        ):
+            self.message = "模型池版本已变更，请刷新后重试"
+            return False
+        if old_path:
+            change["pools_path"] = old_path
         data, self.message = save_pool(url, change)
         self.data = data or load_pools(url)
+        if self.data and old_path and self.data.get("pools_path") != old_path:
+            self.message = "模型池配置来源不一致，无法确认保存"
+            return False
+        if data and "account" in change:
+            index = len(self.rows) - 1 if change["action"] == "add" else row["index"]
+            saved = next((r for r in self.rows if r["index"] == index), None)
+            if (not saved or (saved.get("account") or "default") != account
+                    or saved["model"] != row["model"] or saved["channel"] != row["channel"]):
+                self.message = "账号回读不一致，无法确认保存"
+            elif change["action"] == "add":
+                self.index = len(self.rows) - 1
         if not self.data:
             return False
         self.index = min(self.index, max(0, len(self.rows) - 1))
@@ -2288,23 +2701,72 @@ class PoolPanel:
 
     def render(self) -> Group:
         table = Table.grid(expand=True, padding=(0, 1))
-        for name in ("状态", "来源", "模型", "强度", "权重", "Fast"):
-            table.add_column(ratio=3 if name == "模型" else (2 if name == "来源" else 1),
+        show_accounts = bool(self.data.get("channel_accounts")) or any(r.get("account") for r in self.rows)
+        names = ["状态", "来源", "模型", *(["账号", "余量"] if show_accounts else []), "强度", "权重", "Fast"]
+        for name in names:
+            table.add_column(ratio={"模型": 4, "账号": 5, "来源": 3}.get(name),
                              no_wrap=True, overflow="ellipsis")
-        table.add_row("状态", "来源", "模型", "强度", "权重", "Fast", style="bold cyan")
+        table.add_row(*names, style="bold cyan")
         height = max(1, shutil.get_terminal_size().lines - 9)
         start = max(0, self.index - height + 1)
         for i, row in enumerate(self.rows[start:start + height], start):
             style = "reverse" if i == self.index else ("" if row["enabled"] else "dim")
             table.add_row(("› " if i == self.index else "  ") + ("启用" if row["enabled"] else "停用"),
-                          Text(row["channel"]), Text(row["model"]), Text(row.get("effort") or "—"),
+                          Text(row["channel"]), Text(row["model"]),
+                          *(map(Text, self.account_display(row)) if show_accounts else ()),
+                          Text(row.get("effort") or "—"),
                           f'{row["weight"]:g}', ("开" if row["fast"] else "关") if row["supports_fast"] else "—",
                           style=style)
         return Group(
             Panel(table, title=f"模型池配置 · {self.role.title()} · {len(self.rows)}", border_style="cyan"),
             Text(self.message or ("即时保存" if self.rows else "暂无候选"), style="yellow"),
             Text("[ / ] 角色   ↑↓ 或 j/k 选择   空格 启停   -/+ 权重   e 思考强度"),
-            Text("c 来源   n 模型   f Fast   m / Esc / q 返回"),
+            Text("c 来源   n 模型   f Fast   d 删除   m / Esc / q 返回"),
+            *([Text("a 切换账号   A 复制为异号行", style="cyan")] if show_accounts else []),
+        )
+
+
+class AccountPanel:
+    def __init__(self, channel: ChannelQuota):
+        self.channel_id = channel.id
+        self.key = channel.selected_key
+        self.message = ""
+
+    def render(self, widget: WidgetSnapshot, status: str | None) -> Group:
+        ch = next((c for c in widget.channels if c.id == self.channel_id), None)
+        if ch is None:
+            return Group(Text("渠道已移除 · Esc 返回", style="yellow"))
+        table = Table.grid(expand=True, padding=(0, 1))
+        for ratio in (3, 2, 3):
+            table.add_column(ratio=ratio, no_wrap=True, overflow="ellipsis")
+        table.add_row("账号 / 组织", "标识", "余量", style="bold cyan")
+        rows = ch.accounts
+        index = next((i for i, r in enumerate(rows) if r.key == self.key), -1)
+        position = f"{index + 1}/{len(rows)}" if index >= 0 else f"{len(rows)} 项"
+        height = max(1, shutil.get_terminal_size().lines - 8)
+        start = max(0, index - height + 1)
+        for row in rows[start:start + height]:
+            prefix = "● " if row.key == ch.selected_key else "  "
+            row_iso_blocked = (
+                ch.channel_isolation_unverified
+                or row.badge == "隔离未证"
+                or row.error_code == "isolation_unverified"
+            )
+            row_blocked = row_iso_blocked or not row.identity_verified
+            quota = [] if row_blocked else [f"{g.period} {format_percent(g.remaining).strip()}" for g in row.gauges]
+            credits = None if row_blocked else row.credits
+            row_state = row.badge or (
+                "隔离未证" if row_iso_blocked else ("逐号已证" if row.identity_verified else "未证")
+            )
+            info = [row_state, "陈旧" if row.stale else "", *quota, credits]
+            table.add_row(Text(prefix + row.label), Text(row.key), Text("  ".join(filter(None, info))),
+                          style="reverse" if row.key == self.key else "")
+        mode_label = _account_mode_label(ch)
+        title_parts = [f"账号 · {ch.name} · {ch.id}", *([mode_label] if mode_label else []), "本地视图", position]
+        return Group(
+            Panel(table, title=Text(" · ".join(title_parts)), border_style="cyan"),
+            Text(self.message or status or f"当前查看  {ch.account_label or ch.selected_key}", style="yellow"),
+            Text("[ / ] 渠道   ↑↓ 或 j/k 选择   Enter 切看   r 更新此账号   Esc 返回"),
         )
 
 
@@ -2340,6 +2802,7 @@ class TUIController:
 
         self.pools = load_pools(ao_url) if self.ao.online else None
         self.pool_panel: PoolPanel | None = None
+        self.account_panel: AccountPanel | None = None
         self.settings_open = False
         self.settings_row = 0
         self.settings_status: str | None = None
@@ -2445,6 +2908,49 @@ class TUIController:
                 proc.kill()
         return ok, detail
 
+    def refresh_account(self, cid: str, key: str) -> None:
+        with self.lock:
+            if self.probing:
+                return
+            self.probing = True
+            self.probe_progress = f"更新中 · {cid} · {key}"
+
+        def worker() -> None:
+            message = "账号更新失败"
+            try:
+                daemon = Path.home() / ".local/bin/ai-quota-daemon"
+                result = subprocess.run(
+                    [str(daemon), "refresh-now", "--provider", cid, "--account", key, "--json"],
+                    env=_clean_subprocess_env(), stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=90, check=True,
+                )
+                root = json.loads(result.stdout)
+                if isinstance(root, dict) and root.get("schema_version") == 2 and isinstance(root.get("channels"), list):
+                    widget = parse_widget_snapshot(root)
+                    channel = next((ch for ch in widget.channels if ch.id == cid), None)
+                    if channel:
+                        with self.lock:
+                            self.widget = widget
+                        target = next((row for row in channel.accounts if row.key == key), None)
+                        if target:
+                            message = f"{cid} · {key} · {target.badge or '已更新'}"
+                        elif not channel.selected_key and channel.account_label:
+                            message = channel.account_label
+                        else:
+                            message = "更新失败，未返回所选账号"
+            except subprocess.TimeoutExpired:
+                message = "账号更新超时"
+            except (OSError, subprocess.CalledProcessError, ValueError):
+                pass
+            finally:
+                self.set_status(message)
+                with self.lock:
+                    self.probing = False
+                    self.probe_progress = None
+                self.wake_event.set()
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def trigger_probe_all(self) -> None:
         with self.lock:
             if self.probing:
@@ -2539,6 +3045,45 @@ class TUIController:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def handle_account_key(self, panel: AccountPanel, key: str) -> bool:
+        if key == "CTRL_C":
+            return False
+        channels = [ch for ch in self.widget.channels if ch.account_label]
+        if key in ("a", "ESC", "q") or not channels:
+            self.account_panel = None
+            return True
+        panel.message = ""
+        i = next((i for i, ch in enumerate(channels) if ch.id == panel.channel_id), -1)
+        if key in ("[", "]"):
+            ch = channels[(i + (1 if key == "]" else -1)) % len(channels)]
+            self.account_panel = AccountPanel(ch)
+            return True
+        if i < 0:
+            return True
+        ch = channels[i]
+        keys = [row.key for row in ch.accounts]
+        if keys and key in ("UP", "k", "DOWN", "j"):
+            step = 1 if key in ("DOWN", "j") else -1
+            pos = keys.index(panel.key) if panel.key in keys else (-1 if step == 1 else 0)
+            panel.key = keys[(pos + step) % len(keys)]
+        elif panel.key not in keys:
+            panel.message = "请重新选择账号"
+        elif key == "r":
+            self.refresh_account(ch.id, panel.key)
+        elif key in ("\r", "\n", "ENTER"):
+            try:
+                target = view_selection_path(ch.id)
+                _ensure_local_view_dir(target)
+                _atomic_write_json(target,
+                                   dict(version=1, account_key=panel.key,
+                                        updated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            except OSError:
+                panel.message = "无法保存查看选择"
+                return True
+            self.account_panel = None
+            self.widget = load_widget_snapshot(self.snapshot_path, self.manual_snapshot_path)
+        return True
+
     def handle_key(self, key: str) -> bool:
         """Handles one keypress. Returns False when the TUI should exit."""
         if self.settings_open:
@@ -2550,13 +3095,29 @@ class TUIController:
             if key in ("m", "ESC", "q"):
                 self.pool_panel = None
                 self.refresh_data()
+            elif not panel.source_matches(self.ao):
+                self.pool_panel = None
+                self.set_status("预览和编辑配置来源不一致，无法编辑")
             elif not panel.handle(key, self.ao_url):
                 self.pool_panel = None
                 self.pools = None
                 self.set_status(panel.message)
             return True
+        if self.account_panel is not None:
+            return self.handle_account_key(self.account_panel, key)
+        if key == "a":
+            channel = next((ch for ch in self.widget.channels if ch.account_label), None)
+            if channel:
+                self.account_panel = AccountPanel(channel)
+            return True
         if key == "m" and self.pools:
-            self.pool_panel = PoolPanel(self.pools)
+            panel = PoolPanel(self.pools)
+            if not panel.source_matches(self.ao):
+                self.set_status("预览和编辑配置来源不一致，无法编辑")
+                return True
+            self.pool_panel = panel
+            if self.ao.pools_revision and self.ao.pools_revision != self.pools.get("revision"):
+                self.pool_panel.message = "路由预览版本与当前配置不同，请刷新核对"
             return True
         if key == "s":
             self.open_settings()
@@ -2697,6 +3258,8 @@ class TUIController:
                 )
         status = self.current_status()
         with self.lock:
+            if self.account_panel is not None:
+                return self.account_panel.render(self.widget, status)
             w = self.widget
             a = self.ao
             compact = self.compact

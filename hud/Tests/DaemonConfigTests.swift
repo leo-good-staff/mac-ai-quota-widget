@@ -49,11 +49,11 @@ struct DaemonConfigTests {
         let defaults = DaemonSettings.defaults
         check(defaults.pollingLanes[0].intervalSec == 300, "default fast interval")
         check(defaults.pollingLanes[1].intervalSec == 600, "default slow interval")
-        check(defaults.timeouts["codex"] == 15, "default codex timeout")
-        check(defaults.timeouts["antigravity"] == 45, "default antigravity timeout")
+        check(defaults.timeouts["codex"] == 30, "default codex timeout")
+        check(defaults.timeouts["antigravity"] == 75, "default antigravity timeout")
         check(defaults.timeouts["alibabatokenplan"] == 30, "default bailian timeout")
         check(defaults.retries["antigravity"] == 1, "default antigravity retries")
-        check(defaults.retries["codex"] == 0, "default codex retries")
+        check(defaults.retries["codex"] == 1, "default codex retries")
         check(defaults.providerLanes["antigravity"] == "slow", "default antigravity lane slow")
         check(defaults.providerLanes["codex"] == "fast", "default codex lane fast")
         check(DaemonProviderMeta.builtInDefaults.count == 6, "six built-in providers")
@@ -130,9 +130,9 @@ struct DaemonConfigTests {
         let wildSettings = try? wild.load()
         check(wildSettings?.pollingLanes[0].intervalSec == 300, "out-of-range fast falls back")
         check(wildSettings?.pollingLanes[1].intervalSec == 600, "non-numeric slow falls back")
-        check(wildSettings?.timeouts["codex"] == 15, "out-of-range timeout falls back")
+        check(wildSettings?.timeouts["codex"] == 30, "out-of-range timeout falls back")
         check(wildSettings?.timeouts["antigravity"] == 60, "alias timeout honoured")
-        check(wildSettings?.retries["codex"] == 0, "out-of-range retry falls back")
+        check(wildSettings?.retries["codex"] == 1, "out-of-range retry falls back")
         check(wildSettings?.retries["kimi"] == 2, "valid retry honoured")
         check(wildSettings?.providerLanes["codex"] == "fast", "invalid lane falls back")
         check(wildSettings?.providerLanes["antigravity"] == "fast", "alias lane honoured")
@@ -167,7 +167,7 @@ struct DaemonConfigTests {
         unknownDoc = document(unknown)
         check(unknownDoc["future_flag"] != nil, "reset keeps unknown keys")
         check(number(unknownDoc["fast_interval_sec"]) == 300, "reset restores fast interval")
-        check(number((unknownDoc["provider_timeouts"] as? [String: Any])?["codex"]) == 15,
+        check(number((unknownDoc["provider_timeouts"] as? [String: Any])?["codex"]) == 30,
               "reset restores codex timeout")
         check((unknownDoc["provider_lanes"] as? [String: Any])?["codex"] as? String == "fast",
               "reset restores codex lane")
@@ -245,7 +245,7 @@ struct DaemonConfigTests {
         editor.renameText = "  "
         check(!editor.save() && editor.renameText == "  ", "invalid pending edit retained")
         editor.renameText = " 自定义 "
-        check(editor.save() && editor.timeouts["codex"] == 20, "merge latest timeout")
+        check(editor.save() && editor.timeouts["codex"] == 35, "merge latest timeout")
         for _ in 1...19 { editor.addLane() }
         check(editor.save() && (try? lanes.load())?.pollingLanes.count == 20, "20 lanes round trip")
         check(editor.pollingLanes.first?.name == "自定义", "pending rename trimmed")

@@ -21,7 +21,7 @@ OVERVIEW_SOURCES=(
     Sources/OverviewSession.swift Sources/OverviewCards.swift Sources/OverviewEditor.swift
     Sources/OverviewPanel.swift
 )
-HUD_SOURCES=(Sources/HUDPanel.swift "${OVERVIEW_SOURCES[@]}" Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/CapsuleRings.swift Sources/CapsuleHover.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
+HUD_SOURCES=(Sources/AccountManagerView.swift Sources/AccountViewStore.swift Sources/HUDPanel.swift "${OVERVIEW_SOURCES[@]}" Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/CapsuleRings.swift Sources/CapsuleHover.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
 
 export_registry() {
     local daemon="../ai-quota-daemon"
@@ -78,6 +78,10 @@ run_tests() (
     swiftc -target "$TARGET_TRIPLE" -framework WebKit \
         -o "$BUILD_DIR/CapsuleRingsTests" "${HUD_SOURCES[@]}" Tests/CapsuleRingsTests.swift
     "$BUILD_DIR/CapsuleRingsTests"
+    echo "== building and running account tests =="
+    swiftc -target "$TARGET_TRIPLE" -framework WebKit \
+        -o "$BUILD_DIR/AccountTests" "${HUD_SOURCES[@]}" Tests/AccountTests.swift
+    "$BUILD_DIR/AccountTests"
 )
 
 resolve_sign_identity() {

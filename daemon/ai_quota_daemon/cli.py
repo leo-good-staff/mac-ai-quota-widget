@@ -12,6 +12,7 @@ import sys
 import time
 from typing import Any, Sequence
 
+from .account_runtime import RevocationError, account_command
 from .config import (
     DaemonConfigError,
     config_path,
@@ -21,9 +22,9 @@ from .config import (
     update_daemon_config,
 )
 from .credentials import get_config_dir, resolve_home
-from .runner import default_plugins, run_daemon, run_refresh, update_auto_refresh_metadata
+from .runner import default_plugins, filter_plugins, run_daemon, run_refresh, update_auto_refresh_metadata
 from .scheduler import is_auto_refresh_enabled, is_screen_locked, set_auto_refresh_enabled
-from .store import RefreshLockedError, daemon_log_path, load_snapshot, snapshot_path
+from .store import RefreshLockedError, acquire_refresh_lock, daemon_log_path, load_snapshot, snapshot_path
 
 DEFAULT_LAUNCHD_LABEL = "tech.luban.ai-quota-daemon"
 
@@ -90,6 +91,7 @@ def _cmd_refresh_now(args: argparse.Namespace) -> int:
     try:
         snap = run_refresh(
             provider_filter=args.provider,
+            account=args.account,
             stream=args.stream,
             lock_timeout=0.0,
         )
@@ -102,8 +104,23 @@ def _cmd_refresh_now(args: argparse.Namespace) -> int:
         else:
             sys.stderr.write(f"error: {exc}\n")
         return 2
-    except ValueError as exc:
-        sys.stderr.write(f"error: {exc}\n")
+    except RevocationError as exc:
+        if args.stream or args.json:
+            print(json.dumps({"event": "error", "error": exc.code, "message": str(exc)}, ensure_ascii=False))
+        else:
+            sys.stderr.write(f"error: {exc}\n")
+        return 2
+    except (ValueError, TypeError, OSError) as exc:
+        if args.account is not None and (args.json or args.stream):
+            error = str(exc) if str(exc) in (
+                "unsupported", "account_missing", "registry_invalid", "source_missing",
+                "source_unavailable", "timeout", "parse", "isolation_unverified",
+                "identity_unknown", "identity_conflict",
+                "revocation_snapshot_failed", "revocation_failed", "revocation_registry_failed",
+            ) else "invalid_request"
+            print(json.dumps({"event": "error", "error": error}))
+        else:
+            sys.stderr.write(f"error: {exc}\n")
         return 2
 
     if args.stream:
@@ -112,9 +129,64 @@ def _cmd_refresh_now(args: argparse.Namespace) -> int:
         sys.stdout.write(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2) + "\n")
         return 0
     sys.stdout.write(f"Snapshot updated at {snap.generated_at} -> {snapshot_path()}\n")
+    targets = None
+    if args.account is not None and args.provider:
+        plugin, = filter_plugins(default_plugins(), args.provider)
+        provider = args.provider.strip().casefold()
+        targets = (provider,) if provider in plugin.channel_ids else plugin.channel_ids
     for ch in snap.to_dict()["channels"]:
+        if args.account is not None:
+            if targets and ch["id"] not in targets:
+                continue
+            selected = next((row for row in ch.get("accounts", [])
+                             if row["account_key"] == args.account
+                             or (args.account == "default" and row["is_default"])), None)
+            if not selected:
+                continue
+            ch.update(selected)
         sys.stdout.write(_format_channel_line(ch) + "\n")
     return 0
+
+
+def _cmd_accounts(args: argparse.Namespace) -> int:
+    try:
+        plugin, = filter_plugins(default_plugins(), args.provider)
+        if args.action == "add":
+            result = account_command(
+                plugin,
+                resolve_home(),
+                args.action,
+                args.account,
+                args.alias,
+                codex_home=args.codex_home,
+                gemini_dir=args.gemini_dir,
+            )
+        else:
+            with acquire_refresh_lock():
+                result = account_command(
+                    plugin,
+                    resolve_home(),
+                    args.action,
+                    args.account,
+                    args.alias,
+                    codex_home=args.codex_home,
+                    gemini_dir=args.gemini_dir,
+                )
+    except RefreshLockedError:
+        result = {"accounts": [], "accounts_error": "locked"}
+    except (ValueError, TypeError, OSError) as exc:
+        error = str(exc) if str(exc) in (
+            "registry_invalid", "parse", "revocation_snapshot_failed",
+            "revocation_failed", "revocation_registry_failed",
+            "isolation_unverified", "identity_conflict", "identity_unknown",
+            "invalid_codex_home", "forbidden_path", "source_missing",
+            "source_unavailable", "auth_blocked", "timeout",
+            "account_missing", "invalid_alias", "unsupported",
+        ) else "invalid_request"
+        result = {"accounts": [], "accounts_error": error}
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    failed = "provider_id" not in result or (args.action != "list" and result["accounts_error"])
+    return 2 if failed else 0
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -285,8 +357,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_ref = sub.add_parser("refresh-now", help="Refresh detected providers concurrently")
     p_ref.add_argument("--stream", action="store_true", help="Emit NDJSON progress events")
     p_ref.add_argument("--provider", help="Refresh only a single provider or channel")
+    p_ref.add_argument("--account", help="Commit only this registered account")
     p_ref.add_argument("--json", action="store_true", help="Output final SnapshotV2 JSON")
     p_ref.set_defaults(func=_cmd_refresh_now)
+
+    accounts = sub.add_parser("accounts", help="Inspect or manage independent local accounts")
+    accounts.add_argument("action", choices=("list", "alias", "add", "remove", "default"))
+    accounts.add_argument("--provider", required=True)
+    accounts.add_argument("--account")
+    accounts.add_argument("--alias")
+    accounts.add_argument("--codex-home", help="Explicit CODEX_HOME directory for isolated Codex account")
+    accounts.add_argument("--gemini-dir", help="Explicit Gemini directory for isolated Antigravity account")
+    accounts.add_argument("--json", action="store_true")
+    accounts.set_defaults(func=_cmd_accounts)
 
     p_status = sub.add_parser("status", help="Show local detect state and snapshot summary")
     p_status.add_argument("--json", action="store_true", help="Output JSON")

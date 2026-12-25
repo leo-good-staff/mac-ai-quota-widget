@@ -231,6 +231,8 @@ struct ToolIconView: View {
 // MARK: - Toolbox directory view (356pt compact HUD card)
 
 struct ToolboxView: View {
+    @ObservedObject var loader: DataLoader
+    @State private var showingAccounts = false
     @ObservedObject var model: ToolboxModel
     let onBack: () -> Void
     let onOpenTOTP: () -> Void
@@ -242,6 +244,13 @@ struct ToolboxView: View {
     @State private var pendingDeletion: WebToolItem?
 
     var body: some View {
+        Group {
+            if showingAccounts { AccountManagerView(loader: loader, onBack: { showingAccounts = false }) }
+            else { tools }
+        }.onChange(of: showingAccounts) { _, _ in onLayoutChange() }
+    }
+
+    private var tools: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             builtInSection
@@ -306,6 +315,8 @@ struct ToolboxView: View {
                         symbol: "key.fill", action: onOpenTOTP)
             builtInCard("WorkBuddy 账号连接", "内置网页登录 · 自动续期账单会话",
                         symbol: "person.crop.circle.fill", action: onConnectWorkBuddy)
+            builtInCard("账号管理", "按渠道查看、更新余量与编辑别名",
+                        symbol: "person.2.fill", action: { showingAccounts = true })
             builtInCard("采集设置", "刷新周期 · 渠道超时与重试 · 热生效",
                         symbol: "slider.horizontal.3", action: onOpenDaemonSettings)
         }

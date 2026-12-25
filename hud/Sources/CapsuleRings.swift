@@ -147,7 +147,7 @@ struct CapsuleRing: Identifiable, Equatable {
             let card = reading.channel
             let credits = reading.credits?.compactText ?? card.subText
             let periods = card.gauges.map { Period($0, channelID: key, colors: periodColors) }
-            return Channel(id: key, name: card.name, periods: periods, icon: card.defaultIcon,
+            return Channel(id: key, name: card.displayName, periods: periods, icon: card.defaultIcon,
                            credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
         }
         let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
@@ -187,6 +187,7 @@ struct CapsuleRings: View {
     @ObservedObject var overview: OverviewSession
     let icons: ChannelIconStore
     @ObservedObject var periodColors = PeriodColorStore()
+    var state: HUDState? = nil
 
     var body: some View {
         let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
@@ -229,6 +230,9 @@ struct CapsuleRings: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: ring.help))
                 .accessibilityHint(Text(verbatim: ring.help))
+                .accountMenu(ring.channels.compactMap { entry in
+                    loader.widget?.channels.first { $0.id == entry.id }
+                }, loader: loader, state: state)
             }
         }
         .background(alignment: .leading) {

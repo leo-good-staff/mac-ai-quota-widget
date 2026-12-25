@@ -147,7 +147,7 @@ class BailianProvider(ProviderPlugin):
                     [str(bl_bin), "usage", "token-plan", "--output", "json"],
                     capture_output=True,
                     text=True,
-                    timeout=min(timeout, 15.0),
+                    timeout=timeout,
                 )
             except subprocess.TimeoutExpired:
                 return [ChannelResult.failure("alibabatokenplan", "timeout", "timeout", detected=True)]

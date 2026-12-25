@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 import math
+from pathlib import Path
 import re
 from typing import Any
 
@@ -21,10 +22,12 @@ def valid_text(value: Any, limit: int) -> bool:
 
 
 VALID_STATUSES: frozenset[str] = frozenset(
-    {"ok", "stale", "auth_required", "timeout", "error", "not_configured"}
+    {"ok", "stale", "auth_required", "timeout", "error", "not_configured", "unknown"}
 )
 VALID_ERROR_CODES: frozenset[str | None] = frozenset(
-    {None, "timeout", "auth_required", "network", "parse"}
+    {None, "timeout", "auth_required", "network", "parse", "source_missing",
+     "source_unavailable", "account_missing", "auth_blocked", "limits_missing",
+     "unsupported", "registry_invalid", "identity_unknown", "isolation_unverified"}
 )
 
 
@@ -215,6 +218,58 @@ def _channel_meta(cid: str) -> tuple[str, str]:
 
 
 @dataclass
+class AccountQuota:
+    account_key: str
+    alias: str
+    source_kind: str
+    org_id: str | None
+    org_name: str | None
+    account_fp8: str
+    identity_verified: bool
+    is_default: bool
+    gen: int
+    status: str
+    error_code: str | None
+    updated_at: str | None
+    gauges: list[GaugeWindow]
+    credits: CreditsInfo | None = None
+    round: int = 0
+    claim_digest: str | None = None
+
+    def __post_init__(self):
+        from .account_registry import safe_label, valid_claim_digest, valid_key
+        if (not valid_key(self.account_key) or not valid_id(self.source_kind)
+                or not isinstance(self.account_fp8, str) or not re.fullmatch("[a-f0-9]{8}", self.account_fp8)
+                or not isinstance(self.identity_verified, bool) or not isinstance(self.is_default, bool)
+                or type(self.gen) is not int or type(self.round) is not int
+                or self.status not in VALID_STATUSES or self.error_code not in VALID_ERROR_CODES):
+            raise ValueError("invalid account")
+        if self.claim_digest is not None:
+            if not valid_claim_digest(self.claim_digest):
+                raise ValueError("invalid claim_digest")
+            if not self.identity_verified:
+                self.claim_digest = None
+        self.alias = self.alias if safe_label(self.alias) else ""
+        self.org_id = self.org_id if safe_label(self.org_id) else None
+        self.org_name = self.org_name if safe_label(self.org_name) else None
+        self.updated_at = to_utc_iso(self.updated_at)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict, cid: str):
+        values = {f.name: data[f.name] for f in fields(cls) if f.name in data}
+        if not values.get("identity_verified"):
+            values["claim_digest"] = None
+        values["gauges"] = sort_and_dedupe_gauges(
+            [GaugeWindow.from_dict(g) for g in data.get("gauges", []) if isinstance(g, dict)], cid)
+        credits = data.get("credits")
+        values["credits"] = CreditsInfo.from_dict(credits) if isinstance(credits, dict) else None
+        return cls(**values)
+
+
+@dataclass
 class ChannelQuota:
     id: str
     provider: str
@@ -225,6 +280,10 @@ class ChannelQuota:
     updated_at: str | None = None
     gauges: list[GaugeWindow] = field(default_factory=list)
     credits: CreditsInfo | None = None
+
+    accounts: list[AccountQuota] | None = None
+    accounts_error: str | None = None
+    round: int = 0
 
     def __post_init__(self) -> None:
         if not valid_id(self.id) or not valid_id(self.provider) or not valid_text(self.name, 48):
@@ -243,7 +302,17 @@ class ChannelQuota:
         self.gauges = sort_and_dedupe_gauges(list(self.gauges), self.id)
 
     def to_dict(self) -> dict[str, Any]:
+        extra = {}
+        if self.accounts is not None:
+            extra.update(accounts=[a.to_dict() for a in self.accounts], round=self.round)
+            default = next((a for a in self.accounts if a.is_default), None)
+            if default:
+                extra.update(account_key=default.account_key, org_id=default.org_id,
+                             account_fp8=default.account_fp8, identity_verified=default.identity_verified)
+            if self.accounts_error:
+                extra["accounts_error"] = self.accounts_error
         return {
+            **extra,
             "id": self.id,
             "provider": self.provider,
             "name": self.name,
@@ -279,7 +348,20 @@ class ChannelQuota:
                     continue
         raw_credits = data.get("credits")
         credits = CreditsInfo.from_dict(raw_credits) if isinstance(raw_credits, dict) else None
+        accounts = None
+        if isinstance(data.get("accounts"), list):
+            accounts = []
+            for item in data["accounts"]:
+                if isinstance(item, dict):
+                    try:
+                        accounts.append(AccountQuota.from_dict(item, cid))
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+        error = data.get("accounts_error")
         return cls(
+            accounts=accounts,
+            accounts_error=error if error in VALID_ERROR_CODES else None,
+            round=data.get("round") if type(data.get("round")) is int else 0,
             id=cid,
             provider=provider,
             name=name,
@@ -343,6 +425,33 @@ class SnapshotV2:
         self.provider_registry = [
             dict(entry) for entry in (self.provider_registry or []) if isinstance(entry, dict)
         ]
+        # Normalize capabilities against installed plugins; never emit external-managed flags.
+        from .providers import builtin_plugins
+        plugins = {p.provider_id: p for p in builtin_plugins()}
+        unverified_providers = {
+            c.provider for c in self.channels
+            if c.accounts is not None and c.accounts_error == "isolation_unverified"
+        }
+        for entry in self.provider_registry:
+            plugin = plugins.get(entry.get("id"))
+            if plugin and "channels" in entry:
+                max_caps = plugin.account_capabilities(Path.home())
+                can_multi = max_caps["quota_scope"] == "multi_isolated"
+                if "manage_mode" in entry or "quota_scope" in entry:
+                    iso_ok = (
+                        can_multi
+                        and entry.get("isolation_verified") is True
+                        and plugin.provider_id not in unverified_providers
+                    )
+                    caps = {
+                        "quota_scope": "multi_isolated" if can_multi and entry.get("quota_scope") == "multi_isolated" else "single_only",
+                        "manage_mode": "local_registry",
+                        "isolation_verified": iso_ok,
+                        "supports_add_remove": bool(can_multi and max_caps["supports_add_remove"]),
+                    }
+                    entry.update(plugin.to_registry_entry(
+                        entry.get("detected") is True, capabilities_override=caps
+                    ))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -382,7 +491,21 @@ class SnapshotV2:
             seen.add(pid)
             if "channels" in row:
                 if pid in plugins:
-                    registry.append(plugins[pid].to_registry_entry(row.get("detected") is True))
+                    plugin = plugins[pid]
+                    if "manage_mode" in row or "quota_scope" in row:
+                        max_caps = plugin.account_capabilities(Path.home())
+                        can_multi = max_caps["quota_scope"] == "multi_isolated"
+                        caps = {
+                            "quota_scope": "multi_isolated" if can_multi and row.get("quota_scope") == "multi_isolated" else "single_only",
+                            "manage_mode": "local_registry",
+                            "isolation_verified": bool(can_multi and row.get("isolation_verified") is True),
+                            "supports_add_remove": bool(can_multi and max_caps["supports_add_remove"]),
+                        }
+                        registry.append(plugin.to_registry_entry(
+                            row.get("detected") is True, capabilities_override=caps
+                        ))
+                    else:
+                        registry.append(plugin.to_registry_entry(row.get("detected") is True))
             else:
                 registry.append(dict(row))
         return cls(

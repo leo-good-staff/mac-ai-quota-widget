@@ -25,6 +25,9 @@ struct OverviewCards {
     }
 
     static func resolve(channel: ChannelQuota, widget: WidgetSnapshot?, ao: AOSnapshot?, aoOnline: Bool) -> Reading {
+        if channel.hasAccountMenu || !channel.accounts.isEmpty {
+            return Reading(channel: channel, alert: channel.alert)
+        }
         let key = channel.id
         let alert = aoOnline ? ao?.channelAlerts[key] : nil
         if key == "workbuddy", let login = channel.alert ?? alert, login.badge == "需重登" {
@@ -59,23 +62,25 @@ struct OverviewCard: View {
 
     var body: some View {
         if case .channel(let key) = id, let channel = channels[key] {
-            let waiting = loader.manualRefreshing && loader.pendingChannels.contains(key)
+            let waiting = loader.updatingAccount == key || (loader.manualRefreshing && loader.pendingChannels.contains(key))
             let reading = OverviewCards.resolve(channel: channel, widget: loader.widget, ao: loader.ao,
                                                 aoOnline: loader.aoOnline)
             let content = ProviderCard(channel: reading.channel, subTextOverride: reading.credits?.compactText,
                                        tooltipOverride: reading.credits?.tooltipText, isRefreshing: waiting, alert: reading.alert)
-            if key == "workbuddy" && reading.alert?.badge == "需重登" {
-                if editing { content.allowsHitTesting(false) }
-                else {
-                    content.overlay {
-                        OverviewButton(label: "WorkBuddy 需重登", help: reading.alert?.detail) {
-                            if canNavigate { state.onConnectWorkBuddy() }
+            Group {
+                if key == "workbuddy" && reading.alert?.badge == "需重登" {
+                    if editing { content.allowsHitTesting(false) }
+                    else {
+                        content.overlay {
+                            OverviewButton(label: "WorkBuddy 需重登", help: reading.alert?.detail) {
+                                if canNavigate { state.onConnectWorkBuddy() }
+                            }
                         }
                     }
+                } else {
+                    content
                 }
-            } else {
-                content
-            }
+            }.accountMenu(editing ? [] : [channel], loader: loader, state: state)
         } else if id == .ao && loader.aoAvailable {
             if editing {
                 AOCard(loader: loader, showsDisclosure: false)

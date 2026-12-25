@@ -26,8 +26,10 @@ import pty
 import random
 import re
 import select
+import shutil
 import signal
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -42,6 +44,10 @@ import uuid
 from typing import Any
 
 import ao_account_fp as fp
+import account_routing as routing
+import account_dispatch as dispatch
+import ao_account_links as accounts
+from ao_widget_snapshot import daemon_bucket_quotas, registry_members
 from ao_widget_snapshot import (
     NATIVE_SNAPSHOT_TIMEOUT_SEC, daemon_managed, daemon_quotas, daemon_snapshot_path as _daemon_snapshot_v2_path,
     read_widget_snapshot, to_epoch_sec as _to_epoch_sec,
@@ -147,8 +153,11 @@ OVERRIDE_REASON_ENUM = {"session_signal", "manual", "identity_mismatch", "expire
 
 
 def resolve_pools_path(explicit: str | None) -> pathlib.Path:
-    if explicit:
-        p = pathlib.Path(explicit).expanduser()
+    configured = os.environ.get("AI_QUOTA_POOLS")
+    if configured or explicit:
+        p = pathlib.Path(explicit or configured).expanduser().resolve()
+        if configured and p != pathlib.Path(configured).expanduser().resolve():
+            raise ValueError("POOLS_SOURCE_MISMATCH")
         if not p.is_file():
             raise FileNotFoundError(f"Pools file not found: {p}")
         return p
@@ -163,6 +172,113 @@ def resolve_pools_path(explicit: str | None) -> pathlib.Path:
     if local.is_file():
         return local
     raise FileNotFoundError(f"MODEL-POOLS.json not found in {DEFAULT_POOLS_FALLBACK} or cwd")
+
+
+def pool_source(path, raw):
+    return dict(pools_path=str(path.resolve()), revision=routing.pool_revision(raw))
+
+
+def sync_execution_accounts():
+    path = accounts.accounts_path()
+    with _file_lock(path.with_suffix(".lock")):
+        previous = read_widget_snapshot(path)
+        port = _pool_catalog_port()
+        data = _local_catalog(port, "accounts?cached=true", timeout=1) if port else None
+        rows = data.get("accounts") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            rows = None
+        members = accounts.reconcile(accounts.directory(previous), rows)
+        directory = dict(version=1, members=members)
+        if members and previous != directory:
+            _write_json_0600(path, directory)
+
+
+def _project_accounts_locked(command=None):
+    path = accounts.links_path()
+    with _file_lock(path.with_suffix(".lock")):
+        previous = read_widget_snapshot(path) if path.exists() else dict(version=1, links=[])
+        links = (previous or {}).get("links")
+        exclusions = (previous or {}).get("unlinked", [])
+        valid = (isinstance(exclusions, list) and all(isinstance(key, str) for key in exclusions)
+                 and isinstance(links, list) and previous.get("version") == 1
+                 and all(isinstance(x, dict) and x.get("channel") in routing.REGISTRY
+                         and isinstance(x.get("ao_account_key"), str)
+                         and isinstance(x.get("quota_account_key"), str) for x in links))
+        if not valid:
+            if command:
+                raise ValueError("LINK_CONFLICT")
+            return daemon_bucket_quotas(_daemon_snapshot_v2_path(), time.time(), links=None)
+        current = links.copy()
+        unlinked = set(exclusions)
+        buckets = daemon_bucket_quotas(_daemon_snapshot_v2_path(), time.time(), links=current,
+                                       unlinked=unlinked, command=command)
+        if current != links:
+            _write_json_0600(path, dict(version=1, links=current, unlinked=sorted(unlinked)))
+        return buckets
+
+
+def _mirror_accounts(cache, buckets):
+    existing = cache.get("buckets") if isinstance(cache.get("buckets"), dict) else {}
+    for provider in routing.NATIVE:
+        if provider in buckets.managed or cache["providers"].get(provider, {}).get("account_key"):
+            cache["providers"].pop(provider, None)
+    records = {}
+    for key, view in buckets.items():
+        if not view["paired"]:
+            continue
+        provider = key.split("::")[0]
+        prev = existing.get(key) if isinstance(existing.get(key), dict) else None
+        fetched = view.get("fetched_at")
+        now = fetched if fetched is not None else time.time()
+        record = _base_obs(provider, view["status"], "ok" if not view["error_code"] else "capacity_unknown",
+                           now=now, source="daemon_snapshot",
+                           remaining_pct=view["remaining_pct"], cycle_period=view.get("cycle_period"),
+                           cycle_remaining_pct=view.get("cycle_remaining_pct"),
+                           cycle_reset_at=view.get("cycle_reset_at"))
+        record.update(account_key=view["account_key"], error_code=view["error_code"])
+        if prev is not None:
+            ignore = {"generation"} if fetched is not None else {"generation", "obs_started_at", "observed_at", "identity_verified_at"}
+            lo_ignore = {"generation"} if fetched is not None else {"generation", "observed_at"}
+
+            def _norm_mirror(rec):
+                out = {k: v for k, v in rec.items() if k not in ignore}
+                if isinstance(out.get("last_ok"), dict):
+                    out["last_ok"] = {k: v for k, v in out["last_ok"].items() if k not in lo_ignore}
+                return out
+
+            if (isinstance(prev.get("generation"), str) and prev["generation"]
+                    and set(prev.keys()) == set(record.keys())
+                    and _norm_mirror(prev) == _norm_mirror(record)):
+                record = prev
+        records[key] = record
+        if view["is_default"]:
+            cache["providers"][provider] = record
+    cache["buckets"] = records
+
+
+def account_buckets(*, mirror=False, command=None):
+    """All projections now mirror managed data, including former read-only callers."""
+    sync_execution_accounts()
+    with _file_lock(_v2_lock_path()):
+        cache = _read_v2_cache_locked() if DEFAULT_QUOTA_CACHE_V2_PATH.exists() else None
+        buckets = _project_accounts_locked(command)
+        if buckets.managed or (cache and _has_account_cache(cache)):
+            if cache is None:
+                cache = _read_v2_cache_locked(seed_only=True)
+            _mirror_accounts(cache, buckets)
+            _write_json_0600(DEFAULT_QUOTA_CACHE_V2_PATH, cache)
+    now = time.time()
+    overrides = (_read_json_dict(DEFAULT_QUOTA_OVERRIDES_V2_PATH) or {}).get("buckets", {})
+    for key, view in buckets.items():
+        entry = overrides.get(key) if isinstance(overrides, dict) else None
+        if not isinstance(entry, dict) or not view.get("remaining_pct"):
+            continue
+        pct, until = entry.get("remaining_pct"), entry.get("until")
+        if (type(pct) in (int, float) and 0 <= pct <= 100 and type(until) in (int, float)
+                and (until == 0 or until > now) and entry.get("identity_version")
+                and entry["identity_version"] == view["identity_version"]):
+            view.update(remaining_pct=pct, quota_state="override", recommendation_eligible=pct > 0)
+    return buckets
 
 
 def load_pools(path: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
@@ -180,7 +296,8 @@ POOL_ROLES = ("worker", "planner", "reviewer")
 def model_capability(channel: str, model: str) -> dict[str, Any]:
     if not isinstance(channel, str) or channel not in POOL_HARNESSES:
         raise ValueError("不支持的模型来源")
-    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}", model):
+    if (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}", model)
+            or re.search("[a-fA-F0-9]{16}", model)):
         raise ValueError("模型名须以字母或数字开头，仅允许字母、数字及 . _ / : -，最长 128 字符")
     mode, hint = "levels", ""
     if channel == "ao-agy":
@@ -194,37 +311,217 @@ def model_capability(channel: str, model: str) -> dict[str, Any]:
     else:
         mode, levels, hint = "binary", ["off", "on"], "二元思考开关（仅支持 off / on）"
     return dict(effort_mode=mode, allowed_efforts=levels,
-                supports_fast=channel == "ao-codex", effort_hint=hint)
+                supports_fast=channel == "ao-codex", effort_hint=hint,
+                **routing.capability(quota_provider_for_entry(dict(channel=channel, model=model))))
 
 
-def discover_pool_models() -> dict[str, list[str]]:
-    """Read only local catalog IDs. Never follow redirects or use a proxy."""
-    result = {}
-    base = os.environ.get("AO_API_BASE", "http://127.0.0.1:3001")
-    if not re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]{1,5}/?", base):
-        return {}
-    for channel, agent in POOL_HARNESSES.items():
-        if not agent:
-            continue
-        conn = http.client.HTTPConnection("127.0.0.1", int(base.rstrip("/").split(":")[-1]), timeout=0.15)
-        try:
-            conn.request("GET", f"/api/v1/agents/{agent}/models")
-            response = conn.getresponse()
-            if response.status != 200:
+POOL_CATALOG_TIMEOUT_SEC = 6.0
+POOL_CATALOG_TTL_SEC = 60.0
+POOL_CATALOG_RETRY_SEC = 10.0
+CODEBUDDY_CATALOG_TIMEOUT_SEC = 8.0
+CODEBUDDY_CATALOG_TTL_SEC = 300.0
+_POOL_CATALOG_LOCK = threading.Lock()
+_POOL_CATALOG_CACHE: dict[tuple[int, str], dict[str, Any]] = {}
+
+
+def _codebuddy_cli_binary() -> str | None:
+    return shutil.which("codebuddy")
+
+
+def _codebuddy_catalog_timeout() -> float:
+    if POOL_CATALOG_TIMEOUT_SEC < 6.0:
+        return min(CODEBUDDY_CATALOG_TIMEOUT_SEC, POOL_CATALOG_TIMEOUT_SEC)
+    return CODEBUDDY_CATALOG_TIMEOUT_SEC
+
+
+def _fetch_codebuddy_models(*, timeout: float) -> list[str] | None:
+    binary = _codebuddy_cli_binary()
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run(
+            [binary, "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    block = []
+    for line in (proc.stdout or "").splitlines():
+        if not block:
+            if not re.match(r"^[ \t]*--model(?:[ ,<]|$)", line):
                 continue
-            models = json.loads(response.read(512 * 1024)).get("models")
-            if isinstance(models, list):
-                result[channel] = [m.get("id") for m in models if isinstance(m, dict)]
-        except (OSError, ValueError, AttributeError, OverflowError, http.client.HTTPException):
-            pass
-        finally:
-            conn.close()
+        elif not line.strip() or not line.startswith((" ", "\t")) or line.lstrip().startswith("-"):
+            break
+        block.append(line)
+    match = re.search(r"Currently supported:\s*\(([^)]+)\)", "\n".join(block))
+    if not match:
+        return None
+    valid: dict[str, None] = {}
+    for item in match.group(1).split(","):
+        name = item.strip()
+        if not name:
+            continue
+        with contextlib.suppress(ValueError):
+            model_capability("codebuddy-cli", name)
+            valid.setdefault(name, None)
+    return list(valid) or None
+
+
+def _pool_catalog_port() -> int | None:
+    """Parse loopback AO port; reject non-loopback hosts and out-of-range ports."""
+    base = get_ao_api_base()
+    if not re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]{1,5}/?", base):
+        return None
+    port = int(base.rstrip("/").split(":")[-1])
+    return port if 1 <= port <= 65535 else None
+
+
+def _valid_catalog_ids(channel: str, models: Any) -> list[str]:
+    if not isinstance(models, list):
+        return []
+    valid: dict[str, None] = {}
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("id")
+        with contextlib.suppress(ValueError):
+            model_capability(channel, name)
+            valid.setdefault(name, None)
+    return list(valid)
+
+
+def _local_catalog(port, path, *, timeout):
+    """Read a local AO catalog. Never follow redirects or use a proxy."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", f"/api/v1/agents/{path}")
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        return json.loads(response.read(512 * 1024))
+    except (OSError, ValueError, AttributeError, OverflowError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
+def _fetch_channel_models(port: int, channel: str, agent: str, *, timeout: float) -> list[str] | None:
+    data = _local_catalog(port, f"{agent}/models", timeout=timeout)
+    if isinstance(data, dict) and isinstance(data.get("models"), list):
+        return _valid_catalog_ids(channel, data["models"])
+
+
+def _refresh_pool_channel(port: int, channel: str, agent: str | None, timeout: float, entry: dict[str, Any]) -> None:
+    models = None
+    try:
+        if channel == "codebuddy-cli":
+            models = _fetch_codebuddy_models(timeout=timeout)
+        else:
+            models = _fetch_channel_models(port, channel, agent, timeout=timeout)
+    finally:
+        success_ttl = CODEBUDDY_CATALOG_TTL_SEC if channel == "codebuddy-cli" else POOL_CATALOG_TTL_SEC
+        ttl = success_ttl if models else POOL_CATALOG_RETRY_SEC
+        with _POOL_CATALOG_LOCK:
+            if _POOL_CATALOG_CACHE.get((port, channel)) is entry:
+                if models:
+                    entry["models"] = models
+                entry["next_refresh"] = time.monotonic() + ttl
+                entry["inflight"] = False
+
+
+def _cached_pool_models() -> dict[str, list[str]]:
+    """Return cached catalog immediately and refresh stale channels in daemon threads."""
+    port = _pool_catalog_port()
+    now = time.monotonic()
+    result: dict[str, list[str]] = {}
+    to_start: list[tuple[int, str, str | None, float, dict[str, Any]]] = []
+    with _POOL_CATALOG_LOCK:
+        timeout = POOL_CATALOG_TIMEOUT_SEC
+        for channel, agent in POOL_HARNESSES.items():
+            if channel == "codebuddy-cli":
+                key_port, req_timeout = 0, _codebuddy_catalog_timeout()
+            elif agent and port is not None:
+                key_port, req_timeout = port, timeout
+            else:
+                continue
+            key = (key_port, channel)
+            entry = _POOL_CATALOG_CACHE.get(key)
+            if entry is None:
+                entry = {"models": None, "next_refresh": 0.0, "inflight": False}
+                _POOL_CATALOG_CACHE[key] = entry
+            if entry["models"] is not None:
+                result[channel] = list(entry["models"])
+            if not entry["inflight"] and now >= entry["next_refresh"]:
+                entry["inflight"] = True
+                to_start.append((key_port, channel, agent, req_timeout, entry))
+    for key_port, channel, agent, req_timeout, entry in to_start:
+        try:
+            threading.Thread(
+                target=_refresh_pool_channel,
+                args=(key_port, channel, agent, req_timeout, entry),
+                daemon=True,
+                name=f"ao-pool-catalog-{channel}",
+            ).start()
+        except RuntimeError:
+            with _POOL_CATALOG_LOCK:
+                if _POOL_CATALOG_CACHE.get((key_port, channel)) is entry:
+                    entry["inflight"] = False
+                    entry["next_refresh"] = time.monotonic() + POOL_CATALOG_RETRY_SEC
     return result
 
 
-def pools_payload(path: pathlib.Path, *, channel=None, model=None) -> dict[str, Any]:
+def discover_pool_models() -> dict[str, list[str]]:
+    """Read local catalog IDs concurrently. Never follow redirects or use a proxy."""
+    port = _pool_catalog_port()
+    timeout = POOL_CATALOG_TIMEOUT_SEC
+    result: dict[str, list[str]] = {}
+    lock = threading.Lock()
+    threads = []
+    timeouts = []
+
+    def worker(channel: str, agent: str | None, req_timeout: float) -> None:
+        if channel == "codebuddy-cli":
+            models = _fetch_codebuddy_models(timeout=req_timeout)
+        elif port is not None:
+            models = _fetch_channel_models(port, channel, agent, timeout=timeout)
+        else:
+            models = None
+        if models is not None:
+            with lock:
+                result[channel] = models
+
+    for channel, agent in POOL_HARNESSES.items():
+        if channel == "codebuddy-cli":
+            req_timeout = _codebuddy_catalog_timeout()
+        elif agent and port is not None:
+            req_timeout = timeout
+        else:
+            continue
+        t = threading.Thread(target=worker, args=(channel, agent, req_timeout), daemon=True)
+        t.start()
+        threads.append(t)
+        timeouts.append(req_timeout)
+    deadline = time.monotonic() + max(timeouts, default=0.0)
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    with lock:
+        return dict(result)
+
+
+def pools_payload(path: pathlib.Path, *, channel=None, model=None, async_catalog: bool = False) -> dict[str, Any]:
+    path = resolve_pools_path(path)
     raw = path.read_bytes()
     pools = json.loads(raw)["pools"]
+    buckets = account_buckets()
     capabilities = {key: {} for key in POOL_HARNESSES}
     roles = {role: [] for role in POOL_ROLES}
     for role, rows in roles.items():
@@ -235,8 +532,10 @@ def pools_payload(path: pathlib.Path, *, channel=None, model=None) -> dict[str, 
             rows.append(dict(index=index, channel=ch, model=name, effort=entry.get("effort"),
                              weight=entry.get("weight", 1), enabled=entry.get("enabled", True),
                              fast=entry.get("fast", False), tier=entry.get("tier"),
-                             note=entry.get("note"), **cap))
-    for ch, names in discover_pool_models().items():
+                             note=fp.redact_error(entry.get("note")) or None, **cap,
+                             **routing.binding(entry, cap["quota_provider"], buckets)))
+    catalog = _cached_pool_models() if async_catalog else discover_pool_models()
+    for ch, names in catalog.items():
         for name in names:
             with contextlib.suppress(ValueError):
                 capabilities[ch][name] = model_capability(ch, name)
@@ -245,7 +544,7 @@ def pools_payload(path: pathlib.Path, *, channel=None, model=None) -> dict[str, 
     if channel is not None or model is not None:
         cap = model_capability(channel, model)
         capabilities[channel][model] = cap
-    return dict(ok=True, revision=hashlib.sha256(raw).hexdigest(), roles=roles,
+    return dict(ok=True, **pool_source(path, raw), roles=roles, channel_accounts=routing.channel_accounts(buckets),
                 channels=channels, model_capabilities=capabilities)
 
 
@@ -253,6 +552,15 @@ def _edited_entry(old, fields, pools):
     entry = {**old, **fields}
     ch, model = entry.get("channel"), entry.get("model")
     cap = model_capability(ch, model)
+    if "account" in fields and fields["account"] is None:
+        raise ValueError("恢复自动须明确指定 default")
+    key = routing.account_key(entry.get("account"))
+    if key != "default" and ("account" in fields or ch != old.get("channel")
+                             or model != old.get("model") or (fields.get("enabled") and not old.get("enabled", True))):
+        if not routing.executable(cap):
+            raise ValueError("该来源尚未验证全程锁定，不能指定账号")
+        if f"{cap['quota_provider']}::{key}" not in account_buckets():
+            raise ValueError("账号不存在")
     if (ch, model) != (old.get("channel"), old.get("model")):
         # Never carry a stale family into provider selection or reviewer exclusions.
         family = next((r["family"] for role in POOL_ROLES for r in pools.get(role, [])
@@ -291,17 +599,25 @@ def update_pool_entry(path: pathlib.Path, *, role=None, action="update", index=N
                       revision=None, **fields) -> None:
     if role not in POOL_ROLES or action not in ("add", "update", "delete"):
         raise ValueError("角色或操作无效")
-    if fields.keys() - {"model", "channel", "weight", "enabled", "effort", "fast"}:
+    has_source = "pools_path" in fields
+    source = fields.pop("pools_path", None)
+    if fields.keys() - {"model", "channel", "account", "weight", "enabled", "effort", "fast"}:
         raise ValueError("包含不可修改的字段")
     if action == "delete" and fields:
         raise ValueError("删除时请只提交角色和索引")
-    with path.with_name(path.name + ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    path = resolve_pools_path(path)
+    with _file_lock(path.with_name(path.name + ".lock")):
         raw = path.read_bytes()
-        if revision is not None and hashlib.sha256(raw).hexdigest() != revision:
-            raise ValueError("模型池已变更，请刷新后重试")
         root = json.loads(raw)
         pools = root["pools"]
+        # An explicit pool can change to a byte-identical file, even for automatic rows.
+        require_source = (os.environ.get("AI_QUOTA_POOLS") or "account" in fields
+                          or any(r.get("account") not in (None, "default") for rows in pools.values() for r in rows)
+                          or account_buckets().managed)
+        if (require_source or has_source) and source != str(path):
+            raise ValueError("POOLS_SOURCE_MISMATCH")
+        if (require_source or revision is not None) and routing.pool_revision(raw) != revision:
+            raise ValueError("模型池版本缺失或已变更，请刷新后重试")
         rows = pools.setdefault(role, [])
         if action == "add":
             if index is not None:
@@ -313,6 +629,11 @@ def update_pool_entry(path: pathlib.Path, *, role=None, action="update", index=N
             del rows[index]
         else:
             rows[index] = _edited_entry(rows[index], fields, pools)
+        if action != "delete":
+            keys = [(r["channel"], r["model"], routing.account_key(r.get("account")))
+                    for r in rows if r.get("enabled", True)]
+            if len(set(keys)) != len(keys):
+                raise ValueError("启用的模型与账号组合重复")
         with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
             try:
                 tmp.write((json.dumps(root, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
@@ -329,7 +650,8 @@ def pool_http(handler, path, refresh):
     try:
         if handler.command == "GET":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
-            return 200, pools_payload(path, **{k: query[k][0] for k in ("channel", "model") if k in query})
+            return 200, pools_payload(path, async_catalog=True,
+                                      **{k: query[k][0] for k in ("channel", "model") if k in query})
         origin = handler.headers.get_all("Origin") or []
         if origin and (len(origin) != 1 or origin[0] != "http://" + handler.headers["Host"]):
             return 403, dict(ok=False, error="禁止跨站写入")
@@ -348,11 +670,14 @@ def pool_http(handler, path, refresh):
     except (json.JSONDecodeError, UnicodeError, KeyError, TypeError, AttributeError, RecursionError):
         return 400, dict(ok=False, error="模型池或请求格式无效")
     except ValueError as exc:
+        if str(exc) == "POOLS_SOURCE_MISMATCH":
+            return 400, dict(ok=False, error=str(exc), message="模型池来源缺失或不一致，请重读模型池或升级客户端")
         return 400, dict(ok=False, error=str(exc))
     except OSError:
         return 400, dict(ok=False, error="模型池读写失败，请检查权限")
     refresh()
-    return 200, dict(ok=True, updated=True, pools=pools_payload(path))
+    result = pools_payload(path, async_catalog=True)
+    return 200, dict(ok=True, updated=True, pools=result, pools_path=result["pools_path"], revision=result["revision"])
 
 
 def load_cooldowns(path: pathlib.Path) -> dict[str, dict[str, Any]]:
@@ -374,6 +699,12 @@ def load_cooldowns(path: pathlib.Path) -> dict[str, dict[str, Any]]:
         except (TypeError, ValueError):
             continue
         if math.isfinite(until) and until > now:
+            # Legacy model-only records never follow a changing default.
+            channel, key = v.get("channel"), v.get("account_key")
+            if "|" not in k and channel in routing.REGISTRY and isinstance(key, str):
+                member = (registry_members(channel) or {}).get(key, {})
+                if v.get("identity_version") and v["identity_version"] == dispatch.identity_version(member):
+                    k = f"{channel}|{k}|{key}"
             valid[k] = v
     return valid
 
@@ -417,7 +748,7 @@ def request_ao_json(
         headers={"Content-Type": "application/json"},
         method=method,
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _local_opener().open(request, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -469,9 +800,7 @@ def kimi_auto_enabled(config: dict[str, Any]) -> bool:
     return kimi_config_value(config, "mode") == KIMI_PERMISSION_MODE
 
 
-def send_codex_fast_task(
-    session_id: str, request_id: str, sender_id: str, prompt: str, effort: str | None = None
-) -> dict[str, Any]:
+def prepare_codex_fast(session_id, effort, verify):
     target = urllib.parse.quote(session_id, safe="")
     path = f"sessions/{target}/conversation"
     settings_payload: dict[str, Any] = {"fastMode": True}
@@ -482,6 +811,7 @@ def send_codex_fast_task(
     last_err: Exception | None = None
     for attempt in range(3):
         try:
+            verify()
             settings = request_ao_json("PATCH", f"{path}/settings", settings_payload)
             last_err = None
             break
@@ -494,16 +824,15 @@ def send_codex_fast_task(
     if last_err is not None:
         raise last_err
     if settings.get("fastMode") is not True:
-        raise RuntimeError(f"Codex 未确认启用 Fast 模式（settings={settings}），首条任务尚未发送")
+        raise RuntimeError("Codex 未确认启用 Fast 模式，首条任务尚未发送")
 
-    result = request_ao_json("POST", f"{path}/steer-or-send", {
-        "text": prompt,
-        "clientMessageId": request_id,
-        "senderSessionId": sender_id,
-    })
-    if result.get("outcome") != "sent" and not result.get("duplicate"):
-        raise RuntimeError("AO 未确认收到首条任务")
-    return settings
+    return {"fastMode": True}
+
+
+def conversation_empty(path):
+    state = request_ao_json("GET", path, timeout=3)
+    return (isinstance(state, dict) and state.get("messages") == [] and not state.get("inFlight")
+            and not state.get("activeTurn") and not state.get("turnCount"))
 
 
 def build_command_hint(entry: dict[str, Any], role: str) -> str:
@@ -542,11 +871,15 @@ def build_command_hint(entry: dict[str, Any], role: str) -> str:
 def quota_provider_for_entry(entry: dict[str, Any]) -> str:
     ch = str(entry.get("channel") or "")
     model = str(entry.get("model") or "")
-    family = str(entry.get("family") or "")
     if ch == "ao-codex":
         return "codex"
     if ch == "ao-agy":
-        return "agy-claude" if (family == "claude" or "claude" in model.lower()) else "agy-gemini"
+        name = model.lower().rsplit("/", 1)[-1]
+        if name.startswith("gemini-"):
+            return "agy-gemini"
+        if name.startswith("claude-") and not name.startswith("claude-code"):
+            return "agy-claude"
+        return "unknown"
     if ch == "codebuddy-cli":
         return "codebuddy"
     if model.startswith("minimax/"):
@@ -555,7 +888,7 @@ def quota_provider_for_entry(entry: dict[str, Any]) -> str:
         return "kimi-code"
     if model.startswith("bailian/"):
         return "bailian"
-    return family or ch or "unknown"
+    return "unknown"
 
 
 def _local_opener() -> urllib.request.OpenerDirector:
@@ -879,12 +1212,19 @@ def _file_lock(lock_path: pathlib.Path):
 
 
 def _write_json_0600(path: pathlib.Path, data: Any) -> None:
+    payload = (json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    try:
+        st = os.lstat(path)
+        if (stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+                and st.st_size == len(payload) and path.read_bytes() == payload):
+            return
+    except OSError:
+        pass
     _ensure_private_dir(path.parent)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, allow_nan=False)
-            f.write("\n")
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
@@ -894,7 +1234,13 @@ def _write_json_0600(path: pathlib.Path, data: Any) -> None:
             os.unlink(tmp)
 
 
+def _has_account_cache(data):
+    return bool(data.get("buckets")) or any(v.get("account_key") for v in data["providers"].values())
+
+
 def _write_v2_cache(data: dict[str, Any]) -> None:
+    if _has_account_cache(data) or accounts.accounts_path().exists() or accounts.links_path().exists():
+        _mirror_accounts(data, _project_accounts_locked())
     _write_json_0600(DEFAULT_QUOTA_CACHE_V2_PATH, data)
 
 
@@ -990,7 +1336,7 @@ def _filter_providers(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _read_v2_cache_locked() -> dict[str, Any]:
+def _read_v2_cache_locked(*, seed_only=False) -> dict[str, Any]:
     """调用方已持 v2 锁。缺失→v1 种子；损坏→隔离后空缓存。"""
     path = DEFAULT_QUOTA_CACHE_V2_PATH
     if path.is_file():
@@ -1022,13 +1368,17 @@ def _read_v2_cache_locked() -> dict[str, Any]:
                 data["migrated_from_v1_at"] = now
         except Exception:
             pass
-    _write_v2_cache(data)
+    if not seed_only:
+        _write_v2_cache(data)
     return data
 
 
 def _read_v2_cache() -> dict[str, Any]:
     with _file_lock(_v2_lock_path()):
-        return _read_v2_cache_locked()
+        cache = _read_v2_cache_locked()
+        if _has_account_cache(cache):
+            _write_v2_cache(cache)
+        return cache
 
 
 def _read_v2_cache_readonly() -> dict[str, Any]:
@@ -1092,17 +1442,25 @@ def _read_overrides_locked() -> dict[str, Any]:
     return _seed_overrides_v1()
 
 
+def _write_overrides(overrides):
+    buckets = (_read_json_dict(DEFAULT_QUOTA_OVERRIDES_V2_PATH) or {}).get("buckets")
+    data = {"schema": 2, "overrides": overrides}
+    if buckets:
+        data["buckets"] = buckets
+    _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, data)
+
+
 def _load_overrides_v2() -> dict[str, dict[str, Any]]:
     with _file_lock(_overrides_v2_lock_path()):
         overrides = _read_overrides_locked()
         if not DEFAULT_QUOTA_OVERRIDES_V2_PATH.is_file():
-            _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": overrides})
+            _write_overrides(overrides)
         return overrides
 
 
 def _save_overrides_v2(overrides: dict[str, Any]) -> None:
     with _file_lock(_overrides_v2_lock_path()):
-        _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": overrides})
+        _write_overrides(overrides)
 
 
 def _overrides_transaction(mutator):
@@ -1114,7 +1472,7 @@ def _overrides_transaction(mutator):
     with _file_lock(_overrides_v2_lock_path()):
         overrides = _read_overrides_locked()
         result = mutator(overrides)
-        _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": overrides})
+        _write_overrides(overrides)
         return result
 
 
@@ -2312,22 +2670,23 @@ def _observe_and_commit_agy(fetch_fn, **kw) -> bool:
     return False
 
 
-def _read_current(**kw) -> tuple[dict[str, str | None], str | None, dict[str, str | None]]:
+def _read_current(*, non_native=False) -> tuple[dict[str, str | None], str | None, dict[str, str | None]]:
     """调用者取值前重读当前路由身份、MiniMax 执行身份与证据签名（C2.3）。"""
     cur: dict[str, str | None] = {}
     sig: dict[str, str | None] = {}
-    info = fp.codex_account_info()
-    cur["codex"] = info["fp"].fp_full
-    sig["codex"] = info["evidence_sig"]
-    s1, _s1b = fp.agy_probes_passed()
-    ag_fp = ag_sig = None
-    if s1:
-        attrs = fp.antigravity_attributes()
-        if attrs:
-            ag_fp = fp.fp_from_material("antigravity", attrs["acct"] + "\x00" + attrs["cdat"])
-            ag_sig = fp.sig_from_watch((attrs["acct"], attrs["cdat"], attrs["mdat"]))
-    cur["agy-gemini"] = cur["agy-claude"] = ag_fp
-    sig["agy-gemini"] = sig["agy-claude"] = ag_sig
+    if not non_native:
+        info = fp.codex_account_info()
+        cur["codex"] = info["fp"].fp_full
+        sig["codex"] = info["evidence_sig"]
+        s1, _s1b = fp.agy_probes_passed()
+        ag_fp = ag_sig = None
+        if s1:
+            attrs = fp.antigravity_attributes()
+            if attrs:
+                ag_fp = fp.fp_from_material("antigravity", attrs["acct"] + "\x00" + attrs["cdat"])
+                ag_sig = fp.sig_from_watch((attrs["acct"], attrs["cdat"], attrs["mdat"]))
+        cur["agy-gemini"] = cur["agy-claude"] = ag_fp
+        sig["agy-gemini"] = sig["agy-claude"] = ag_sig
     for iid, prov in (("kimi", "kimi-code"), ("bailian", "bailian"), ("minimax", "minimax"), ("workbuddy_billing", "codebuddy")):
         cur[prov] = fp.identity(iid).fp_full
         sig[prov] = fp.sig_from_watch(fp.watch_signature("minimax_exec" if prov == "minimax" else iid))
@@ -2353,7 +2712,8 @@ def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, An
 
 
 def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refresh_agy: bool = False,
-                providers: list[str] | None = None, cache_only: bool = False) -> dict[str, dict[str, Any]]:
+                providers: list[str] | None = None, cache_only: bool = False,
+                non_native: bool = False) -> dict[str, dict[str, Any]]:
     def routing_record(cache, prov):
         rec = cache["providers"].get(prov)
         if prov != "kimi-code" or not rec or rec.get("source") != "api.kimi.com/coding/v1/usages":
@@ -2370,8 +2730,10 @@ def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refre
                or (pathlib.Path.home() / ".local/bin/ai-quota-daemon").is_file())
     daemon = daemon_quotas(_daemon_snapshot_v2_path(), time.time()) if enabled else {}
     targets = providers or list(QUOTA_PROVIDERS)
+    if non_native:
+        targets = [p for p in targets if p not in routing.NATIVE]
     if not cache_only and (force_refresh or any(p not in daemon for p in targets)):
-        cur0, _exec0, sig0 = _read_current()
+        cur0, _exec0, sig0 = _read_current(non_native=True) if non_native else _read_current()
         now = time.time()
         fast_tasks = []
         need_agy = False
@@ -2399,12 +2761,12 @@ def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refre
                     except Exception:
                         pass
     # 合并写回之后重读身份取值（C2.3⑦）
-    cur, cur_exec, sig = _read_current()
+    cur, cur_exec, sig = _read_current(non_native=True) if non_native else _read_current()
     cache = _read_v2_cache()
     overrides = _load_overrides_v2()
     now = time.time()
     views: dict[str, dict[str, Any]] = {}
-    for prov in QUOTA_PROVIDERS:
+    for prov in (targets if non_native else QUOTA_PROVIDERS):
         ovr = overrides.get(prov)
         monitor_now = None
         if ovr and not ovr.get("bound") and prov in fp.PROVIDER_MONITOR:
@@ -2454,26 +2816,91 @@ def _prune_role_events(
     ]
 
 
+def read_ao_action(action, params, timeout):
+    try:
+        result = subprocess.run([AO_BIN, "call", action, "--input", json.dumps(params), "--json"],
+                                capture_output=True, timeout=timeout, check=True)
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def session_owner(harness, sid, timeout):
+    response = read_ao_action("account.session", {"sessionId": sid}, timeout)
+    if isinstance(response, dict):
+        if response.get("provider", harness) != harness:
+            return None
+        accounts = response.get("accounts", response)
+        if not isinstance(accounts, dict):
+            return None
+        if "accounts" in response or "codex" in accounts or "agy" in accounts:
+            response = accounts.get(harness)
+        else:
+            response = response.get("accountId")
+    if not isinstance(response, str) or not response:
+        return None
+    return response
+
+
+_SESSION_ACCOUNTS = {}
+
+
+def session_account(harness, sid, members, deadline):
+    stamp = time.monotonic()
+    token = (harness, sid)
+    cached = _SESSION_ACCOUNTS.get(token)
+    if (cached and cached[0] > stamp and routing.current_member(members.get(cached[1], {}))
+            and cached[2] == dispatch.identity_version(members[cached[1]])):
+        return cached[1]
+    if stamp >= deadline:
+        return None
+    response = session_owner(harness, sid, deadline - stamp)
+    if not response:
+        return None
+    keys = [key for key, m in members.items() if routing.current_member(m) and m.get("external_ref") == response]
+    if len(keys) != 1:
+        return None
+    key = routing.account_key(keys[0])
+    if len(_SESSION_ACCOUNTS) >= 256:
+        _SESSION_ACCOUNTS.clear()
+    _SESSION_ACCOUNTS[token] = (stamp + 2, key, dispatch.identity_version(members[key]))
+    return key
+
+
 def _fetch_active_ao_counts(timeout: float = 1.5) -> dict[str, int]:
-    """Count currently running (non-idle, non-terminated) AO worker sessions by model ID."""
-    counts: dict[str, int] = {}
+    counts = {}
+    deadline = time.monotonic() + timeout
     try:
         req = urllib.request.Request(f"{get_ao_api_base()}/api/v1/sessions?active=true&limit=100")
         with _local_opener().open(req, timeout=timeout) as r:
             sessions = json.load(r).get("sessions", [])
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return counts
+    members, pending = {}, []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         for s in sessions:
-            if not isinstance(s, dict) or s.get("isTerminated"):
+            if (not isinstance(s, dict) or s.get("isTerminated") or s.get("kind") == "orchestrator"
+                    or str(s.get("status")).lower() not in ACTIVE_SESSION_STATUSES):
                 continue
-            if s.get("kind") == "orchestrator":
+            model, harness, sid = s.get("model"), s.get("harness"), s.get("id")
+            if not isinstance(model, str) or not model:
                 continue
-            st = str(s.get("status") or "").lower()
-            if st not in ACTIVE_SESSION_STATUSES:
+            if harness not in ("codex", "agy"):
+                if harness:
+                    counts[model] = counts.get(model, 0) + 1
                 continue
-            m = s.get("model")
-            if isinstance(m, str) and m:
-                counts[m] = counts.get(m, 0) + 1
-    except Exception:
-        pass
+            channel = "ao-" + harness
+            if channel not in members:
+                members[channel] = registry_members(channel)
+            if sid and members[channel]:
+                pending.append((channel, model, executor.submit(
+                    session_account, harness, sid, members[channel], deadline)))
+            else:
+                counts["unattributed"] = counts.get("unattributed", 0) + 1
+        for channel, model, future in pending:
+            key = future.result()
+            name = f"{channel}|{model}|{key}" if key else "unattributed"
+            counts[name] = counts.get(name, 0) + 1
     return counts
 
 
@@ -2814,10 +3241,10 @@ def _select_candidate_unlocked(
     ts_now = time.time() if now is None else now
     base = [
         e for e in pools[role]
-        if e.get("enabled", True) and e["model"] not in cooldowns and float(e.get("weight", 1)) > 0
+        if e.get("enabled", True) and not routing.lookup(cooldowns, e) and float(e.get("weight", 1)) > 0
     ]
     if not base:
-        raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "role": role, "cooldowns": list(cooldowns.keys())}, ensure_ascii=False))
+        raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "role": role, "reason": "all_unavailable"}, ensure_ascii=False))
 
     # 认证阻断门（位于 Gate 1 冷却之后、Gate 2 低余量之前）：作用于基础候选集，放宽不重新引入
     auth_blocked: list[dict[str, Any]] = []
@@ -2825,14 +3252,25 @@ def _select_candidate_unlocked(
         unblocked = []
         for e in base:
             prov = quota_provider_for_entry(e)
-            view = quotas.get(prov)
-            if view and view.get("routing_effect") == "blocked":
-                auth_blocked.append({"model": e["model"], "provider": prov})
+            view = routing.quota(e, prov, quotas)
+            if view and routing.unavailable(view):
+                if view.get("routing_effect") == "blocked":
+                    auth_blocked.append({"model": e["model"], "provider": prov})
             else:
                 unblocked.append(e)
         if not unblocked:
             raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "reason": "all_auth_blocked", "role": role, "blocked": auth_blocked}, ensure_ascii=False))
         base = unblocked
+
+    exhausted = []
+    if use_quota and quotas:
+        available = [e for e in base if routing.skip_reason(
+            routing.quota(e, quota_provider_for_entry(e), quotas), False) != "exhausted"]
+        if not available:
+            raise RuntimeError(json.dumps(dict(error="NO_AVAILABLE_MODEL", reason="all_exhausted", role=role)))
+        exhausted = [dict(model=e["model"], provider=quota_provider_for_entry(e),
+                          remaining_pct=0, skip_reason="exhausted") for e in base if e not in available]
+        base = available
 
     candidates = [
         e for e in base
@@ -2860,7 +3298,7 @@ def _select_candidate_unlocked(
     def entry_pct(e: dict[str, Any]) -> float | None:
         if not quotas:
             return None
-        rec = quotas.get(quota_provider_for_entry(e))
+        rec = routing.quota(e, quota_provider_for_entry(e), quotas)
         if not rec:
             return None
         val = rec.get("remaining_pct")
@@ -2877,12 +3315,12 @@ def _select_candidate_unlocked(
         ]
         pool_after_guard = healthy if healthy else candidates
         meta["quota_routing"] = True
-        meta["low_quota_skipped"] = skipped if healthy else []
+        meta["low_quota_skipped"] = exhausted + (skipped if healthy else [])
         meta["low_quota_relaxed"] = (not healthy) and bool(skipped)
         meta["stale_used"] = [
             {"model": e["model"], "provider": quota_provider_for_entry(e)}
             for e in pool_after_guard
-            if (quotas.get(quota_provider_for_entry(e)) or {}).get("quota_state") == "stale"
+            if (routing.quota(e, quota_provider_for_entry(e), quotas) or {}).get("quota_state") == "stale"
         ]
 
     if use_rotation:
@@ -2891,9 +3329,9 @@ def _select_candidate_unlocked(
         events = _prune_role_events(rstate, ts_now, window_sec)
         used_counts: dict[str, int] = {}
         for ev in events:
-            m = str(ev["model"])
+            m = routing.state_key(ev)
             used_counts[m] = used_counts.get(m, 0) + 1
-        last_model = str(rstate.get("last_model") or (events[-1]["model"] if events else ""))
+        last_model = str(rstate.get("last_candidate_key") or (routing.state_key(events[-1]) if events else rstate.get("last_model", "")))
         act = active_counts or {}
 
         rows: list[dict[str, Any]] = []
@@ -2901,9 +3339,9 @@ def _select_candidate_unlocked(
             m = e["model"]
             prov = quota_provider_for_entry(e)
             w = float(e.get("weight", 1))
-            u = used_counts.get(m, 0)
-            a = act.get(m, 0)
-            qview = quotas.get(prov) if (use_quota and quotas) else None
+            u = routing.lookup(used_counts, e) or 0
+            a = routing.lookup(act, e) or 0
+            qview = routing.quota(e, prov, quotas) if (use_quota and quotas) else None
             pacing = compute_pacing(qview, now=ts_now, provider=prov) if use_quota else _neutral_pacing()
             score = round(w + pacing["score_delta"] - u - a, 4)
             pct = entry_pct(e) if use_quota else None
@@ -2928,7 +3366,7 @@ def _select_candidate_unlocked(
         # 2. Avoid immediate back-to-back repeat of last_model when another tied candidate exists
         anti_repeat_applied = False
         if len(top_scored) > 1 and last_model:
-            non_repeat = [r for r in top_scored if r["model"] != last_model]
+            non_repeat = [r for r in top_scored if routing.state_key(r["entry"]) != last_model]
             if non_repeat:
                 top_scored = non_repeat
                 anti_repeat_applied = True
@@ -2947,7 +3385,7 @@ def _select_candidate_unlocked(
 
         chosen_row = rng.choice(top_band)
         chosen_base = chosen_row["entry"]
-        chosen_qview = quotas.get(chosen_row["provider"]) if (use_quota and quotas) else None
+        chosen_qview = routing.quota(chosen_base, chosen_row["provider"], quotas) if (use_quota and quotas) else None
         chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now) if (use_quota and chosen_qview) else (dict(chosen_base), None)
         meta.update({
             "rotation_routing": True,
@@ -3003,7 +3441,7 @@ def _select_candidate_unlocked(
     top_band = [item for item in scored if item[2] >= best_score - QUOTA_TIE_BAND_PCT]
     chosen_base, chosen_pct, chosen_score = rng.choice(top_band)
     chosen_prov = quota_provider_for_entry(chosen_base)
-    chosen_qview = quotas.get(chosen_prov)
+    chosen_qview = routing.quota(chosen_base, chosen_prov, quotas)
     chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now)
     meta["base_model"] = chosen_base["model"]
     meta["chosen_weight_tier"] = chosen_tier_w
@@ -3021,16 +3459,19 @@ def _select_candidate_unlocked(
 
 def _all_auth_blocked_list(pools, role, cooldowns, quotas) -> list[dict[str, Any]] | None:
     """基础候选（冷却过滤后）全部被认证阻断时返回 blocked 列表，否则 None。"""
-    base = [e for e in pools[role] if e.get("enabled", True) and e["model"] not in cooldowns and float(e.get("weight", 1)) > 0]
+    base = [e for e in pools[role] if e.get("enabled", True) and not routing.lookup(cooldowns, e) and float(e.get("weight", 1)) > 0]
     if not base:
         return None
     blocked = []
+    unavailable = 0
     for e in base:
         prov = quota_provider_for_entry(e)
-        v = quotas.get(prov)
-        if v and v.get("routing_effect") == "blocked":
-            blocked.append({"model": e["model"], "provider": prov})
-    return blocked if len(blocked) == len(base) else None
+        v = routing.quota(e, prov, quotas)
+        if v and routing.unavailable(v):
+            unavailable += 1
+            if v.get("routing_effect") == "blocked":
+                blocked.append({"model": e["model"], "provider": prov})
+    return blocked if unavailable == len(base) else None
 
 
 def select_candidate(
@@ -3048,11 +3489,15 @@ def select_candidate(
     rotation_state: dict[str, Any] | None = None,
     active_counts: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool, bool, dict[str, Any]]:
+    use_quota = use_quota or routing.has_account_quotas(quotas)
     # 全阻断硬失败前移：在取并发计数（GET /sessions）与轮转锁之前判定，避免无关请求与副作用
     if use_quota and quotas:
         blocked = _all_auth_blocked_list(pools, role, cooldowns, quotas)
         if blocked is not None:
-            raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "reason": "all_auth_blocked", "role": role, "blocked": blocked}, ensure_ascii=False))
+            reason = "all_unavailable" if routing.has_account_quotas(quotas) else "all_auth_blocked"
+            if any(e.get("rebind_required") for e in pools[role]):
+                reason = "ACCOUNT_REBIND_REQUIRED"
+            raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "reason": reason, "role": role, "blocked": blocked}, ensure_ascii=False))
     if not use_rotation or rotation_state is not None:
         act = active_counts if active_counts is not None else (_fetch_active_ao_counts() if use_rotation else {})
         return _select_candidate_unlocked(
@@ -3061,13 +3506,13 @@ def select_candidate(
             window_minutes=window_minutes, rotation_state=rotation_state, active_counts=act,
         )
 
+    act = active_counts if active_counts is not None else _fetch_active_ao_counts()
     DEFAULT_ROTATION_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(DEFAULT_ROTATION_LOCK_PATH, "a+", encoding="utf-8") as lock_f:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
             now = time.time()
             state = _load_rotation_state()
-            act = active_counts if active_counts is not None else _fetch_active_ao_counts()
             chosen, cand, fam_rel, mod_rel, meta = _select_candidate_unlocked(
                 pools, role, excl_models, excl_families, cooldowns,
                 quotas=quotas, use_quota=use_quota, use_rotation=True,
@@ -3082,10 +3527,12 @@ def select_candidate(
                 events.append({
                     "ts": round(now, 3),
                     "model": rot_model,
+                    "candidate_key": chosen.get("candidate_key"),
                     "provider": quota_provider_for_entry(chosen),
                 })
                 rstate["events"] = events[-200:]
                 rstate["last_model"] = rot_model
+                rstate["last_candidate_key"] = chosen.get("candidate_key")
                 rstate["last_ts"] = round(now, 3)
                 write_json_atomic(DEFAULT_ROTATION_PATH, state)
                 meta["rotation_committed"] = True
@@ -3101,10 +3548,10 @@ def cmd_list(args: argparse.Namespace) -> int:
     if getattr(args, "schema", False):
         print(json.dumps(pools_payload(pools_path), ensure_ascii=False))
         return 0
-    pools = load_pools(pools_path)
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
     use_quota = not getattr(args, "no_quota", False)
-    quotas = load_quotas(refresh_fast=True, refresh_agy=False) if use_quota else {}
+    pools, quotas, source = routing_inputs(pools_path, use_quota=use_quota, merge=False)
+    use_quota = use_quota or routing.has_account_quotas(quotas)
     window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
     rot_state = _load_rotation_state()
     active_counts = _fetch_active_ao_counts()
@@ -3112,7 +3559,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     window_sec = max(60.0, window_min * 60.0)
 
     roles = [args.role] if args.role else list(pools.keys())
-    out: dict[str, Any] = {"pools_file": str(pools_path), "window_minutes": window_min, "roles": {}}
+    out: dict[str, Any] = {**source, "pools_file": str(pools_path), "window_minutes": window_min, "roles": {}}
     for r in roles:
         if r not in pools:
             print(f"Error: unknown role '{fp.redact_error(r)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
@@ -3121,20 +3568,21 @@ def cmd_list(args: argparse.Namespace) -> int:
         events = _prune_role_events(rstate, now, window_sec)
         used_counts: dict[str, int] = {}
         for ev in events:
-            m = str(ev["model"])
+            m = routing.state_key(ev)
             used_counts[m] = used_counts.get(m, 0) + 1
         items = []
         for entry in pools[r]:
-            cd = cooldowns.get(entry["model"])
+            cd = routing.lookup(cooldowns, entry)
             prov = quota_provider_for_entry(entry)
-            qrec = quotas.get(prov) if use_quota else None
+            qrec = routing.quota(entry, prov, quotas) if use_quota else None
             qpct = qrec.get("remaining_pct") if qrec else None
             w = float(entry.get("weight", 1))
-            used = used_counts.get(entry["model"], 0)
-            act = active_counts.get(entry["model"], 0)
+            used = routing.lookup(used_counts, entry) or 0
+            act = routing.lookup(active_counts, entry) or 0
             pacing = compute_pacing(qrec, now=now, provider=prov) if use_quota else _neutral_pacing()
             score = round(w + pacing["score_delta"] - used - act, 2)
             items.append({
+                **routing.public_binding(entry),
                 "channel": entry.get("channel"),
                 "provider": prov,
                 "model": entry["model"],
@@ -3182,17 +3630,13 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_pick(args: argparse.Namespace) -> int:
     pools_path = resolve_pools_path(args.pools)
-    pools = load_pools(pools_path)
-    if args.role not in pools:
-        print(f"Error: unknown role '{fp.redact_error(args.role)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
-        return 2
-
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
     use_quota = not getattr(args, "no_quota", False)
     use_rotation = not getattr(args, "no_rotate", False)
     commit_rotation = use_rotation and (not getattr(args, "peek", False))
     window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
-    quotas = load_quotas(refresh_fast=True, refresh_agy=False) if use_quota else {}
+    pools, quotas, source = routing_inputs(pools_path, use_quota=use_quota, role=args.role, account=args.account)
+    use_quota = use_quota or routing.has_account_quotas(quotas)
     try:
         chosen, candidates, family_relaxed, model_relaxed, qmeta = select_candidate(
             pools,
@@ -3211,6 +3655,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
         return 1
 
     result = {
+        **source, **routing.public_binding(chosen),
         "role": args.role,
         "channel": chosen.get("channel"),
         "harness": chosen.get("harness"),
@@ -3224,7 +3669,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
         "model_exclusion_relaxed": model_relaxed,
         "candidate_count": len(candidates),
         "candidates": [e["model"] for e in candidates],
-        "command_hint": build_command_hint(chosen, args.role),
+        "command_hint": build_command_hint(chosen, args.role) if chosen["resolved_account"] == "default" else None,
         "pools_file": str(pools_path),
     }
 
@@ -3239,13 +3684,35 @@ def cmd_pick(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_spawn(args: argparse.Namespace) -> int:
-    pools_path = resolve_pools_path(args.pools)
-    pools = load_pools(pools_path)
-    if args.role not in pools:
-        print(f"Error: unknown role '{fp.redact_error(args.role)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
-        return 2
+def _dispatch_state():
+    if not DEFAULT_ROTATION_PATH.exists():
+        return {"version": 1, "roles": {}}
+    state = _read_json_dict(DEFAULT_ROTATION_PATH)
+    if (not state or not isinstance(state.get("roles"), dict)
+            or not isinstance(state.get("dispatches", {}), dict)):
+        raise ValueError("DISPATCH_LEDGER_UNAVAILABLE")
+    return state
 
+
+def _account_member(channel, key):
+    if channel in routing.REGISTRY:
+        return (registry_members(channel) or {}).get(key)
+
+
+def startup_target(channel, provider, account, version):
+    view = account_buckets().get(f"{provider}::{account}", {})
+    member = _account_member(channel, account)
+    if (view.get("recommendation_eligible") and member and version
+            and view["identity_version"] == version == dispatch.identity_version(member)):
+        return member["external_ref"]
+
+
+def _dispatch_error(code, **fields):
+    print(json.dumps(dict(error=code, **fields)), file=sys.stderr)
+    return 1
+
+
+def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
     project_id = args.project or os.environ.get("AO_PROJECT_ID", "")
     if not project_id:
         print("Error: --project is required (or set AO_PROJECT_ID)", file=sys.stderr)
@@ -3254,39 +3721,162 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     prompt_text = args.prompt
     if args.prompt_file:
         prompt_text = pathlib.Path(args.prompt_file).read_text(encoding="utf-8")
-    if not prompt_text:
+    if not prompt_text or not prompt_text.strip():
         print("Error: --prompt or --prompt-file is required", file=sys.stderr)
         return 2
 
-    cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
-    use_quota = not getattr(args, "no_quota", False)
-    use_rotation = not getattr(args, "no_rotate", False)
-    window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
-    quotas = load_quotas(refresh_fast=True, refresh_agy=False) if use_quota else {}
-    try:
-        chosen, _, family_relaxed, model_relaxed, qmeta = select_candidate(
-            pools,
-            args.role,
-            set(args.exclude_model or []),
-            set(args.exclude_family or []),
-            cooldowns,
-            quotas=quotas,
-            use_quota=use_quota,
-            use_rotation=use_rotation,
-            commit_rotation=use_rotation and (not args.dry_run),
-            window_minutes=window_min,
-        )
-    except RuntimeError as e:
-        print(str(e), file=sys.stderr)
-        return 1
+    request_id = args.client_request_id or f"ao-pool-{uuid.uuid4().hex[:12]}"
+    key = dispatch.request_key(request_id)
+    task_digest = dispatch.digest([project_id, args.role, args.account, args.name, args.parent_session,
+                                   args.branch, args.base, args.exclude_model, args.exclude_family,
+                                   args.no_rotate, args.no_quota, args.window_min, prompt_text])
+    lock = DEFAULT_ROTATION_PATH.parent / "dispatch-locks" / f"req-{hashlib.sha256(request_id.encode()).hexdigest()[:12]}.lock"
+    with contextlib.nullcontext() if args.dry_run else _file_lock(lock):
+        record = None
+        selection_error = None
+        if not args.dry_run:
+            with _file_lock(DEFAULT_ROTATION_LOCK_PATH):
+                record = _dispatch_state().get("dispatches", {}).get(key)
+        if record is not None:
+            if record.get("task_digest") not in (task_digest, task_digest.replace("-", "")) or record.get("role") != args.role:
+                return _dispatch_error("REQUEST_ID_CONFLICT")
+            channel, base_model, account = record["candidate_key"].split("|")
+            chosen = dict(channel=channel, model=record["model"], candidate_key=record["candidate_key"],
+                          resolved_account=account, binding_mode=record["binding_mode"],
+                          effort=record["effort"], fast=record["fast"], harness=POOL_HARNESSES[channel])
+            source = {}
+            qmeta, family_relaxed, model_relaxed = {}, False, False
+        else:
+            path = resolve_pools_path(args.pools)
+            pools, quotas, source = routing_inputs(path, use_quota=not args.no_quota,
+                                                   role=args.role, account=args.account)
+            cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+            try:
+                chosen, _, family_relaxed, model_relaxed, qmeta = select_candidate(
+                    pools, args.role, set(args.exclude_model or []), set(args.exclude_family or []),
+                    cooldowns, quotas=quotas, use_quota=not args.no_quota or routing.has_account_quotas(quotas),
+                    use_rotation=not args.no_rotate, window_minutes=args.window_min)
+            except RuntimeError as exc:
+                if not args.account or args.dry_run:
+                    print(str(exc), file=sys.stderr)
+                    return 1
+                # The explicit target is already known even if all its rows are blocked.
+                chosen = pools[args.role][0]
+                selection_error = "NO_AVAILABLE_MODEL"
+            channel, base_model, account = chosen["candidate_key"].split("|")
+            if args.dry_run:
+                return _spawn_auto(args, chosen, project_id, prompt_text, request_id, qmeta,
+                                   family_relaxed, model_relaxed, source)
+            model_capability(channel, base_model)
+            model_capability(channel, chosen["model"])
+            if not routing.label(args.role) or (chosen.get("effort") and not routing.label(chosen["effort"])):
+                raise ValueError("INVALID_ROUTING_INPUT")
+            record = dispatch.intent(chosen, args.role, args.account is not None, task_digest,
+                                     _account_member(channel, account))
+        provider = quota_provider_for_entry(chosen)
 
+        def save(**changes):
+            record.update(changes)
+            with _file_lock(DEFAULT_ROTATION_LOCK_PATH):
+                state = _dispatch_state()
+                if record["state"] == "delivered" and not args.no_rotate and not record["rotation_recorded"]:
+                    now = time.time()
+                    role = state["roles"].setdefault(args.role, {})
+                    events = _prune_role_events(role, now, args.window_min * 60)
+                    if not any(event.get("request_id") == key for event in events):
+                        events.append(dict(ts=now, request_id=key, model=base_model,
+                                           candidate_key=record["candidate_key"], provider=provider))
+                        role.update(events=events, last_candidate_key=record["candidate_key"],
+                                    last_model=base_model, last_ts=now)
+                    record["rotation_recorded"] = True
+                state.setdefault("dispatches", {})[key] = record
+                _write_json_0600(DEFAULT_ROTATION_PATH, state)
+
+        if platform and record["session_id"] and record["state"] == "delivery_uncertain":
+            try:
+                delivered = platform.delivered(record["session_id"], request_id)
+                if delivered is True:
+                    save(state="delivered", reject_code=None)
+                elif delivered is not False:
+                    return _dispatch_error("DELIVERY_UNCERTAIN", sessionId=record["session_id"])
+            except (OSError, ValueError, RuntimeError, TypeError):
+                return _dispatch_error("DELIVERY_UNCERTAIN", sessionId=record["session_id"])
+        if record["state"] == "delivered":
+            if not record["rotation_recorded"] and not args.no_rotate:
+                save()
+            print(json.dumps(dict(delivered=True, candidate_key=record["candidate_key"],
+                                  sessionId=record["session_id"], binding_mode=record["binding_mode"])))
+            return 0
+        if record["state"] == "killed":
+            return _dispatch_error(record["reject_code"])
+        if source:
+            save()
+        handoff = None
+        if channel in routing.REGISTRY:
+            settings = read_ao_action("settings.get", {}, 2)
+            if isinstance(settings, dict) and type(settings.get("accountHandoff")) is bool:
+                handoff = settings["accountHandoff"]
+            source["accountHandoff"] = handoff
+        if record["binding_mode"] == "strict":
+            cap = platform.capability(provider) if platform else routing.capability(provider)
+            error = dispatch.lock_error(cap, handoff) or selection_error
+            if not error:
+                current = account_buckets()
+                member = _account_member(channel, account)
+                version = dispatch.identity_version(member)
+                if not version or not routing.current_member(member):
+                    error = "ACCOUNT_MISSING"
+                elif version != record["identity_version"]:
+                    error = "ACCOUNT_MAPPING_CHANGED"
+                else:
+                    view = routing.quota(dict(chosen, bucket_key=f"{provider}::{account}"), provider, current)
+                    skip = routing.skip_reason(view, routing.lookup(load_cooldowns(DEFAULT_COOLDOWN_PATH), chosen))
+                    if skip and skip != "low_quota":
+                        error = skip.upper()
+                    elif view.get("identity_version") != version:
+                        error = "ACCOUNT_MAPPING_CHANGED"
+            if error:
+                if not record["session_id"]:
+                    save(state="rejected_pregate", reject_code=error)
+            else:
+                error = dispatch.deliver(platform, record, save, request_id, prompt_text, member["external_ref"])
+                if not error:
+                    print(json.dumps(dict(delivered=True, candidate_key=record["candidate_key"],
+                                          sessionId=record["session_id"], binding_mode="strict", **source)))
+                    return 0
+            return _dispatch_error(error, targetAccountKey=account, binding_mode="strict",
+                                   sessionId=record["session_id"], clientRequestId=key, actualAccountKey=None,
+                                   sessionState=record["state"], cleanupSkippedReason=(
+                                       "unconfirmed_or_existing" if record["session_id"] and record["state"] != "killed"
+                                       else None), **source)
+        if record["state"] != "pending_gate":
+            return _dispatch_error("DELIVERY_UNCERTAIN")
+        startup = None
+        if channel in routing.REGISTRY and account != "default":
+            view = account_buckets().get(f"{provider}::{account}", {})
+            member = _account_member(channel, account)
+            unpaired_default = (view.get("unpaired_default") and member
+                                and member.get("is_default") is True)
+            if not unpaired_default:
+                startup = startup_target(channel, provider, account, record["identity_version"])
+                if not startup:
+                    return _dispatch_error("AUTO_STARTUP_ACCOUNT_UNVERIFIED")
+        save(state="delivery_uncertain")
+        rc = _spawn_auto(args, chosen, project_id, prompt_text, request_id, qmeta,
+                         family_relaxed, model_relaxed, source, startup=startup, version=record["identity_version"])
+        if rc == 0:
+            save(state="delivered")
+        return rc
+
+
+def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, family_relaxed, model_relaxed, source, *, startup=None, version=None):
+    source = {**source, **routing.public_binding(chosen)}
     ch = chosen.get("channel")
     harness = chosen.get("harness")
     model = chosen["model"]
     effort = chosen.get("effort")
     fast = bool(chosen.get("fast", False))
     parent_sid = resolve_parent_orchestrator(project_id, args.parent_session or os.environ.get("AO_SESSION_ID", ""))
-    client_req_id = args.client_request_id or f"ao-pool-{uuid.uuid4().hex[:16]}"
     watchdog_enabled = (not getattr(args, "no_watchdog", False)) and ch in ("ao-kimi", "ao-codex", "ao-agy")
 
     def maybe_attach_watchdog(worker_sid: str) -> dict[str, Any]:
@@ -3309,6 +3899,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             session_settings = {"approvalMode": "bypass-permissions"}
         print(json.dumps({
             "dry_run": True,
+            **source,
             "role": args.role,
             "projectId": project_id,
             "channel": ch,
@@ -3384,11 +3975,12 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         except OSError as e:
             print(json.dumps({
                 "error": "CODEBUDDY_SPAWN_FAILED",
-                "detail": fp.redact_error(str(e)),
-                "chosen": chosen,
+                "detail": "AO request failed",
+                "candidate_key": chosen["candidate_key"],
             }, ensure_ascii=False), file=sys.stderr)
             return 1
         print(json.dumps({
+            **source,
             "role": args.role,
             "channel": ch,
             "harness": "codebuddy-cli",
@@ -3428,34 +4020,33 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         try:
             body = request_ao_json("POST", "sessions", payload, timeout=KIMI_CHAT_START_TIMEOUT)
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
-            print(json.dumps({"error": f"HTTP {e.code}", "detail": "AO request failed", "chosen": chosen}, ensure_ascii=False), file=sys.stderr)
+            print(json.dumps({"error": f"HTTP {e.code}", "detail": "AO request failed", "candidate_key": chosen["candidate_key"]}, ensure_ascii=False), file=sys.stderr)
             return 1
         except (OSError, ValueError) as e:
-            print(json.dumps({"error": fp.redact_error(str(e)), "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
+            print(json.dumps({"error": "AO request failed", "clientRequestId": dispatch.request_key(client_req_id)}, ensure_ascii=False), file=sys.stderr)
             return 1
 
         session_id = body.get("session", {}).get("id")
         if not session_id:
-            print(json.dumps({"error": "AO 未返回会话 ID", "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
+            print(json.dumps({"error": "AO 未返回会话 ID", "clientRequestId": dispatch.request_key(client_req_id)}, ensure_ascii=False), file=sys.stderr)
             return 1
         try:
             applied_thinking = send_kimi_task(session_id, client_req_id, parent_sid, prompt_text, effort=effort)
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
             print(json.dumps({
                 "error": f"HTTP {e.code}", "detail": "AO request failed", "sessionId": session_id,
-                "clientRequestId": fp.redact_error(client_req_id),
+                "clientRequestId": dispatch.request_key(client_req_id),
             }, ensure_ascii=False), file=sys.stderr)
             return 1
         except (OSError, ValueError, RuntimeError) as e:
             print(json.dumps({
-                "error": fp.redact_error(str(e)), "sessionId": session_id, "clientRequestId": fp.redact_error(client_req_id),
+                "error": "AO request failed", "sessionId": session_id, "clientRequestId": dispatch.request_key(client_req_id),
             }, ensure_ascii=False), file=sys.stderr)
             return 1
 
         wd_info = maybe_attach_watchdog(session_id)
         out = {
+            **source,
             "role": args.role,
             "channel": ch,
             "harness": "kimi",
@@ -3475,18 +4066,13 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
 
-    if ch == "ao-codex" and fast:
-        payload = {
-            "projectId": project_id,
-            "kind": "worker",
-            "harness": "codex",
-            "model": model,
-            "mode": "chat",
-            "approvalMode": "bypass-permissions",
-            "displayName": args.name,
-            "clientRequestId": client_req_id,
-        }
-        if effort:
+    if startup or (ch == "ao-codex" and fast):
+        harness = POOL_HARNESSES[ch]
+        payload = dict(projectId=project_id, kind="worker", harness=harness, model=model, mode="chat",
+                       approvalMode="bypass-permissions", displayName=args.name, clientRequestId=client_req_id)
+        if startup:
+            payload["accountId"] = startup
+        if effort and ch == "ao-codex":
             payload["effort"] = str(effort)
         if parent_sid:
             payload["parentSessionId"] = parent_sid
@@ -3495,55 +4081,44 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         if args.branch:
             payload["branch"] = args.branch
 
+        fresh = sending = False
+        sid = None
         try:
             body = request_ao_json("POST", "sessions", payload, timeout=CODEX_CHAT_START_TIMEOUT)
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
-            print(json.dumps({"error": f"HTTP {e.code}", "detail": "AO request failed", "chosen": chosen}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        except (OSError, ValueError) as e:
-            print(json.dumps({"error": fp.redact_error(str(e)), "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
-            return 1
+            sid = body["session"]["id"]
+            if not isinstance(sid, str) or not sid:
+                raise ValueError("missing session")
+            path = f"sessions/{urllib.parse.quote(sid, safe='')}/conversation"
+            fresh = body.get("created") is True and not body.get("duplicate")
 
-        session_id = body.get("session", {}).get("id")
-        if not session_id:
-            print(json.dumps({"error": "AO 未返回会话 ID", "clientRequestId": fp.redact_error(client_req_id)}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        try:
-            turn_settings = send_codex_fast_task(session_id, client_req_id, parent_sid, prompt_text, effort=effort)
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
-            print(json.dumps({
-                "error": f"HTTP {e.code}", "detail": "AO request failed", "sessionId": session_id,
-                "clientRequestId": fp.redact_error(client_req_id),
-            }, ensure_ascii=False), file=sys.stderr)
-            return 1
-        except (OSError, ValueError, RuntimeError) as e:
-            print(json.dumps({
-                "error": fp.redact_error(str(e)), "sessionId": session_id, "clientRequestId": fp.redact_error(client_req_id),
-            }, ensure_ascii=False), file=sys.stderr)
-            return 1
+            def verify():
+                if startup:
+                    target = startup_target(ch, quota_provider_for_entry(chosen), chosen["resolved_account"], version)
+                    if target != startup or session_owner(harness, sid, 3) != startup or not conversation_empty(path):
+                        raise ValueError("unverified startup")
 
-        wd_info = maybe_attach_watchdog(session_id)
-        out = {
-            "role": args.role,
-            "channel": ch,
-            "harness": "codex",
-            "model": model,
-            "effort": effort,
-            "fastMode": bool(turn_settings.get("fastMode")),
-            "family": chosen.get("family", ""),
-            "quota": qmeta,
-            "mode": "chat",
-            "approvalMode": "bypass-permissions",
-            "turnSettings": turn_settings,
-            "initialTaskAccepted": True,
-            "watchdog": wd_info,
-            "family_exclusion_relaxed": family_relaxed,
-            "model_exclusion_relaxed": model_relaxed,
-            "response": {"session": {"id": fp.redact_error(str(body.get("session", {}).get("id", "")))}},
-        }
-        print(json.dumps(out, indent=2, ensure_ascii=False))
+            settings = prepare_codex_fast(sid, effort, verify) if fast and ch == "ao-codex" else {}
+            verify()
+            sending = True
+            result = request_ao_json("POST", f"{path}/steer-or-send", dict(
+                text=prompt_text, clientMessageId=client_req_id, senderSessionId=parent_sid))
+            if result.get("outcome") != "sent" and result.get("duplicate") is not True:
+                raise RuntimeError("delivery uncertain")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, http.client.HTTPException):
+            if startup and fresh and not sending:
+                with contextlib.suppress(OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
+                    if conversation_empty(path):
+                        subprocess.run([AO_BIN, "session", "kill", sid], capture_output=True, timeout=5)
+            code = "DELIVERY_UNCERTAIN" if sending else "AUTO_STARTUP_ACCOUNT_UNVERIFIED" if startup else "AO_SPAWN_FAILED"
+            return _dispatch_error(code, clientRequestId=dispatch.request_key(client_req_id))
+
+        print(json.dumps(dict(**source, role=args.role, channel=ch, harness=harness, model=model, effort=effort,
+                              fastMode=bool(settings), family=chosen.get("family", ""), quota=qmeta,
+                              mode="chat", approvalMode="bypass-permissions", turnSettings=settings,
+                              initialTaskAccepted=True, respects_native_handoff=True,
+                              watchdog=maybe_attach_watchdog(sid), family_exclusion_relaxed=family_relaxed,
+                              model_exclusion_relaxed=model_relaxed,
+                              response={"session": {"id": fp.redact_error(sid)}}), indent=2, ensure_ascii=False))
         return 0
 
     if ch in ("ao-agy", "ao-codex"):
@@ -3568,14 +4143,13 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             print(json.dumps({
                 "error": "AO_SPAWN_FAILED",
                 "returncode": proc.returncode,
-                "stdout": fp.redact_error(proc.stdout),
-                "stderr": fp.redact_error(proc.stderr),
-                "chosen": chosen,
+                "candidate_key": chosen["candidate_key"],
             }, ensure_ascii=False), file=sys.stderr)
             return proc.returncode
         spawned_sid = extract_spawned_session_id(proc.stdout.strip(), project_id, args.name)
         wd_info = maybe_attach_watchdog(spawned_sid)
         print(json.dumps({
+            **source,
             "role": args.role,
             "channel": ch,
             "harness": harness,
@@ -3587,11 +4161,10 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             "watchdog": wd_info,
             "family_exclusion_relaxed": family_relaxed,
             "model_exclusion_relaxed": model_relaxed,
-            "stdout": fp.redact_error(proc.stdout.strip()),
         }, indent=2, ensure_ascii=False))
         return 0
 
-    print(json.dumps({"error": f"UNSUPPORTED_CHANNEL: {ch}", "chosen": chosen}, ensure_ascii=False), file=sys.stderr)
+    print(json.dumps({"error": f"UNSUPPORTED_CHANNEL: {ch}", "candidate_key": chosen["candidate_key"]}, ensure_ascii=False), file=sys.stderr)
     return 1
 
 
@@ -4943,6 +5516,21 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
     return 2
 
 
+def cooldown_target(args):
+    buckets = account_buckets()
+    if not buckets and not args.account:
+        return args.model
+    pools, _, _ = routing_inputs(resolve_pools_path(args.pools), dashboard=True)
+    rows = [e for group in pools.values() for e in group if e["model"] == args.model]
+    if args.account:
+        rows, pin = routing.pin(rows, args.account, buckets, quota_provider_for_entry)
+        rows = routing.candidates(rows, buckets, quota_provider_for_entry, pin=pin)
+    keys = {r["candidate_key"] for r in rows}
+    if len(keys) != 1:
+        raise ValueError("ACCOUNT_SPEC_CONFLICT")
+    return keys.pop()
+
+
 def cmd_cooldown(args: argparse.Namespace) -> int:
     if not math.isfinite(args.minutes) or args.minutes <= 0:
         print("Error: --minutes must be a finite number > 0", file=sys.stderr)
@@ -4950,7 +5538,10 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
     until = time.time() + args.minutes * 60
     reason = fp.redact_error(args.reason)  # 写入与公开出口统一安全投影（清洗 ≥16hex 与 Cookie 形态）
-    cooldowns[args.model] = {"until": until, "reason": reason, "minutes": args.minutes}
+    target = cooldown_target(args)
+    cooldowns[target] = {"until": until, "reason": reason, "minutes": args.minutes}
+    if "|" in target:
+        cooldowns[target]["account_key"] = target.rsplit("|", 1)[1]
     save_cooldowns(DEFAULT_COOLDOWN_PATH, cooldowns)
     print(json.dumps({"model": args.model, "cooldown_minutes": args.minutes, "reason": reason, "state_file": str(DEFAULT_COOLDOWN_PATH)}, ensure_ascii=False))
     return 0
@@ -4961,7 +5552,7 @@ def cmd_clear_cooldown(args: argparse.Namespace) -> int:
     if args.all:
         cooldowns = {}
     elif args.model:
-        cooldowns.pop(args.model, None)
+        cooldowns.pop(cooldown_target(args), None)
     else:
         print("Error: specify --model <id> or --all", file=sys.stderr)
         return 2
@@ -4970,8 +5561,80 @@ def cmd_clear_cooldown(args: argparse.Namespace) -> int:
     return 0
 
 
+def bucket_override(args, buckets):
+    provider = args.provider
+    candidates = {k: v for k, v in buckets.items() if k.startswith(provider + "::")}
+    if args.account:
+        matches = [k for k, v in candidates.items() if v["account_key"] == args.account]
+        matches = matches or [k for k, v in candidates.items() if v["alias"] == args.account]
+    else:
+        matches = [k for k, v in candidates.items() if v["is_default"]]
+    if len(matches) != 1:
+        raise ValueError("ACCOUNT_SPEC_CONFLICT")
+    key = matches[0]
+    with _file_lock(_overrides_v2_lock_path()):
+        data = {"schema": 2, "overrides": _read_overrides_locked()}
+        entries = (_read_json_dict(DEFAULT_QUOTA_OVERRIDES_V2_PATH) or {}).get("buckets", {})
+        if args.quota_cmd == "clear":
+            entries.pop(key, None)
+        else:
+            version = candidates[key]["identity_version"]
+            if not version or not 0 <= args.percent <= 100 or not math.isfinite(args.hours) or args.hours < 0:
+                raise ValueError("INVALID_OVERRIDE")
+            entries[key] = dict(identity_version=version, remaining_pct=args.percent,
+                                until=time.time() + args.hours * 3600 if args.hours else 0)
+        _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, dict(data, buckets=entries))
+    print(json.dumps(dict(bucket_key=key, action=args.quota_cmd)))
+    return 0
+
+
+def default_bucket_view(provider, view):
+    if not view["error_code"]:
+        result = _daemon_view(provider, view, time.time())
+        # An unpaired default carries a reading, not a proven identity.
+        result.update(identity_state="bound" if view["paired"] else "unverified", quota_state=view["quota_state"])
+        if view["quota_state"] == "override":
+            result.update(effective_source="override", source="manual_override")
+        return result
+    auth = view["error_code"] == "auth_blocked"
+    # Legacy providers reserve "stale" for usable numeric readings. The bucket keeps the cause.
+    return dict(provider=provider, source="daemon_snapshot", effective_source="probe",
+                status="auth_required" if auth else "capacity_unknown",
+                status_class="auth_exec" if auth else "capacity_unknown",
+                routing_effect=view["routing_effect"], quota_state=view["routing_effect"],
+                remaining_pct=None, display_pct=None, identity_state="unknown", account_fp8=None, fp_match=None)
+
+
+def cmd_accounts(args):
+    if args.action != "links" and (not args.channel or not args.ao_account
+                                   or (args.action == "link" and not args.quota_account)):
+        raise ValueError("INVALID_ROUTING_INPUT")
+    buckets = account_buckets(command=args if args.action != "links" else None)
+    rows = []
+    for link in (read_widget_snapshot(accounts.links_path()) or {}).get("links", []):
+        if not isinstance(link, dict) or (args.channel and link.get("channel") != args.channel):
+            continue
+        channel, e, q = link.get("channel"), link.get("ao_account_key"), link.get("quota_account_key")
+        if channel not in routing.REGISTRY or link.get("basis") not in ("canonical_id_match", "user_confirmed_link"):
+            continue
+        paired = any(buckets.get(f"{p}::{e}", {}).get("paired") for p, c in routing.NATIVE.items() if c == channel)
+        rows.append(dict(channel=channel, ao_account_key=routing.account_key(e), quota_account_key=routing.account_key(q),
+                         basis=link["basis"], paired=paired))
+    print(json.dumps(dict(links=rows, channel_accounts=routing.channel_accounts(buckets))))
+    return 0
+
+
 def cmd_quota(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "quota_cmd", None)
+    if subcmd == "clear" and args.all and not args.account:
+        with _file_lock(_overrides_v2_lock_path()):
+            _write_json_0600(DEFAULT_QUOTA_OVERRIDES_V2_PATH, {"schema": 2, "overrides": {}})
+        print(json.dumps({"cleared": "all", "remaining_overrides": []}))
+        return 0
+    if subcmd in ("set", "clear"):
+        buckets = account_buckets()
+        if args.account or args.provider in buckets.managed:
+            return bucket_override(args, buckets)
     if subcmd == "set":
         pct = float(args.percent)
         if not math.isfinite(pct) or pct < 0 or pct > 100:
@@ -4981,7 +5644,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
             print(f"Error: unknown provider '{fp.redact_error(args.provider)}'", file=sys.stderr)
             return 2
         hours = float(args.hours)
-        cur, _exec, _sig = _read_current()  # 身份读取在锁外
+        cur, _exec, _sig = _read_current(non_native=True) if buckets else _read_current()  # 身份读取在锁外
         cur_fp = cur.get(args.provider)
         now = time.time()
         if cur_fp:
@@ -5007,19 +5670,16 @@ def cmd_quota(args: argparse.Namespace) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return rc
     if subcmd == "clear":
-        if not args.all and not args.provider:
+        if not args.provider:
             print("Error: specify provider or --all", file=sys.stderr)
             return 2
-        if not args.all and args.provider not in QUOTA_PROVIDERS:
+        if args.provider not in QUOTA_PROVIDERS:
             print("error: unknown provider", file=sys.stderr)  # 固定文案，绝不回显未识别实参
             return 2
 
         def mutate(overrides):
-            if args.all:
-                overrides.clear()
-            else:
-                overrides.pop(args.provider, None)
-            return (0, {"cleared": "all" if args.all else args.provider, "remaining_overrides": list(overrides.keys())})
+            overrides.pop(args.provider, None)
+            return (0, {"cleared": args.provider, "remaining_overrides": list(overrides.keys())})
 
         rc, out = _overrides_transaction(mutate)
         print(json.dumps(out, ensure_ascii=False))
@@ -5100,19 +5760,33 @@ def cmd_quota(args: argparse.Namespace) -> int:
             if p not in QUOTA_PROVIDERS:
                 print(f"Error: unknown provider '{fp.redact_error(p)}'", file=sys.stderr)
                 return 2
-    quotas = load_quotas(
-        force_refresh=bool(getattr(args, "refresh", False)),
-        refresh_fast=True,
-        refresh_agy=not bool(getattr(args, "no_agy", False)),
-        providers=providers,
-    )
+    buckets = account_buckets(mirror=True)
+    managed = buckets.managed
+    public = {}
+    if managed:
+        selected = {k: v for k, v in buckets.items() if not providers or k.split("::")[0] in providers}
+        quotas = {p: v for p, v in dashboard_quotas().items() if p not in managed
+                  and (not providers or p in providers)}
+        legacy = [p for p in (providers or []) if p not in routing.NATIVE]
+        if legacy:
+            quotas.update(load_quotas(providers=legacy, force_refresh=args.refresh, non_native=True))
+        for key, view in selected.items():
+            provider = key.split("::")[0]
+            if view["is_default"]:
+                quotas[provider] = default_bucket_view(provider, view)
+        public["buckets"] = {k: {f: v[f] for f in ("remaining_pct", "status", "error_code", "routing_effect")}
+                             for k, v in selected.items()}
+    else:
+        quotas = load_quotas(
+            force_refresh=bool(getattr(args, "refresh", False)),
+            refresh_fast=True, refresh_agy=not args.no_agy, providers=providers)
     ordered = sorted(
         quotas.values(),
         key=lambda x: (x.get("remaining_pct") is not None, float(x.get("remaining_pct") or -1.0)),
         reverse=True,
     )
     if getattr(args, "json", False):
-        print(json.dumps({"providers": ordered, "cache_file": str(DEFAULT_QUOTA_CACHE_V2_PATH), "low_threshold_pct": QUOTA_LOW_THRESHOLD_PCT, "tie_band_pct": QUOTA_TIE_BAND_PCT}, indent=2, ensure_ascii=False))
+        print(json.dumps({**public, "providers": ordered, "cache_file": str(DEFAULT_QUOTA_CACHE_V2_PATH), "low_threshold_pct": QUOTA_LOW_THRESHOLD_PCT, "tie_band_pct": QUOTA_TIE_BAND_PCT}, indent=2, ensure_ascii=False))
         return 0
 
     now = time.time()
@@ -5146,6 +5820,42 @@ def dashboard_quotas():
             for p, row in daemon_quotas(_daemon_snapshot_v2_path(), now).items()}
 
 
+def routing_inputs(path, *, dashboard=False, cache_only=False, use_quota=True, merge=True, role=None, account=None):
+    raw = path.read_bytes()
+    pools = json.loads(raw)["pools"]
+    buckets = account_buckets()
+    bound = any(r.get("account") not in (None, "default") for rows in pools.values() for r in rows)
+    if role and role not in pools:
+        raise ValueError("UNKNOWN_ROLE")
+    for name, rows in pools.items():
+        pin = None
+        if account is not None and name == role:
+            rows, pin = routing.pin(rows, account, buckets, quota_provider_for_entry)
+        pools[name] = routing.candidates(rows, buckets, quota_provider_for_entry, merge=merge, pin=pin)
+    managed = buckets.managed
+    if dashboard or managed or bound or account is not None:
+        quotas = dashboard_quotas()
+        for provider in managed:
+            # An unresolved managed default must never fall through to a local probe.
+            quotas[provider] = dict(routing_effect="blocked", quota_state="blocked",
+                                    error_code="account_missing", remaining_pct=None)
+        if not dashboard and use_quota:
+            legacy = {quota_provider_for_entry(row) for name, rows in pools.items() if not role or role == name
+                      for row in rows if row.get("enabled", True) and row["binding_mode"] == "auto"}
+            legacy = legacy.intersection(QUOTA_PROVIDERS).difference(routing.NATIVE)
+            if legacy:
+                quotas.update(load_quotas(providers=sorted(legacy), cache_only=cache_only, non_native=True))
+        quotas.update(buckets)
+        for rows in pools.values():
+            for row in rows:
+                if row["binding_mode"] == "strict" and row["bucket_key"] not in buckets:
+                    quotas[row["bucket_key"]] = dict(routing_effect="blocked", quota_state="blocked",
+                                                     error_code="account_missing", remaining_pct=None)
+    else:
+        quotas = load_quotas(cache_only=cache_only) if use_quota else {}
+    return pools, quotas, pool_source(path, raw)
+
+
 def cmd_rotation(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "rot_cmd", None)
     if subcmd == "reset":
@@ -5158,7 +5868,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 if target_role:
                     state.setdefault("roles", {}).pop(target_role, None)
                 else:
-                    state = {"version": 1, "roles": {}}
+                    state["roles"] = {}
                 write_json_atomic(DEFAULT_ROTATION_PATH, state)
                 print(json.dumps({"reset": target_role or "all", "file": str(DEFAULT_ROTATION_PATH)}, ensure_ascii=False))
                 return 0
@@ -5166,14 +5876,11 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
     pools_path = resolve_pools_path(getattr(args, "pools", None))
-    pools = load_pools(pools_path)
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
     use_quota = not getattr(args, "no_quota", False)
-    cache_only = bool(getattr(args, "cache_only", False))
-    if getattr(args, "dashboard", False):
-        quotas = dashboard_quotas()
-    else:
-        quotas = load_quotas(refresh_fast=True, refresh_agy=False, cache_only=cache_only) if use_quota else {}
+    pools, quotas, source = routing_inputs(pools_path, dashboard=args.dashboard,
+                                            cache_only=args.cache_only, use_quota=use_quota)
+    use_quota = use_quota or routing.has_account_quotas(quotas)
     window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
     steps = max(1, min(30, int(getattr(args, "steps", 8) or 8)))
     raw_state = _load_rotation_state()
@@ -5183,6 +5890,8 @@ def cmd_rotation(args: argparse.Namespace) -> int:
 
     roles = [args.role] if getattr(args, "role", None) else list(pools.keys())
     out: dict[str, Any] = {
+        **source,
+        "unattributed_active": active_counts.get("unattributed", 0),
         "formula": "score = weight + pacing_delta - used_in_window - active_running",
         "window_minutes": window_min,
         "state_file": str(DEFAULT_ROTATION_PATH),
@@ -5200,7 +5909,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
         # Snapshot current scores
         used_now: dict[str, int] = {}
         for ev in rstate["events"]:
-            m = str(ev["model"])
+            m = routing.state_key(ev)
             used_now[m] = used_now.get(m, 0) + 1
         snap = []
         for e in pools[r]:
@@ -5208,14 +5917,12 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 continue
             m = e["model"]
             prov = quota_provider_for_entry(e)
-            qview = quotas.get(prov) or {}
+            qview = routing.quota(e, prov, quotas) if use_quota else {}
             qpct = qview.get("remaining_pct") if use_quota else None
-            cd = m in cooldowns
-            blocked = use_quota and qview.get("routing_effect") == "blocked"
-            low_q = (qpct is not None and float(qpct) <= QUOTA_LOW_THRESHOLD_PCT)
+            skip = routing.skip_reason(qview, routing.lookup(cooldowns, e))
             w = float(e.get("weight", 1))
-            u = used_now.get(m, 0)
-            a = active_counts.get(m, 0)
+            u = routing.lookup(used_now, e) or 0
+            a = routing.lookup(active_counts, e) or 0
             pacing = compute_pacing(qview, now=now, provider=prov) if use_quota else _neutral_pacing()
             _, boost_meta = apply_surplus_boost(e, qview, r, now=now) if (use_quota and qview) else (dict(e), None)
             boost_preview = _boost_preview_tag(prov, e, boost_meta)
@@ -5224,6 +5931,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
             raw_channel = e.get("channel")
             channel_val = raw_channel.strip() if isinstance(raw_channel, str) and raw_channel.strip() else None
             snap.append({
+                **routing.public_binding(e),
                 "model": m,
                 "provider": prov,
                 "channel": channel_val,
@@ -5236,8 +5944,9 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 "quota_pct": qpct,
                 "quota_state": qview.get("quota_state") if use_quota else None,
                 "routing_effect": qview.get("routing_effect") if use_quota else None,
-                "eligible": (not cd) and (not blocked) and (not low_q),
-                "skip_reason": "cooldown" if cd else ("auth_blocked" if blocked else ("low_quota" if low_q else None)),
+                "eligible": skip is None,
+                "recommendation_eligible": qview.get("recommendation_eligible", skip is None),
+                "skip_reason": skip,
                 "pacing": {
                     "state": pacing["state"],
                     "surplus_pct": pacing["surplus_pct"],
@@ -5263,23 +5972,27 @@ def cmd_rotation(args: argparse.Namespace) -> int:
             except RuntimeError:
                 break
             preview.append({
+                **routing.public_binding(chosen),
+                "channel": chosen["channel"],
                 "step": step_i,
                 "model": chosen["model"],
                 "provider": quota_provider_for_entry(chosen),
                 "score": meta.get("chosen_score"),
                 "used_before": meta.get("chosen_used_in_window"),
                 "quota_pct": meta.get("chosen_remaining_pct"),
-                "quota_state": (quotas.get(quota_provider_for_entry(chosen)) or {}).get("quota_state"),
-                "routing_effect": (quotas.get(quota_provider_for_entry(chosen)) or {}).get("routing_effect"),
+                "quota_state": routing.quota(chosen, quota_provider_for_entry(chosen), quotas).get("quota_state"),
+                "routing_effect": routing.quota(chosen, quota_provider_for_entry(chosen), quotas).get("routing_effect"),
                 "tie_band_size": len(meta.get("tier_top_band") or []),
             })
             rot_model = str(meta.get("base_model") or chosen["model"])
             rstate["events"].append({
                 "ts": round(now, 3),
                 "model": rot_model,
+                "candidate_key": chosen["candidate_key"],
                 "provider": quota_provider_for_entry(chosen),
             })
             rstate["last_model"] = rot_model
+            rstate["last_candidate_key"] = chosen["candidate_key"]
 
         out["roles"][r] = {"current": [{k: v for k, v in item.items() if k != "_pace_label"} for item in snap], "next_picks": preview, "_snap_with_labels": snap}
 
@@ -5388,6 +6101,7 @@ def main() -> int:
     p_pick.add_argument("--no-rotate", action="store_true", help="禁用窗口轮转，退回静态权重分层")
     p_pick.add_argument("--no-quota", action="store_true", help="禁用余量感知")
     p_pick.add_argument("--json", action="store_true", help="JSON 输出")
+    p_pick.add_argument("--account", help="指定账号键或唯一别名")
     p_pick.set_defaults(func=cmd_pick)
 
     p_spawn = sub.add_parser("spawn", help="按角色池轮转抽签（能力-窗口使用 + 同分余量优先）并创建 AO 会话")
@@ -5411,6 +6125,8 @@ def main() -> int:
     p_spawn.add_argument("--stall-minutes", type=float, default=WATCHDOG_DEFAULT_STALL_MIN, help="Watchdog 中途静默无事件阈值（默认 20 分钟；有新事件推进绝不打断）")
     p_spawn.add_argument("--idle-grace-seconds", type=float, default=WATCHDOG_DEFAULT_IDLE_GRACE_SEC, help="Watchdog 停机未回报缓冲秒数（默认 90 秒）")
     p_spawn.add_argument("--dry-run", action="store_true", help="仅模拟抽签与参数组装，不实际创建会话且不消耗窗口计数")
+    p_spawn.add_argument("--account", help="指定账号键或唯一别名")
+    p_spawn.add_argument("--json", action="store_true")
     p_spawn.set_defaults(func=cmd_spawn)
 
     p_wd = sub.add_parser("watchdog", help="管理只读活性 Watchdog（daemon / ls / stop / start）")
@@ -5461,6 +6177,14 @@ def main() -> int:
     p_wglob.add_argument("--poll-seconds", type=float, default=WATCHDOG_GLOBAL_POLL_SEC)
     p_wglob.set_defaults(func=cmd__watch_global)
 
+    p_accounts = sub.add_parser("accounts", help="查看和维护 AO 执行账号与配额账号关联")
+    p_accounts.add_argument("action", choices=("link", "unlink", "links"))
+    p_accounts.add_argument("--channel", choices=tuple(routing.REGISTRY))
+    p_accounts.add_argument("--ao-account", "--ao-account-key")
+    p_accounts.add_argument("--quota-account", "--quota-account-key")
+    p_accounts.add_argument("--json", action="store_true")
+    p_accounts.set_defaults(func=cmd_accounts)
+
     p_cd = sub.add_parser("cooldown", help="将限流/额度耗尽的模型标记为临时冷却")
     p_cd.add_argument("--model", required=True, help="模型 ID")
     p_cd.add_argument("--minutes", type=float, default=30.0, help="冷却分钟数（默认 30）")
@@ -5472,10 +6196,21 @@ def main() -> int:
     p_clr.add_argument("--all", action="store_true", help="清除全部冷却")
     p_clr.set_defaults(func=cmd_clear_cooldown)
 
+    for command in (p_cd, p_clr, p_qset, p_qclr):
+        command.add_argument("--account", help="选择实际账号")
+    for command in (p_cd, p_clr):
+        command.add_argument("--pools", help="读取模型所属来源")
     args = parser.parse_args()
     if args.cmd == "pacing" and args.force and not args.init:
         p_pacing.error("--force requires --init")
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, OSError) as exc:
+        code = str(exc)
+        if not re.fullmatch("[A-Z_]+", code):
+            code = "INVALID_ROUTING_INPUT"
+        print(json.dumps({"error": code}), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

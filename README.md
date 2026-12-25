@@ -13,7 +13,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Quick start](#quick-start) · [Reading the rings](#reading-the-rings) · [Period colors](#period-colors) · [Polling lanes](#custom-polling-lanes) · [Layout & icons](#layout-and-icons) · [Providers](#supported-providers) · [Toolbox & MCP](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts](#keyboard-shortcuts)
+[Quick start](#quick-start) · [Reading the rings](#reading-the-rings) · [Period colors](#period-colors) · [Polling lanes](#custom-polling-lanes) · [Layout & icons](#layout-and-icons) · [Providers](#supported-providers) · [Multi-account & bridge updates](#multi-account--reliability-updates) · [Toolbox & MCP](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts](#keyboard-shortcuts)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capsule-cycles-dark.png">
@@ -172,6 +172,14 @@ Matching weekly and 5h reset times cannot establish that a local snapshot belong
 
 ---
 
+## Multi-Account & Reliability Updates
+
+- **Independent multi-account collection (Codex & Antigravity).** `ai-quota-daemon` maintains a private local account registry separate from any legacy routing files, allowing multiple isolated Codex and Antigravity accounts with per-account selection in both `AIQuotaHUD.app` and `ai-quota-tui`. Removing an account revokes its snapshot entry before cleaning up local metadata (quarantining state on failure rather than falling back to stale readings).
+- **Dynamic timeouts & non-blocking snapshots.** Default provider budgets are now **Codex `30s` / `1` retry**, **Antigravity `75s` / `1` retry**, and **Bailian `30s` / `0` retries** (with the previous `15s` Bailian fallback clamp removed); other built-in providers stay at `15s` / `0` retries. `AIQuotaHUD.app` computes its manual refresh deadline dynamically from the active config as `clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`. In the optional `ao-bridge`, `GET /v1/snapshot` tracks post-build stamps for self-written files and performs byte/generation-idempotent cache writes to avoid rebuild loops, while external `account-links.json` updates still invalidate immediately.
+- **Account-link routing & `codebuddy-cli` model discovery.** Optional `plugins/ao-bridge` supports verified bijective account links (`ao-pool.py accounts link/unlink`), passes real anonymous single-account quota readings through to unpaired default accounts without claiming pairing, hides raw automatic account hashes (such as `aoa_*`) on single-account HUD candidate rows while keeping aliases, organizations, strict bindings, and multi-account labels visible, and discovers `codebuddy-cli` models dynamically from the local CLI (`8s` timeout, `300s` success TTL cache) alongside non-blocking background catalog fetches on `GET /v1/pools`.
+
+---
+
 ## Extensible Toolbox and AI-Native Workflow
 
 <p align="center">
@@ -295,7 +303,7 @@ Polling lanes and intervals (`polling_lanes`), provider assignments (`provider_l
 </picture>
 </p>
 
-- **Defaults & ranges.** Out of the box there are two lanes: `fast` (`快通道`, 300s / 5 min) and `slow` (`慢通道`, 600s / 10 min). Antigravity defaults to `slow` (45s timeout, 1 retry); other built-in providers default to `fast` (15s timeout, Bailian 30s, 0 retries). Every lane accepts **1–120 minutes (60–7200s)**, timeouts **5–180s**, and retries **0–3**.
+- **Defaults & ranges.** Out of the box there are two lanes: `fast` (`快通道`, 300s / 5 min) and `slow` (`慢通道`, 600s / 10 min). Antigravity defaults to `slow` (75s timeout, 1 retry); Codex defaults to `fast` (30s timeout, 1 retry); Bailian defaults to `fast` (30s timeout, 0 retries); other built-in providers default to `fast` (15s timeout, 0 retries). Every lane accepts **1–120 minutes (60–7200s)**, timeouts **5–180s**, and retries **0–3**. Manual refresh in the HUD dynamically scales its deadline from those configured budgets (`90s–360s`).
 - **Manage lanes in the HUD.** In **采集设置** (Collection settings), click **+ 新增通道** to add a custom lane, use the pencil icon to rename it (1–24 printable characters) or pick presets (`1`, `5`, `10`, `20`, `60` min), and adjust minutes with `−` / `+`. Deleting an unused lane removes it immediately; deleting an in-use lane prompts you inline (**改派至**) to reassign its providers first (at least one lane must remain).
 - **Provider-level dropdown assignment.** Under **渠道设置**, assign each provider through its **通道** dropdown, then click **保存采集设置** to hot-reload. Bindings stay keyed by `provider_id` and `lane.id`, so all channels from the same provider (such as Antigravity’s Gemini and Claude) share one polling schedule. **恢复采集默认值** stages a reset back to `fast` and `slow` until you save.
 - **TUI & CLI support.** Press `s` in `ai-quota-tui` to adjust intervals (1–120 min) for all existing lanes, timeouts, and retries, and press `l` / `Space` to cycle a provider across existing lanes (`r` / `0` resets to `fast` and `slow`). From the CLI, run `ai-quota-daemon config get` to list lane IDs, then assign any existing lane with `--lane PROVIDER=LANE_ID`. Creating, renaming, and deleting custom lanes is done in the HUD Collection Settings page.

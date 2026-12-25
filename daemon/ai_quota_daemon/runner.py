@@ -14,6 +14,8 @@ import threading
 import time
 from typing import TextIO
 
+from .account_registry import active_index, read_local_members
+from .account_runtime import AccountBatch, RevocationError
 from .base import ChannelResult, ProviderPlugin
 from .config import (
     DaemonConfig,
@@ -108,9 +110,9 @@ def _emit_ndjson(stream: TextIO | None, payload: dict) -> None:
     stream.flush()
 
 
-def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float) -> list[ChannelResult]:
+def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float, batch: AccountBatch | None) -> list[ChannelResult]:
     try:
-        results = plugin.fetch(home, timeout)
+        results = batch.fetch(plugin, timeout) if batch else plugin.fetch(home, timeout)
         # A fetch cannot publish data under another provider's ID. Missing
         # children fail independently and retain their own last good sample.
         if plugin.channels:
@@ -138,6 +140,8 @@ def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float) -> list[Chan
                 for cid in plugin.channel_ids
             ]
         return results
+    except RevocationError:
+        raise
     except Exception as exc:
         msg = sanitize_error_text(str(exc))
         return [
@@ -160,18 +164,19 @@ def _run_plugin(
     *,
     timeout: float,
     retries: int,
+    batch: AccountBatch | None = None,
     retry_delay_sec: float = DEFAULT_RETRY_DELAY_SEC,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[list[ChannelResult], PluginRunStats]:
     """Fetch one provider, retrying with backoff while the provider keeps timing out."""
     started = time.monotonic()
     retried = 0
-    results = _fetch_once(plugin, home, timeout)
+    results = _fetch_once(plugin, home, timeout, batch)
     while _is_timeout(results) and retried < max(0, retries):
         retried += 1
         if retry_delay_sec > 0:
             sleep_fn(retry_delay_sec)
-        results = _fetch_once(plugin, home, timeout)
+        results = _fetch_once(plugin, home, timeout, batch)
     stats = PluginRunStats(
         provider_id=plugin.provider_id,
         timeout_sec=timeout,
@@ -186,6 +191,7 @@ def run_refresh(
     home: Path | None = None,
     *,
     provider_filter: str | None = None,
+    account: str | None = None,
     stream: bool = False,
     out_stream: TextIO | None = None,
     plugins: Sequence[ProviderPlugin] | None = None,
@@ -215,13 +221,17 @@ def run_refresh(
             return None
         active_config = config or load_daemon_config(home, plugins=all_registered)
 
+        write_lock = threading.Lock()
+        batch = AccountBatch(resolved_home, refresh=not scheduled, account=account, snapshot_lock=write_lock)
+        selected = batch.select(selected, active_config)
+        managed = {p.provider_id for p in selected if batch.enabled(p)}
         detected_map: dict[str, bool] = {}
         detected_plugins: list[ProviderPlugin] = []
         undetected_results: list[ChannelResult] = []
         for plugin in selected:
             is_det = False
             try:
-                is_det = bool(plugin.detect(resolved_home))
+                is_det = plugin.provider_id in managed or bool(plugin.detect(resolved_home))
             except Exception:
                 is_det = False
             detected_map[plugin.provider_id] = is_det
@@ -237,16 +247,37 @@ def run_refresh(
                         )
                     )
 
-        registry_entries: list[dict[str, object]] = []
-        for plugin in all_registered:
-            if plugin.provider_id in detected_map:
-                is_det = detected_map[plugin.provider_id]
-            else:
-                try:
-                    is_det = bool(plugin.detect(resolved_home))
-                except Exception:
-                    is_det = False
-            registry_entries.append(plugin.to_registry_entry(is_det))
+        def _active_accounts_map() -> dict[str, dict[str, dict[str, object]] | None]:
+            out: dict[str, dict[str, dict[str, object]] | None] = {}
+            for p in all_registered:
+                if getattr(p, "account_adapter", None) is not None:
+                    members, err = read_local_members(resolved_home, p.provider_id)
+                    if not err and members is not None:
+                        out[p.provider_id] = active_index(members)
+            return out
+
+        def _build_registry_entries() -> list[dict[str, object]]:
+            entries: list[dict[str, object]] = []
+            for plugin in all_registered:
+                if plugin.provider_id in detected_map:
+                    is_det = detected_map[plugin.provider_id]
+                else:
+                    try:
+                        is_det = plugin.provider_id in managed or bool(plugin.detect(resolved_home))
+                    except Exception:
+                        is_det = False
+                if plugin.channels:
+                    caps = (
+                        batch.capabilities_for(plugin)
+                        if plugin.provider_id in managed
+                        else plugin.account_capabilities(resolved_home)
+                    )
+                    entries.append(plugin.to_registry_entry(is_det, capabilities_override=caps))
+                else:
+                    entries.append(plugin.to_registry_entry(is_det))
+            return entries
+
+        registry_entries = _build_registry_entries()
 
         pending = [p.provider_id for p in detected_plugins]
 
@@ -265,11 +296,12 @@ def run_refresh(
                 },
             )
 
-        write_lock = threading.Lock()
         all_results: list[ChannelResult] = list(undetected_results)
 
         if undetected_results and stream:
             with write_lock:
+                if batch.revocation_error is not None:
+                    raise batch.revocation_error
                 existing = load_snapshot(home)
                 snap = merge_channel_results(
                     existing,
@@ -277,6 +309,7 @@ def run_refresh(
                     auto_refresh_enabled=auto_enabled,
                     screen_locked=screen_locked,
                     provider_registry=registry_entries,
+                    active_accounts_by_provider=_active_accounts_map(),
                 )
                 save_snapshot(snap, home)
 
@@ -287,6 +320,7 @@ def run_refresh(
                         _run_plugin,
                         plugin,
                         resolved_home,
+                        batch=batch if plugin.provider_id in managed else None,
                         timeout=active_config.timeout_for(
                             plugin.provider_id, default_timeout=plugin.default_timeout
                         ),
@@ -302,6 +336,8 @@ def run_refresh(
                     plugin = future_map[future]
                     try:
                         res_list, stats = future.result()
+                    except RevocationError:
+                        raise
                     except Exception as exc:
                         res_list = [
                             ChannelResult.failure(
@@ -326,9 +362,16 @@ def run_refresh(
                         )
                     if stats_out is not None:
                         stats_out[plugin.provider_id] = stats.summary()
+                    if account is not None and provider_filter:
+                        channel = provider_filter.strip().casefold()
+                        if channel in plugin.channel_ids:
+                            res_list = [r for r in res_list if r.id == channel]
                     all_results.extend(res_list)
                     if stream:
                         with write_lock:
+                            if batch.revocation_error is not None:
+                                raise batch.revocation_error
+                            registry_entries = _build_registry_entries()
                             existing = load_snapshot(home)
                             snap = merge_channel_results(
                                 existing,
@@ -336,6 +379,7 @@ def run_refresh(
                                 auto_refresh_enabled=auto_enabled,
                                 screen_locked=screen_locked,
                                 provider_registry=registry_entries,
+                                active_accounts_by_provider=_active_accounts_map(),
                             )
                             save_snapshot(snap, home)
                         cids = {r.id for r in res_list}
@@ -352,6 +396,9 @@ def run_refresh(
                         )
 
         with write_lock:
+            if batch.revocation_error is not None:
+                raise batch.revocation_error
+            registry_entries = _build_registry_entries()
             existing = load_snapshot(home)
             final_snap = merge_channel_results(
                 existing,
@@ -359,6 +406,7 @@ def run_refresh(
                 auto_refresh_enabled=is_auto_refresh_enabled(home),
                 screen_locked=screen_locked,
                 provider_registry=registry_entries,
+                active_accounts_by_provider=_active_accounts_map(),
             )
             save_snapshot(final_snap, home)
 

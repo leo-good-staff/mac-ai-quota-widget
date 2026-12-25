@@ -240,6 +240,7 @@ struct HUDRootView: View {
                 AORoutingPacingView(loader: loader, state: state)
             } else if state.activePage == .toolbox {
                 ToolboxView(
+                    loader: loader,
                     model: toolboxModel,
                     onBack: { state.activePage = .overview },
                     onOpenTOTP: {
@@ -288,11 +289,15 @@ struct HUDRootView: View {
             }
         }
         .fixedSize()
-        .contextMenu { contextMenu }
+        .contextMenu { HUDContextMenu(loader: loader, state: state) }
     }
+}
 
-    @ViewBuilder
-    private var contextMenu: some View {
+struct HUDContextMenu: View {
+    @ObservedObject var loader: DataLoader
+    @ObservedObject var state: HUDState
+
+    var body: some View {
         if state.activePage == .overview && !state.collapsed {
             OverviewContextMenu(session: state.overview)
         }
@@ -662,7 +667,11 @@ struct ProviderCard: View {
     var alert: ChannelAlert? = nil
 
     private var subText: String? { subTextOverride ?? channel.subText }
-    private var tooltip: String? { tooltipOverride ?? channel.detailTooltip }
+    private var tooltip: String? {
+        let details = tooltipOverride ?? channel.detailTooltip
+        guard channel.displayName != channel.name else { return details }
+        return [channel.displayName, details].compactMap { $0 }.joined(separator: "\n")
+    }
 
     var body: some View {
         if let help = ChannelAlert.mergedTooltip(base: tooltip, detail: alert?.detail) {
@@ -673,7 +682,7 @@ struct ProviderCard: View {
     }
 
     private var cardContent: some View {
-        QuotaCard(title: channel.name, credits: channel.gauges.count == 1 ? subText : nil, channel: channel) {
+        QuotaCard(title: channel.displayName, credits: channel.gauges.count <= 1 ? subText : nil, channel: channel) {
             if isRefreshing {
                 BreathingDot()
                     .transition(.identity)
@@ -687,7 +696,10 @@ struct ProviderCard: View {
                     .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
             }
         } dials: {
-            if channel.gauges.count > 3 {
+            if channel.gauges.isEmpty && (channel.hasAccountMenu || channel.selectedKey != nil) {
+                Text(channel.accountIssue ?? alert?.detail ?? "暂无额度窗口")
+                    .foregroundStyle(.secondary).frame(height: 55)
+            } else if channel.gauges.count > 3 {
                 ScrollView(.horizontal, showsIndicators: false) { dials }
                     .frame(width: 144, height: 55)
             } else {
@@ -1076,7 +1088,7 @@ private struct CandidatePacingRow: View {
             }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
-                    Text(candidate.shortName)
+                    Text([candidate.shortName, candidate.accountLabel].compactMap { $0 }.joined(separator: " · "))
                         .font(.system(size: 10.5, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -1131,6 +1143,7 @@ private struct CandidatePacingRow: View {
 
     private var tooltip: String {
         var parts = [candidate.model, "权重 \(RolePoolFormatter.weightText(candidate.weight))"]
+        if let label = candidate.accountLabel { parts.append(label) }
         if let effort = RolePoolFormatter.effortTag(for: candidate) { parts.append(effort) }
         if let ch = candidate.channel, !ch.isEmpty {
             parts.append(ch)
@@ -1170,7 +1183,7 @@ struct CollapsedCapsule: View {
                     .frame(width: 6, height: 6)
                     .help(RolePoolFormatter.watchdogLabels(snapshot: loader.aoOnline ? loader.ao : nil).detail)
             }
-            CapsuleRings(loader: loader, overview: state.overview, icons: icons, periodColors: periodColors)
+            CapsuleRings(loader: loader, overview: state.overview, icons: icons, periodColors: periodColors, state: state)
             Spacer(minLength: 2)
             SpinningRefreshButton(isRefreshing: loader.manualRefreshing) { state.onRefresh() }
                 .accessibilityLabel("刷新全部渠道")

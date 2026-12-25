@@ -21,6 +21,65 @@ struct GaugeDatum: Equatable {
     var resetAt: Date? = nil  // Preserve the instant independently of the overview's compact label.
 }
 
+enum AccountText {
+    static func safe(_ raw: Any?) -> String? {
+        guard let s = DaemonProviderMeta.text(raw),
+              s.range(of: #"\A[\w .()·/+-]+\z"#, options: .regularExpression) != nil,
+              s.range(of: "[a-f0-9]{16}|sk-|sess_|bearer ", options: [.regularExpression, .caseInsensitive]) == nil
+        else { return nil }
+        return s
+    }
+
+    static func key(_ raw: Any?) -> String? { safe(DaemonProviderMeta.key(raw)) }
+}
+
+struct AccountName: Equatable {
+    let key: String
+    let alias: String?
+    let organization: String?
+
+    init(_ key: String, alias: Any?, organization: Any?) {
+        self.key = AccountText.key(key) ?? "无效账号"
+        self.alias = AccountText.safe(alias)
+        self.organization = AccountText.safe(organization)
+    }
+
+    private var title: String {
+        [alias ?? key, organization].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func label(among peers: [AccountName]) -> String {
+        let name = title
+        if peers.contains(where: { $0.key != key && $0.title == name }) {
+            return "\(name) · \(key)"
+        }
+        return name
+    }
+}
+
+struct QuotaCapability: Decodable, Equatable {
+    var quota_scope: String?
+    var manage_mode: String?
+    var isolation_verified: Bool?
+    var supports_add_remove: Bool?
+}
+
+struct QuotaAccount: Equatable, Identifiable {
+    let id: String
+    let name: AccountName
+    let claimDigest: String?
+    let identityVerified: Bool?
+    let isDefault: Bool
+    let reading: ChannelQuota
+    let removed: Bool
+    let updatedAt: Date?
+    let round: Int?
+    var summary: String {
+        if let alert = reading.alert { return alert.badge }
+        return reading.minRemaining.map { String(format: "%.0f%%", $0) } ?? reading.subText ?? "未知"
+    }
+}
+
 struct ChannelQuota: Equatable {
     let id: String             // channel key, e.g. "codex", "agy-gemini"
     let name: String           // display name
@@ -33,6 +92,21 @@ struct ChannelQuota: Equatable {
 
     var defaultIcon: String? = nil
     var alert: ChannelAlert? = nil
+    var accounts: [QuotaAccount] = []
+    var selectedKey: String?
+    var accountIssue: String?
+    var accountModeLabel: String {
+        if let accountIssue { return accountIssue }
+        if let alert, alert.isError { return alert.badge }
+        guard !accounts.isEmpty else { return "当前单号（匿名/未证多号）" }
+        let selected = accounts.first { $0.id == selectedKey }
+        return selected?.identityVerified == true ? "逐号已证" : "逐号查看"
+    }
+    var hasAccountMenu: Bool { accounts.count > 1 || accountIssue != nil }
+    var displayName: String {
+        guard hasAccountMenu, let item = accounts.first(where: { $0.id == selectedKey }) else { return name }
+        return "\(name) · \(item.name.label(among: accounts.map(\.name)))"
+    }
     var minRemaining: Double? { gauges.compactMap(\.remaining).min() }
     var needsAntigravityBackup: Bool {
         (id == "agy-gemini" || id == "agy-claude") && (isDegradedAntigravity || minRemaining == nil)
@@ -92,6 +166,7 @@ struct DaemonProviderMeta: Equatable, Identifiable {
     }
     var aliases: [String] = []
     var channels: [Channel] = []
+    var quota = QuotaCapability()
 
     // Build-time projection of the installed providers for old or missing snapshots.
     static let builtInDefaults: [Self] = {
@@ -178,7 +253,10 @@ struct DaemonProviderMeta: Equatable, Identifiable {
                 defaultRetries: (0...3).contains(retries) && retries.rounded() == retries ? Int(retries) : 0,
                 detected: det.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false,
                 aliases: aliases.prefix(16).compactMap(key).filter { owners[$0] == nil || owners[$0] == id },
-                channels: channels
+                channels: channels,
+                quota: QuotaCapability(quota_scope: key(row["quota_scope"]), manage_mode: key(row["manage_mode"]),
+                                       isolation_verified: ParserUtil.boolean(row["isolation_verified"]),
+                                       supports_add_remove: ParserUtil.boolean(row["supports_add_remove"]))
             ))
         }
         return result
@@ -236,7 +314,9 @@ struct CandidatePacing: Equatable {
 }
 
 struct AOCandidate: Equatable, Identifiable {
-    var id: String { model }
+    var candidateKey: String?
+    var accountLabel: String?
+    var id: String { candidateKey ?? model }
     let model: String
     let shortName: String
     let provider: String
@@ -293,8 +373,8 @@ struct RoleRotationPool: Equatable {
         var ranks: [String: Int] = [:]
         // A weighted preview can repeat a model. Each row gets only its first rank.
         for model in previewModels.prefix(3) {
-            let match = candidates.first { $0.model == model }
-                ?? candidates.first { $0.shortName == model }
+            let match = candidates.first { $0.id == model }
+                ?? candidates.first { $0.candidateKey == nil && $0.shortName == model }
             if let match, available.contains(match), ranks[match.id] == nil {
                 ranks[match.id] = ranks.count + 1
             }
@@ -425,6 +505,8 @@ enum PacingBadgeFormatter {
     static func badge(for candidate: AOCandidate) -> (label: String, category: Category) {
         if let reason = candidate.skipReason {
             switch reason {
+            case "exhausted": return ("已耗尽", .skip)
+            case "account_missing": return ("已移除", .skip)
             case "low_quota": return ("低余量", .skip)
             case "cooldown": return ("冷却中", .skip)
             case "auth_blocked": return ("鉴权拦截", .skip)
@@ -466,8 +548,8 @@ enum PacingConfigStore {
     static func read(from url: URL) -> AOPacingSettings {
         let config = (try? readObject(from: url)) ?? [:]
         return AOPacingSettings(
-            enabled: boolean(config["enabled"]) ?? true,
-            surplusBoostEnabled: boolean(config["surplus_boost_enabled"]) ?? true,
+            enabled: ParserUtil.boolean(config["enabled"]) ?? true,
+            surplusBoostEnabled: ParserUtil.boolean(config["surplus_boost_enabled"]) ?? true,
             deficitGuardDisabledProviders: disabledProviders(in: config)
         )
     }
@@ -530,17 +612,10 @@ enum PacingConfigStore {
         guard let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        if let version = config["version"], boolean(version) != nil || (version as? Int) != 1 {
+        if let version = config["version"], ParserUtil.boolean(version) != nil || (version as? Int) != 1 {
             throw CocoaError(.fileReadCorruptFile)
         }
         return config
-    }
-
-    private static func boolean(_ value: Any?) -> Bool? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
-            return nil
-        }
-        return number.boolValue
     }
 
     private static func posixError() -> POSIXError {
@@ -619,6 +694,13 @@ struct AOBridgeHealthTracker {
 }
 
 enum ParserUtil {
+    static func boolean(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
+    }
+
     static func num(_ any: Any?) -> Double? {
         if let d = any as? Double { return d }
         if let i = any as? Int { return Double(i) }
@@ -997,9 +1079,9 @@ enum AOSnapshotParser {
         let nextModel = shortModelName(firstModel)
         let nextRemaining = ParserUtil.num(first?["quota_pct"])
         let previewModels = preview?.prefix(3).compactMap { shortModelName($0["model"] as? String) } ?? []
-        let candidates = (rotation?["candidates"] as? [Any] ?? []).compactMap(parseCandidate)
-        let nextBoostPreview = firstModel.flatMap { model in
-            candidates.first { $0.model == model }?.pacing?.boostPreview
+        let candidates = parseCandidates(rotation?["candidates"])
+        let nextBoostPreview = (text(first?["candidate_key"]) ?? firstModel).flatMap { key in
+            candidates.first { $0.id == key }?.pacing?.boostPreview
         }
 
         var rotationRoles: [String: RoleRotationPool] = [:]
@@ -1168,8 +1250,8 @@ enum AOSnapshotParser {
     private static func parseRolePool(role: String, raw: [String: Any]?) -> RoleRotationPool {
         let state = text(raw?["state"]) ?? "unavailable"
         let preview = raw?["preview"] as? [[String: Any]]
-        let previewModels = preview?.prefix(3).compactMap { text($0["model"]) } ?? []
-        let candidates = (raw?["candidates"] as? [Any] ?? []).compactMap(parseCandidate)
+        let previewModels = preview?.prefix(3).compactMap { text($0["candidate_key"]) ?? text($0["model"]) } ?? []
+        let candidates = parseCandidates(raw?["candidates"])
         let omittedCount = (raw?["omitted_count"] as? Int) ?? 0
         return RoleRotationPool(
             role: role,
@@ -1180,9 +1262,38 @@ enum AOSnapshotParser {
         )
     }
 
-    private static func parseCandidate(_ value: Any) -> AOCandidate? {
-        guard let row = value as? [String: Any],
-              let model = row["model"] as? String,
+    private static func parseCandidates(_ value: Any?) -> [AOCandidate] {
+        let rows = (value as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+        let names = rows.map { row -> AccountName? in
+            guard let key = AccountText.key(row["resolved_account"]), key != "default" else { return nil }
+            return AccountName(key, alias: row["account_alias"], organization: row["org_name"])
+        }
+        let peers = names.compactMap { $0 }
+        var accountKeysByChannel: [String: Set<String>] = [:]
+        for (row, name) in zip(rows, names) {
+            guard let name else { continue }
+            let channel = text(row["channel"]) ?? text(row["provider"]) ?? ""
+            accountKeysByChannel[channel, default: []].insert(name.key)
+        }
+        return zip(rows, names).compactMap { row, name in
+            guard var candidate = parseCandidate(row) else { return nil }
+            if let name {
+                let channel = text(row["channel"]) ?? text(row["provider"]) ?? ""
+                let hasDisplayName = name.alias != nil || name.organization != nil
+                let isExplicitlyBound = text(row["binding_mode"]) == "strict"
+                    || (text(row["account"]).map { $0 != "default" } ?? false)
+                let needsDistinction = (accountKeysByChannel[channel]?.count ?? 0) >= 2
+                candidate.accountLabel = hasDisplayName || isExplicitlyBound || needsDistinction
+                    ? name.label(among: peers) : nil
+            } else {
+                candidate.accountLabel = AccountText.safe(row["account_alias"])
+            }
+            return candidate
+        }
+    }
+
+    private static func parseCandidate(_ row: [String: Any]) -> AOCandidate? {
+        guard let model = row["model"] as? String,
               let name = shortModelName(model) else { return nil }
         let pacing = (row["pacing"] as? [String: Any]).map { fields in
             CandidatePacing(
@@ -1195,7 +1306,7 @@ enum AOSnapshotParser {
                 label: text(fields["label"])
             )
         }
-        return AOCandidate(
+        var candidate = AOCandidate(
             model: model, shortName: name,
             provider: text(row["provider"]) ?? "",
             score: finiteNumber(row["score"]) ?? 0,
@@ -1208,6 +1319,8 @@ enum AOSnapshotParser {
             channel: text(row["channel"]),
             fast: row["fast"] as? Bool ?? false
         )
+        candidate.candidateKey = text(row["candidate_key"])
+        return candidate
     }
 
     private static func text(_ value: Any?) -> String? {
@@ -1282,51 +1395,43 @@ enum QuotaSnapshotV2Parser {
             }
             guard seen.insert(id).inserted else { return nil }
             let spec = owner?.channels.first { $0.id == id }
-            var values: [String: GaugeDatum] = [:]
-            var order: [String] = []
-            for case let g as [String: Any] in row["gauges"] as? [Any] ?? [] {
-                guard let label = Meta.text(g["period"], limit: 6),
-                      let pct = Meta.number(g["remaining_pct"]), (0...100).contains(pct) else { continue }
-                if let raw = g["window_minutes"], !(raw is NSNull) {
-                    guard let m = Meta.number(raw), (1...5256000).contains(m), m.rounded() == m else { continue }
-                }
-                let pid: String
-                if let spec {
-                    guard let p = spec.periods.first(where: { $0.label == label }),
-                          g["period_id"] == nil || g["period_id"] as? String == p.id else { continue }
-                    pid = p.id
-                } else {
-                    // Original v2 wire labels, only when declarations are absent.
-                    guard let old = ["月": "month", "周": "week", "日": "day", "5h": "5h"][label],
-                          g["period_id"] == nil || g["period_id"] as? String == old else { continue }
-                    pid = old
-                }
-                guard values[pid] == nil else { continue }
-                let date = ParserUtil.parseReset(Meta.text(g["resets_at"], limit: 64))
-                let reset = ParserUtil.resetLabel(period: label, date: date, remaining: pct, now: now, periodID: pid)
-                values[pid] = GaugeDatum(period: label, remaining: pct, resetText: reset.text,
-                                         resetStyle: reset.style, periodID: pid, resetAt: date)
-                order.append(pid)
+            let name = spec?.name ?? Meta.text(row["name"]) ?? id
+            let members = row["accounts"] as? [[String: Any]] ?? []
+            let isolationFailed = row["accounts_error"] as? String == "isolation_unverified" ||
+                (!members.isEmpty && owner?.quota.isolation_verified == false)
+            func reading(_ fields: [String: Any]) -> ChannelQuota {
+                parseReading(fields, id: id, name: name, spec: spec, now: now, isolationFailed: isolationFailed)
             }
-            let gauges = (spec?.periods.map(\.id) ?? order).compactMap { values[$0] }
-            var credits: ProviderCredits?
-            if let raw = row["credits"] as? [String: Any],
-               let left = DaemonProviderMeta.number(raw["remaining"]), left >= 0, left < Double(Int.max),
-               let total = DaemonProviderMeta.number(raw["total"]), total > 0, total < Double(Int.max) {
-                credits = ProviderCredits(remaining: left, total: total)
+            var card = reading(row)
+            var keys = Set<String>()
+            if let raw = row["accounts"], !(raw is NSNull), members.isEmpty && !isolationFailed {
+                card.accountIssue = raw is [[String: Any]] ? "暂无账号" : "账号列表异常"
             }
-            let status = row["status"] as? String
-            let error = row["error_code"] as? String
-            var card = ChannelQuota(id: id, name: spec?.name ?? Meta.text(row["name"]) ?? id, gauges: gauges,
-                                    subText: credits?.compactText, detailTooltip: credits?.tooltipText,
-                                    isStale: status == "stale")
-            card.defaultIcon = spec?.icon
-            if status == "auth_required" || error == "auth_required" {
-                card.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
-            } else if status == "timeout" || error == "timeout" {
-                card.alert = ChannelAlert(badge: "刷新超时", detail: "刷新超时，稍后可重试", isError: false)
-            } else if status == "error" || status == "stale" || error != nil {
-                card.alert = ChannelAlert(badge: "同步异常", detail: "额度同步异常，请稍后重试", isError: false)
+            for member in members {
+                guard let key = AccountText.key(member["account_key"]), keys.insert(key).inserted else {
+                    card.accounts = []
+                    card.accountIssue = "账号列表异常"
+                    break
+                }
+                let identity = AccountName(key, alias: member["alias"], organization: member["org_name"])
+                let item = QuotaAccount(id: key, name: identity,
+                                        claimDigest: member["claim_digest"] as? String,
+                                        identityVerified: ParserUtil.boolean(member["identity_verified"]),
+                                        isDefault: member["is_default"] as? Bool == true, reading: reading(member),
+                                        removed: member["state"] as? String == "account_missing" ||
+                                            member["error_code"] as? String == "account_missing" ||
+                                            member["status"] as? String == "account_missing",
+                                        updatedAt: ParserUtil.parseISO(member["updated_at"]), round: member["round"] as? Int)
+                card.accounts.append(item)
+            }
+            let defaults = card.accounts.filter(\.isDefault)
+            card.selectedKey = AccountText.key(row["account_key"]) ?? (defaults.count == 1 ? defaults[0].id : nil)
+            if card.accounts.isEmpty && (row["error_code"] as? String == "account_missing" || row["status"] as? String == "account_missing") {
+                card.accountIssue = "所选账号已移除"
+            }
+            if let error = row["accounts_error"] as? String, !isolationFailed,
+               !card.accounts.isEmpty || !["unsupported", "source_missing"].contains(error) {
+                card.accountIssue = "账号列表不可用"
             }
             return card
         }
@@ -1335,17 +1440,146 @@ enum QuotaSnapshotV2Parser {
                               autoRefreshEnabled: auto?["enabled"] as? Bool ?? true,
                               providerRegistry: registry)
     }
+
+    private static func parseReading(_ row: [String: Any], id: String, name: String,
+                                     spec: DaemonProviderMeta.Channel?, now: Date, isolationFailed: Bool) -> ChannelQuota {
+        typealias Meta = DaemonProviderMeta
+        let status = row["status"] as? String
+        let error = row["error_code"] as? String
+        if isolationFailed || error == "isolation_unverified" || status == "isolation_unverified" ||
+            row["state"] as? String == "isolation_unverified" {
+            var blocked = ChannelQuota(id: id, name: name, gauges: [], subText: nil, detailTooltip: nil, isStale: false)
+            blocked.defaultIcon = spec?.icon
+            blocked.alert = ChannelAlert(badge: "隔离未证", detail: "账号隔离尚未核验，暂不显示额度", isError: true)
+            return blocked
+        }
+        var values: [String: GaugeDatum] = [:]
+        var order: [String] = []
+        for case let g as [String: Any] in row["gauges"] as? [Any] ?? [] {
+            guard let label = Meta.text(g["period"], limit: 6),
+                  let pct = Meta.number(g["remaining_pct"]), (0...100).contains(pct) else { continue }
+            if let raw = g["window_minutes"], !(raw is NSNull) {
+                guard let m = Meta.number(raw), (1...5256000).contains(m), m.rounded() == m else { continue }
+            }
+            let pid: String
+            if let spec {
+                guard let p = spec.periods.first(where: { $0.label == label }),
+                      g["period_id"] == nil || g["period_id"] as? String == p.id else { continue }
+                pid = p.id
+            } else {
+                // Original v2 wire labels, only when declarations are absent.
+                guard let old = ["月": "month", "周": "week", "日": "day", "5h": "5h"][label],
+                      g["period_id"] == nil || g["period_id"] as? String == old else { continue }
+                pid = old
+            }
+            guard values[pid] == nil else { continue }
+            let date = ParserUtil.parseReset(Meta.text(g["resets_at"], limit: 64))
+            let reset = ParserUtil.resetLabel(period: label, date: date, remaining: pct, now: now, periodID: pid)
+            values[pid] = GaugeDatum(period: label, remaining: pct, resetText: reset.text,
+                                     resetStyle: reset.style, periodID: pid, resetAt: date)
+            order.append(pid)
+        }
+        let gauges = (spec?.periods.map(\.id) ?? order).compactMap { values[$0] }
+        var credits: ProviderCredits?
+        if let raw = row["credits"] as? [String: Any],
+           let left = DaemonProviderMeta.number(raw["remaining"]), left >= 0, left < Double(Int.max),
+           let total = DaemonProviderMeta.number(raw["total"]), total > 0, total < Double(Int.max) {
+            credits = ProviderCredits(remaining: left, total: total)
+        }
+        var card = ChannelQuota(id: id, name: name, gauges: gauges,
+                                subText: credits?.compactText, detailTooltip: credits?.tooltipText,
+                                isStale: status == "stale")
+        card.defaultIcon = spec?.icon
+        if status == "auth_blocked" || error == "auth_blocked" || status == "auth_required" || error == "auth_required" {
+            card.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
+        } else if error == "account_missing" || status == "account_missing" {
+            card.alert = ChannelAlert(badge: "已移除", detail: "所选账号已移除", isError: true)
+        } else if error == "limits_missing" || error == "unsupported" {
+            card.alert = ChannelAlert(badge: "未知", detail: error == "unsupported" ? "来源暂不支持" : "暂无额度窗口", isError: false)
+        } else if status == "timeout" || error == "timeout" {
+            card.alert = ChannelAlert(badge: "刷新超时", detail: "刷新超时，稍后可重试", isError: false)
+        } else if status == "error" || status == "stale" || error != nil {
+            card.alert = ChannelAlert(badge: "同步异常", detail: "额度同步异常，请稍后重试", isError: false)
+        }
+        return card
+    }
 }
 
 // MARK: - Optional pool editor protocol
 
+struct ExecutionCapability: Decodable, Equatable {
+    let exec_scope: String?
+    let runtime_lock_basis: String?
+    let runtime_lock_verified: Bool?
+    let exec_verified: Bool?
+
+    var canPin: Bool {
+        (exec_scope == "native_selectable" || exec_scope == "isolated_exec") &&
+        runtime_lock_basis == "platform_native_lock" && runtime_lock_verified == true && exec_verified == true
+    }
+
+    var label: String {
+        if canPin { return "已实证全程锁定可执行" }
+        return runtime_lock_basis == "observable_only" ? "仅启动可观测" : "仅查看／目标"
+    }
+}
+
+struct PoolAccount: Decodable, Identifiable {
+    struct Bucket: Decodable {
+        let remaining_pct: Double?
+        let status: String?
+        let error_code: String?
+
+        var label: String {
+            if status == "auth_blocked" || error_code == "auth_blocked" { return "需重登" }
+            if status == "account_missing" || error_code == "account_missing" { return "已移除" }
+            guard let pct = remaining_pct, (0...100).contains(pct) else { return "未知" }
+            return String(format: "%.0f%%", pct)
+        }
+    }
+
+    let id: String
+    let name: AccountName
+    let isDefault: Bool
+    let capability: ExecutionCapability
+    let buckets: [String: Bucket]
+    let authState: String?
+
+    enum CodingKeys: String, CodingKey { case account_key, alias, org_name, is_default, buckets, auth_state }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .account_key)
+        name = AccountName(id, alias: try fields.decodeIfPresent(String.self, forKey: .alias),
+                           organization: try fields.decodeIfPresent(String.self, forKey: .org_name))
+        isDefault = try fields.decodeIfPresent(Bool.self, forKey: .is_default) ?? false
+        capability = try ExecutionCapability(from: decoder)
+        buckets = try fields.decodeIfPresent([String: Bucket].self, forKey: .buckets) ?? [:]
+        authState = try fields.decodeIfPresent(String.self, forKey: .auth_state)
+    }
+
+    var blockedReason: String? {
+        if AccountText.key(id) == nil { return "账号标识无效" }
+        if let state = authState, ["auth_blocked","broken","signed_out","unauthorized","account_missing"].contains(state) {
+            return "账号不可用，请检查登录状态"
+        }
+        return capability.canPin ? nil : "\(capability.label)，未验证全程锁定与执行，不能固定账号"
+    }
+
+    func title(provider: String?, among peers: [PoolAccount] = []) -> String {
+        let quota = provider.flatMap { buckets[$0]?.label } ?? "未知"
+        return "\(name.label(among: peers.map(\.name))) · \(quota)"
+    }
+}
+
 struct AOModelCapability: Decodable, Equatable {
+    let quotaProvider: String?
     let effortMode: String
     let allowedEfforts: [String]
     let supportsFast: Bool
     let effortHint: String
 
     enum CodingKeys: String, CodingKey {
+        case quotaProvider = "quota_provider"
         case effortMode = "effort_mode", allowedEfforts = "allowed_efforts"
         case supportsFast = "supports_fast", effortHint = "effort_hint"
     }
@@ -1360,12 +1594,14 @@ struct AOPoolRoleEntry: Decodable, Identifiable {
     let index: Int
     let channel, model: String
     let effort, tier, note: String?
+    let account: String?
+    let accountName: AccountName?
     let weight: Double
     let enabled, fast: Bool
     let capability: AOModelCapability
     var id: Int { index }
 
-    enum CodingKeys: String, CodingKey { case index, channel, model, effort, tier, note, weight, enabled, fast }
+    enum CodingKeys: String, CodingKey { case index, channel, model, effort, tier, note, weight, enabled, fast, account, account_alias, org_name }
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         index = try fields.decode(Int.self, forKey: .index)
@@ -1377,6 +1613,11 @@ struct AOPoolRoleEntry: Decodable, Identifiable {
         weight = try fields.decode(Double.self, forKey: .weight)
         enabled = try fields.decode(Bool.self, forKey: .enabled)
         fast = try fields.decode(Bool.self, forKey: .fast)
+        account = try fields.decodeIfPresent(String.self, forKey: .account)
+        accountName = try account.map {
+            AccountName($0, alias: try fields.decodeIfPresent(String.self, forKey: .account_alias),
+                        organization: try fields.decodeIfPresent(String.self, forKey: .org_name))
+        }
         capability = try AOModelCapability(from: decoder)
     }
 }
@@ -1386,9 +1627,33 @@ struct AOPoolsPayload: Decodable {
     let revision: String?
     let roles: [String: [AOPoolRoleEntry]]
     let channels: [AOChannelSchema]
+    let channelAccounts: [String: [PoolAccount]]?
+    let poolsPath: String?
     let modelCapabilities: [String: [String: AOModelCapability]]
     enum CodingKeys: String, CodingKey {
+        case channelAccounts = "channel_accounts", poolsPath = "pools_path"
         case ok, revision, roles, channels, modelCapabilities = "model_capabilities"
+    }
+
+    var requiresSource: Bool {
+        poolsPath != nil || channelAccounts != nil || roles.values.contains { $0.contains { $0.account != nil } }
+    }
+
+    func bindingLabel(_ row: AOPoolRoleEntry) -> String? {
+        let options = channelAccounts?[row.channel] ?? []
+        guard let key = row.account, key != "default" else { return options.count > 1 ? "自动" : nil }
+        let otherRows = roles.values.joined().filter { $0.channel == row.channel && $0.account != "default" }
+        let names = options.map(\.name) + otherRows.compactMap(\.accountName)
+        let name = options.first { $0.id == key }?.name ?? row.accountName
+        return "固定 " + (name?.label(among: names) ?? "无效账号")
+    }
+
+    func pinError(channel: String, account: String?) -> String? {
+        guard let account, account != "default" else { return nil }
+        guard let row = channelAccounts?[channel]?.first(where: { $0.id == account }) else {
+            return "该来源无此账号，请重新选择"
+        }
+        return row.blockedReason
     }
 
     func capability(_ channel: String, _ model: String) -> AOModelCapability? {
@@ -1398,9 +1663,10 @@ struct AOPoolsPayload: Decodable {
 
 struct AOPoolChange: Encodable {
     let role, action: String
+    let pools_path: String?
     let revision: String?
     let index: Int?
-    var channel, model, effort: String?
+    var channel, model, effort, account: String?
     var enabled, fast: Bool?
     var weight: Double?
 }
@@ -1409,6 +1675,9 @@ struct AOPoolDraft {
     let index: Int?
     let revision: String?
     private let original: AOPoolRoleEntry?
+    private let poolsPath: String?
+    var account: String?
+    private var bindingChannel: String?
     private(set) var isCustomModel = false
     var channel, model: String
     var weight: Double
@@ -1417,6 +1686,9 @@ struct AOPoolDraft {
 
     init(row: AOPoolRoleEntry?, pools: AOPoolsPayload) {
         original = row
+        poolsPath = pools.poolsPath
+        account = row?.account
+        bindingChannel = row?.channel
         index = row?.index
         revision = pools.revision
         channel = row?.channel ?? pools.channels.first?.channel ?? ""
@@ -1439,6 +1711,23 @@ struct AOPoolDraft {
             names.insert(original.model, at: 0)
         }
         return names
+    }
+
+    mutating func selectAccount(_ key: String) {
+        account = key
+        bindingChannel = channel
+    }
+
+    private var onlyDisabling: Bool {
+        guard let original, let account, account != "default" else { return false }
+        return original.enabled && !enabled && original.account == account && original.channel == channel &&
+            original.model == model && original.weight == weight && original.fast == fast && original.effort == effort
+    }
+
+    func pinError(in pools: AOPoolsPayload) -> String? {
+        if onlyDisabling { return nil }
+        if let account, account != "default", bindingChannel != channel { return "来源已更改，请重新选择账号" }
+        return pools.pinError(channel: channel, account: account)
     }
 
     mutating func selectChannel(_ name: String, in pools: AOPoolsPayload) {
@@ -1470,8 +1759,11 @@ struct AOPoolDraft {
 
     func request(role: String, delete: Bool = false) -> AOPoolChange {
         var change = AOPoolChange(role: role, action: delete ? "delete" : index == nil ? "add" : "update",
-                                  revision: revision, index: index)
-        if !delete {
+                                  pools_path: poolsPath, revision: revision, index: index)
+        if !delete && onlyDisabling {
+            change.enabled = false
+        } else if !delete {
+            change.account = account
             change.channel = channel
             change.model = model
             change.effort = effort

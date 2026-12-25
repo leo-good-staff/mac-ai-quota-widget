@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .schema import CreditsInfo, GaugeWindow, sort_and_dedupe_gauges, utc_iso, valid_id, valid_text
+from .schema import AccountQuota, CreditsInfo, GaugeWindow, sort_and_dedupe_gauges, utc_iso, valid_id, valid_text
 
 
 def _resolve_channel_meta(
@@ -101,6 +101,12 @@ class ChannelResult:
     detail: str | None = None
     # On success, never fill these missing period labels from history. Not persisted.
     no_carry_periods: tuple[str, ...] = ()
+    accounts: list[AccountQuota] | None = None
+    accounts_error: str | None = None
+    target_account: str | None = None
+    default_account: str | None = None
+    # Preserve channel round when a targeted refresh must publish a full group clear/swap. Not persisted.
+    preserve_round: bool = False
 
     def __post_init__(self) -> None:
         self.gauges = sort_and_dedupe_gauges(list(self.gauges), self.id)
@@ -192,6 +198,16 @@ class ProviderPlugin(ABC):
     slow: bool = False
     default_timeout: float = 15.0
     default_retries: int = 0
+    account_adapter = None
+
+    def account_capabilities(self, home: Path) -> dict[str, Any]:
+        """Pure local read-only declaration of independent account capabilities."""
+        return {
+            "quota_scope": "single_only",
+            "manage_mode": "local_registry",
+            "isolation_verified": False,
+            "supports_add_remove": False,
+        }
 
     def __init_subclass__(cls):
         if cls.channels:
@@ -223,7 +239,13 @@ class ProviderPlugin(ABC):
     def default_lane(self) -> str:
         return "slow" if self.slow else "fast"
 
-    def to_registry_entry(self, detected: bool) -> dict[str, Any]:
+    def to_registry_entry(
+        self,
+        detected: bool,
+        *,
+        home: Path | None = None,
+        capabilities_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         entry = {
             "id": self.provider_id,
             "display_name": str(self.display_name),
@@ -240,6 +262,10 @@ class ProviderPlugin(ABC):
                 channels=[{"id": c.id, "name": c.name, "icon": c.icon, "symbol": c.symbol,
                            "periods": [asdict(p) for p in c.periods]} for c in self.channels],
             )
+        if capabilities_override is not None or home is not None:
+            from .account_runtime import format_capabilities
+            caps = capabilities_override if capabilities_override is not None else self.account_capabilities(home)
+            entry.update(format_capabilities(caps))
         return entry
 
     @abstractmethod

@@ -1,0 +1,648 @@
+import AppKit
+import SwiftUI
+
+private final class AccountFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    static var payload: String?
+    static var writes = 0
+    static var refreshTimeouts: [TimeInterval] = []
+    static var preview = #"{"pools_path":"/fixture/one","pools_revision":"rev1","rotation":{}}"#
+    static var body: [String:Any] = [:]
+    override func startLoading() {
+        guard let payload = Self.payload, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let response: String
+        switch (url.path, request.httpMethod) {
+        case ("/v1/pools", "GET"): response = payload
+        case ("/v1/pools/update", "POST"):
+            Self.writes += 1
+            var data = request.httpBody
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                data = try? JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: stream))
+            }
+            Self.body = (try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String:Any]) ?? [:]
+            response = #"{"ok":true,"pools":"# + payload + "}"
+        case ("/v1/snapshot", "GET"): response = Self.preview
+        case ("/v1/snapshot/refresh", "POST"):
+            Self.refreshTimeouts.append(request.timeoutInterval)
+            response = "{}"
+        case ("/health", "GET"): response = "{}"
+        default: fatalError("unexpected bridge endpoint")
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(response.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@main @MainActor
+struct AccountTests {
+    static let sample = #"""
+    {"schema_version":2,"channels":[
+      {"id":"codex","name":"Codex","provider":"codex","detected":true,"account_key":"acc_a",
+       "gauges":[{"period":"周","remaining_pct":0}],"accounts":[
+         {"account_key":"acc_a","alias":"团队","is_default":true,"gauges":[{"period":"周","remaining_pct":0}]},
+         {"account_key":"acc_b","alias":"研究","is_default":false,"gauges":[{"period":"周","remaining_pct":80}],
+          "credits":{"remaining":42,"total":100}}]},
+     {"id":"agy-gemini","name":"Gemini","provider":"antigravity","detected":true,
+      "gauges":[{"period":"周","remaining_pct":0}],"accounts":[
+        {"account_key":"acc_a","alias":"团队","is_default":true,"gauges":[{"period":"周","remaining_pct":0}]},
+        {"account_key":"acc_b","alias":"研究","error_code":"auth_blocked","gauges":[]}]},
+     {"id":"agy-claude","name":"Claude","provider":"antigravity","detected":true,
+      "gauges":[{"period":"周","remaining_pct":70}],"accounts":[
+        {"account_key":"acc_a","alias":"团队","is_default":true,"gauges":[{"period":"周","remaining_pct":70}]},
+        {"account_key":"acc_b","alias":"研究","gauges":[{"period":"周","remaining_pct":35}]}]}
+    ]}
+    """#
+
+    static let poolsJSON = #"""
+    {"ok":true,"revision":"rev1","pools_path":"/fixture/one","channels":[{"channel":"ao-agy","models":["Gemini","Claude"]}],
+     "roles":{"worker":[
+        {"index":0,"channel":"ao-agy","model":"Gemini","account":"default","resolved_account":"acc_a",
+         "weight":1,"enabled":true,"fast":false,"effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""},
+        {"index":1,"channel":"ao-agy","model":"Gemini","account":"acc_a","account_alias":"团队","weight":1,"enabled":true,"fast":false,
+         "effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""}]},
+     "model_capabilities":{"ao-agy":{
+        "Gemini":{"quota_provider":"agy-gemini","effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":"由模型决定"},
+        "Claude":{"quota_provider":"agy-claude","effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":"由模型决定"}}},
+     "channel_accounts":{"ao-agy":[
+        {"account_key":"acc_a","alias":"团队","is_default":true,"exec_scope":"native_selectable",
+         "runtime_lock_basis":"platform_native_lock","runtime_lock_verified":true,"exec_verified":true,
+         "buckets":{"agy-gemini":{"remaining_pct":0,"status":"exhausted"},"agy-claude":{"remaining_pct":70,"status":"measured"}}},
+        {"account_key":"acc_b","alias":"研究","exec_scope":"inspect_only","exec_verified":false,
+         "runtime_lock_basis":"observable_only","runtime_lock_verified":false,"buckets":{}}]}}
+    """#
+
+    static func main() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        candidateAccountLabelRegressions()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let views = dir.appendingPathComponent("view-selection/local")
+        try FileManager.default.createDirectory(at: views, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let independentFailures = try independentAccounts(root: dir.appendingPathComponent("upgrade"))
+        let url = dir.appendingPathComponent("quota-snapshot.json")
+        try Data(sample.utf8).write(to: url)
+        let file = views.appendingPathComponent("codex.json")
+        try Data(#"{"version":1,"account_key":"acc_b","updated_at":"2026-12-20T11:00:00Z"}"#.utf8).write(to: file)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AccountFixture.self]
+        let revokedFailures = try await revokedSnapshots(in: dir, session: URLSession(configuration: config))
+        let executable = dir.appendingPathComponent("daemon")
+        let script = #"""
+        #!/bin/sh
+        provider=codex
+        case "$*" in
+          "accounts list --provider antigravity --json") provider=antigravity; name=研究 ;;
+          "accounts list --provider codex --json") name=研究 ;;
+          "accounts alias --provider codex --account acc_b --alias 本地 --json") name=本地 ;;
+          "accounts alias --provider codex --account acc_b --alias  --json") name="" ;;
+          "refresh-now --provider codex --account acc_b --json") sed 's/remaining_pct":80/remaining_pct":64/' "$(dirname "$0")/quota-snapshot.json"; exit ;;
+          *) exit 2 ;;
+        esac
+        echo '{"provider_id":"'"$provider"'","manage_mode":"ao_desktop_managed","quota_scope":"multi_native","exec_scope":"native_selectable","runtime_lock_basis":"observable_only","exec_verified":false,"runtime_lock_verified":false,"accounts":[{"account_key":"acc_a","alias":"团队","org_name":"工作室","source_kind":"ao_managed","is_default":true},{"account_key":"acc_b","alias":"'"$name"'","source_kind":"ao_managed","org_name":"研发组"}]}'
+        """#
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let pacing = dir.appendingPathComponent("pacing.json")
+        try Data(#"{"enabled":false}"#.utf8).write(to: pacing)
+        let loader = DataLoader(quotaURL: url, manualSnapshotURL: dir.appendingPathComponent("empty"),
+                                pacingConfigURL: pacing,
+                                injectedSession: URLSession(configuration: config), accountTool: executable.path)
+        defer { loader.stop() }
+        loader.refresh()
+        for _ in 0..<100 where loader.widget == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(loader.pacingSettings.enabled, "offline HUD must ignore routing settings")
+        let rotation = AOSnapshotParser.parse(["rotation": [
+            "candidates": [["model":"sol","candidate_key":"ao-codex|sol|acc_a"],
+                           ["model":"sol","candidate_key":"ao-codex|sol|acc_b"]],
+            "preview": [["model":"sol","candidate_key":"ao-codex|sol|acc_b"]]
+        ]])
+        let ranks = rotation.pool(for: "worker")?.priorityRanks
+        guard loader.widget?.channels.first?.minRemaining == 80,
+              ranks == ["ao-codex|sol|acc_b":1, "ao-codex|sol|acc_a":2] else {
+            print("FAIL expected selected 80 and two account ranks, got", loader.widget?.channels.first?.minRemaining as Any, ranks as Any)
+            exit(1)
+        }
+        precondition(loader.widget?.channels.first?.detailTooltip?.contains("42") == true)
+        let store = AccountViewStore(root: dir)
+        let root = try JSONSerialization.jsonObject(with: Data(sample.utf8)) as! [String: Any]
+        let raw = QuotaSnapshotV2Parser.parse(root)
+        try store.select("acc_a", channel: "codex")
+        loader.refresh()
+        for _ in 0..<100 where loader.widget?.channels.first?.selectedKey != "acc_a" {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(loader.widget?.channels.first?.minRemaining == 0)
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        precondition(Set(saved.keys) == ["version","account_key","updated_at"] && ParserUtil.parseISO(saved["updated_at"]) != nil)
+        for (item, mode) in [(file, 0o600), (views, 0o700)] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: item.path)
+            precondition(attrs[.posixPermissions] as? Int == mode)
+        }
+        try Data("{".utf8).write(to: file)
+        precondition(store.project(raw).channels[0].minRemaining == nil)
+        try store.select("removed", channel: "codex")
+        precondition(store.project(raw).channels[0].accountIssue == "所选账号已移除")
+        var single = raw.channels[0]
+        single.accounts.removeFirst()
+        let remaining = store.project(WidgetSnapshot(generatedAt: nil, channels: [single])).channels[0]
+        precondition(remaining.minRemaining == 80 && !remaining.hasAccountMenu)
+        try FileManager.default.removeItem(at: file)
+        let legacy = QuotaSnapshotV2Parser.parse(["channels":[["detected":true,"id":"codex","gauges":[["period":"周","remaining_pct":12]]]]])
+        precondition(store.project(legacy) == legacy && !FileManager.default.fileExists(atPath: file.path))
+        print("Account selection and candidate ranks passed")
+        let pools = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(poolsJSON.utf8))
+        let rows = pools.roles["worker"]!
+        let draft = AOPoolDraft(row: rows[1], pools: pools)
+        let change = draft.request(role: "worker")
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(change)) as! [String: Any]
+        guard encoded["account"] as? String == "acc_a" else {
+            print("FAIL fixed account missing in pool request")
+            exit(1)
+        }
+        let options = pools.channelAccounts!["ao-agy"]!
+        precondition(options[0].title(provider: pools.capability("ao-agy","Gemini")?.quotaProvider) == "团队 · 0%")
+        precondition(options[0].title(provider: pools.capability("ao-agy","Claude")?.quotaProvider) == "团队 · 70%")
+        precondition(options[0].title(provider: nil) == "团队 · 未知")
+        precondition(draft.pinError(in: pools) == nil)
+        var restricted = draft
+        restricted.selectAccount("acc_b")
+        precondition(restricted.pinError(in: pools) != nil)
+        let deletion = restricted.request(role: "worker", delete: true)
+        precondition(deletion.index == 1 && deletion.revision == "rev1" && deletion.account == nil)
+        restricted.selectAccount("default")
+        precondition(restricted.pinError(in: pools) == nil && restricted.request(role: "worker").account == "default")
+        precondition(AOPoolDraft(row: rows[0], pools: pools).request(role: "worker").index == 0)
+        precondition(AccountText.safe("test" + "@" + "example.invalid") == nil && AccountText.key(String(repeating: "a", count: 16)) == nil)
+        let listing = try await loader.accounts(provider: "codex")
+        precondition(!listing.capability.canPin && listing.members.count == 2)
+        precondition(listing.quota.manage_mode == "ao_desktop_managed" && listing.quota.quota_scope == "multi_native")
+        precondition(listing.quota.isolation_verified == nil && listing.members[0].claim_digest == nil)
+        let renamed = try await loader.accounts(provider: "codex", alias: ("acc_b", "本地"))
+        precondition(renamed.members.last?.alias == "本地" && !FileManager.default.fileExists(atPath: file.path))
+        loader.selectAccount("acc_b", channel: "codex")
+        for _ in 0..<100 where loader.widget?.channels.first?.selectedKey != "acc_b" { try await Task.sleep(for: .milliseconds(20)) }
+        let before = try Data(contentsOf: file)
+        await loader.refreshAccount("acc_b", channel: "codex")
+        let after = try Data(contentsOf: file)
+        precondition(before == after && loader.widget?.channels.first?.minRemaining == 64 && loader.pools == nil)
+        try store.select("acc_b", channel: "agy-claude")
+        try store.select("acc_b", channel: "agy-gemini")
+        let failed = store.project(raw)
+        precondition(failed.channels[1].minRemaining == nil && failed.channels[1].alert?.badge == "需重登")
+        precondition(failed.channels[2].minRemaining == 35 && failed.channels[0].minRemaining == 80)
+        try store.select("acc_a", channel: "agy-gemini")
+        let rings = CapsuleRing.project(widget: store.project(raw), layout: OverviewLayout(), ao: nil, aoOnline: false)
+        precondition(rings.map(\.remaining) == [80,0,35] && rings[1].help.contains("团队"))
+        loader.refresh()
+        for _ in 0..<100 where loader.widget?.channels.last?.selectedKey != "acc_b" {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(loader.widget?.channels.map(\.minRemaining) == [80,0,35])
+        if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"] {
+            try await preview(loader, pools: pools, prefix: path)
+        }
+        AccountFixture.payload = poolsJSON
+        await loader.loadPools()
+        let fixed = await loader.updatePoolEntry(change)
+        precondition(fixed == nil && AccountFixture.writes == 1)
+        for _ in 0..<100 where loader.ao == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(loader.ao != nil)
+        restricted.selectAccount("acc_b")
+        let error = await loader.updatePoolEntry(restricted.request(role: "worker"))
+        precondition(error?.contains("不能固定") == true && AccountFixture.writes == 1)
+        AccountFixture.payload = poolsJSON.replacingOccurrences(of: "/fixture/one", with: "/fixture/two")
+        await loader.loadPools()
+        let mismatch = await loader.updatePoolEntry(change)
+        precondition(mismatch?.contains("不一致") == true && AccountFixture.writes == 1)
+        AccountFixture.payload = poolsJSON.replacingOccurrences(of: "rev1", with: "rev2")
+        await loader.loadPools()
+        let stale = await loader.updatePoolEntry(deletion)
+        precondition(stale?.contains("已更改") == true && AccountFixture.writes == 1)
+        try await regressions(dir: dir, loader: loader)
+        try await refreshTimeoutRegressions(dir: dir, loader: loader)
+        try FileManager.default.removeItem(at: url)
+        loader.refresh()
+        for _ in 0..<100 where loader.widget != nil { try await Task.sleep(for: .milliseconds(20)) }
+        if loader.widget != nil { print("FAIL independent-accounts revoked snapshot retained") }
+        if independentFailures + revokedFailures > 0 || loader.widget != nil { exit(1) }
+        print("independent-accounts passed")
+        print("Account directory, targeted refresh, isolated model buckets and pin controls passed")
+    }
+
+    static func revokedSnapshots(in dir: URL, session: URLSession) async throws -> Int {
+        let single = #"""
+        {"schema_version":2,"channels":[{"id":"codex","detected":true,"gauges":[{"period":"周","remaining_pct":80}]}]}
+        """#
+        let issue = #"{"schema_version":2,"channels":[{"id":"codex","detected":true,"accounts":[]}]}"#
+        let legacy = #"{"entries":[{"provider":"codex","secondary":{"usedPercent":7,"windowMinutes":10080}}]}"#
+        let fm = FileManager.default
+        var failures = 0
+        for (scenario, initial) in [("multi-quarantine", sample), ("single-quarantine", single),
+                                    ("single-registry", single), ("multi-memory", sample), ("issue-invalid", issue)] {
+            let root = dir.appendingPathComponent(scenario)
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            let url = root.appendingPathComponent("quota-snapshot.json")
+            let manual = root.appendingPathComponent("manual-widget-snapshot.json")
+            try Data(initial.utf8).write(to: url)
+            if scenario != "single-quarantine" { try Data(legacy.utf8).write(to: manual) }
+            let loader = DataLoader(quotaURL: url, manualSnapshotURL: manual, injectedSession: session)
+            defer { loader.stop() }
+            loader.refresh()
+            for _ in 0..<100 where loader.widget == nil { try await Task.sleep(for: .milliseconds(20)) }
+            let first = loader.widget?.channels.first
+            if initial == single { precondition(first?.accounts.isEmpty == true && first?.minRemaining == 80) }
+            else if initial == issue { precondition(first?.accountIssue != nil) }
+            else { precondition(first?.accounts.count == 2) }
+            if scenario.hasSuffix("-quarantine") {
+                try fm.moveItem(at: url, to: root.appendingPathComponent("quota-snapshot.corrupt-1734950000.json"))
+            } else if scenario == "issue-invalid" {
+                try Data(#"{"schema_version":2,"channels":false}"#.utf8).write(to: url)
+            } else {
+                if scenario == "single-registry" {
+                    let provider = root.appendingPathComponent("accounts/codex")
+                    try fm.createDirectory(at: provider, withIntermediateDirectories: true)
+                    try Data("{}".utf8).write(to: provider.appendingPathComponent("local-registry.json"))
+                }
+                try fm.removeItem(at: url)
+            }
+            loader.refresh()
+            for _ in 0..<100 where loader.widget != nil { try await Task.sleep(for: .milliseconds(20)) }
+            if let stale = loader.widget {
+                print("FAIL independent-accounts", scenario, "retained", stale.channels.first?.minRemaining as Any)
+                failures += 1
+            }
+        }
+        return failures
+    }
+
+    static func independentAccounts(root: URL) throws -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures += 1; print("FAIL independent-accounts", name) }
+        }
+        let views = root.appendingPathComponent("view-selection")
+        try FileManager.default.createDirectory(at: views, withIntermediateDirectories: true)
+        let old = Data(#"{"version":1,"account_key":"acc_old","updated_at":"2026-12-20T11:00:00Z"}"#.utf8)
+        let ids = ["codex", "agy-gemini", "agy-claude"]
+        for id in ids { try old.write(to: views.appendingPathComponent(id + ".json")) }
+        let store = AccountViewStore(root: root)
+        let raw = QuotaSnapshotV2Parser.parse(try JSONSerialization.jsonObject(with: Data(sample.utf8)) as! [String: Any])
+        check(store.project(raw).channels[0].selectedKey == "acc_a", "ignore legacy choice")
+        try store.select("acc_b", channel: "codex")
+        let native = views.appendingPathComponent("local/codex.json")
+        check(FileManager.default.fileExists(atPath: native.path), "separate native choice")
+        for id in ids {
+            let data = try Data(contentsOf: views.appendingPathComponent(id + ".json"))
+            let choice = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            check(data == old && choice["account_key"] as? String == "acc_old", "rollback reads original \(id)")
+        }
+        let upgraded = AccountViewStore(root: root).project(raw).channels[0]
+        check(upgraded.selectedKey == "acc_b" && upgraded.minRemaining == 80, "upgrade again")
+        try store.select("acc_gone", channel: "codex")
+        let missing = store.project(raw).channels[0]
+        check(missing.accountIssue == "所选账号已移除" && missing.selectedKey == nil && missing.gauges.isEmpty,
+              "do not silently switch to default")
+        let single = QuotaSnapshotV2Parser.parse(["channels":zip(ids, [12, 46, 71]).map { id, pct in
+            ["id":id, "detected":true, "gauges":[["period":"周","remaining_pct":pct]]] as [String: Any]
+        }])
+        let current = store.project(single).channels
+        check(current.map(\.minRemaining) == [12, 46, 71] && current.allSatisfy {
+            $0.gauges.map(\.period) == ["周"] && $0.accounts.isEmpty && !$0.hasAccountMenu && $0.selectedKey == nil
+        }, "anonymous Codex and both AGY buckets show only current week")
+        for id in ids {
+            check(try Data(contentsOf: views.appendingPathComponent(id + ".json")) == old, "preserve \(id)")
+        }
+        let blocked = QuotaSnapshotV2Parser.parse(["channels":[
+            ["id":"codex","detected":true,"accounts":[["account_key":"acc_gone","identity_verified":false,
+             "error_code":"isolation_unverified","gauges":[["period":"周","remaining_pct":91]]]]]
+        ]])
+        let failed = store.project(blocked).channels[0]
+        check(failed.alert?.badge == "隔离未证" && failed.minRemaining == nil, "unverified isolation clears stale quota")
+        check(current.allSatisfy { $0.accountModeLabel == "当前单号（匿名/未证多号）" }, "anonymous label")
+        check(upgraded.accountModeLabel != "逐号已证" && upgraded.accounts[0].claimDigest == nil, "legacy lacks proof")
+        let digest = "v1:01234567-89abcdef-01234567-89abcdef"
+        let info: [String: Any] = ["provider_id":"codex","id":"codex","quota_scope":"multi_isolated",
+            "manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true]
+        let member: [String: Any] = ["account_key":"acc_gone","identity_verified":true,"claim_digest":digest,
+                                      "gauges":[["period":"周","remaining_pct":81]]]
+        let data = try JSONSerialization.data(withJSONObject: info.merging(["accounts":[member]]) { _, new in new })
+        let listing = try JSONDecoder().decode(AccountDirectory.self, from: data)
+        check(listing.quota.quota_scope == "multi_isolated" && listing.quota.manage_mode == "local_registry" &&
+              listing.quota.isolation_verified == true && listing.quota.supports_add_remove == true &&
+              listing.members.first?.claim_digest == digest, "local account directory")
+        let verified = store.project(QuotaSnapshotV2Parser.parse(["provider_registry":[info],"channels":[
+            ["id":"codex","detected":true,"accounts":[member]]
+        ]]))
+        check(verified.providerRegistry.first?.quota == listing.quota &&
+              verified.channels[0].accounts.first?.claimDigest == digest &&
+              verified.channels[0].accountModeLabel == "逐号已证", "verified account and snapshot capabilities")
+        var unverified = info
+        unverified["isolation_verified"] = false
+        let unsafe = store.project(QuotaSnapshotV2Parser.parse(["provider_registry":[unverified],"channels":[
+            ["id":"codex","detected":true,"accounts":[member]]
+        ]])).channels[0]
+        check(unsafe.alert?.badge == "隔离未证" && unsafe.minRemaining == nil, "unverified provider overrides stale member")
+        let numeric = Data(#"""
+        {"provider_registry":[{"id":"codex","isolation_verified":0,"supports_add_remove":1}],
+         "channels":[{"id":"codex","detected":true,"accounts":[{"account_key":"acc_gone","identity_verified":1}]}]}
+        """#.utf8)
+        let parsed = store.project(QuotaSnapshotV2Parser.parse(try JSONSerialization.jsonObject(with: numeric) as! [String: Any]))
+        check(parsed.providerRegistry[0].quota.isolation_verified == nil &&
+              parsed.providerRegistry[0].quota.supports_add_remove == nil &&
+              parsed.channels[0].accounts[0].identityVerified == nil &&
+              parsed.channels[0].accountModeLabel != "逐号已证", "numeric values are not verification flags")
+        let agy = try JSONDecoder().decode(AccountDirectory.self, from: Data(#"""
+        {"provider_id":"antigravity","accounts":[],"quota_scope":"single_only","manage_mode":"local_registry",
+         "isolation_verified":false,"supports_add_remove":false}
+        """#.utf8))
+        check(agy.standalone && !agy.failed && agy.quota.supports_add_remove == false, "AGY is single only")
+        let empty = store.project(QuotaSnapshotV2Parser.parse(["channels":[
+            ["id":"codex","detected":true,"accounts":[],"gauges":[["period":"周","remaining_pct":91]]]
+        ]])).channels[0]
+        check(empty.minRemaining == nil && empty.accountIssue != nil, "empty membership is not anonymous")
+        let source = try String(contentsOfFile: "Sources/AccountManagerView.swift", encoding: .utf8)
+        check(!source.contains("Orchestrator") && !source.contains("桌面托管"), "no desktop management requirement")
+        return failures
+    }
+
+    static func regressions(dir: URL, loader: DataLoader) async throws {
+        var failures = 0, assertions = 0
+        func check(_ ok: Bool, _ name: String) {
+            assertions += 1
+            if !ok { failures += 1; print("FAIL", name) }
+        }
+        for (id, error) in [("kimi","unsupported"), ("minimax","unsupported"), ("workbuddy","unsupported"),
+                            ("alibabatokenplan","unsupported"), ("codex","source_missing"), ("codex","timeout")] {
+            let data = try JSONSerialization.data(withJSONObject: ["provider_id":id,"accounts":[],"accounts_error":error])
+            let listing = try JSONDecoder().decode(AccountDirectory.self, from: data)
+            check(listing.failed == (error == "timeout"), "\(id) \(error)")
+        }
+
+        let directory = #"""
+        {"provider_id":"codex","manage_mode":"ao_desktop_managed","accounts_error":"source_missing","accounts":[
+          {"account_key":"acc_a","alias":"研发","org_name":"东区","state":"account_missing"},
+          {"account_key":"acc_b","alias":"研发","org_name":"东区","state":"auth_blocked"}]}
+        """#
+        let managed = try JSONDecoder().decode(AccountDirectory.self, from: Data(directory.utf8))
+        check(managed.failed && managed.members.map(\.removed) == [true, false], "removed vs blocked")
+        let names = managed.members.map(\.name)
+        check(names[0].label(among: names) == "研发 · 东区 · acc_a", "directory label")
+        let cleared = try await loader.accounts(provider:"codex", alias:("acc_b",""))
+        check(cleared.members.last?.alias == "", "clear alias")
+        await loader.refreshAccount("acc_a", channel:"codex")
+        check(loader.accountError(channel:"codex", key:"acc_a") != nil &&
+              loader.accountError(channel:"codex", key:"acc_b") == nil, "isolated refresh error")
+        let store = AccountViewStore(root: dir)
+        let file = dir.appendingPathComponent("view-selection/local/codex.json")
+        try FileManager.default.removeItem(at: file)
+        typealias Row = [String: Any]
+        let removed: Row = ["account_key":"acc_a","error_code":"account_missing","is_default":true]
+        let b: Row = ["account_key":"acc_b","alias":"研发","org_name":"东区","gauges":[["period":"周","remaining_pct":62]]]
+        var c = b
+        c["account_key"] = "acc_c"
+        c["org_name"] = "西区"
+        func card(_ members: [Row]?, key: String? = "acc_a", error: String? = nil) -> ChannelQuota {
+            var row: Row = ["id":"codex","detected":true,"gauges":[["period":"周","remaining_pct":99]]]
+            row["accounts"] = members
+            row["account_key"] = key
+            row["accounts_error"] = error
+            return store.project(QuotaSnapshotV2Parser.parse(["channels":[row]])).channels[0]
+        }
+        let survivor = card([removed,b])
+        check(survivor.minRemaining == 62 && survivor.accounts.map(\.id) == ["acc_b"] && !survivor.hasAccountMenu,
+              "only survivor")
+        check(card([b,c], key:"acc_b").minRemaining == 62 && !FileManager.default.fileExists(atPath:file.path),
+              "no choice follows default without writing")
+        check(card([b], key:nil, error:"timeout").minRemaining == nil, "failed list without default")
+        check(card([removed]).minRemaining == nil && card([removed]).accounts.isEmpty, "all removed")
+        check(card([removed,b,c]).minRemaining == nil, "multiple survivors")
+        check(card([b,c], key: nil).minRemaining == nil, "no default")
+        check(card([b,c], key:"acc_b", error:"timeout").minRemaining == 62, "explicit default under error")
+        check(card([removed,b], error:"timeout").accountIssue == "账号列表不可用", "directory error")
+        try store.select("acc_b", channel:"codex")
+        check(card([removed,b,c]).accountIssue == nil, "valid saved B")
+        check(card(nil, key:nil).minRemaining == 99, "legacy single")
+        check(card([b,b]).minRemaining == nil, "duplicate key")
+        for (status, badge) in [("timeout","刷新超时"),("auth_blocked","需重登")] {
+            let current = card([removed, ["account_key":"acc_b","status":status], c])
+            check(current.alert?.badge == badge && current.selectedKey == "acc_b", "\(status)")
+        }
+        check(card([removed,c], error:"timeout").accountIssue == "账号列表不可用", "saved under error")
+        check(card([removed,c]).selectedKey == "acc_c" && card([removed,b,c]).selectedKey == "acc_b",
+              "fallback leaves selection intact")
+        check(card([b,c]).displayName.contains("东区"), "organization")
+        c["org_name"] = "东区"
+        check(card([b,c]).displayName.contains("acc_b"), "same name and organization")
+        let candidates = ["acc_b","acc_c"].map { ["model":"sol","resolved_account":$0,"account_alias":"研发",
+                                                   "org_name":"东区","candidate_key":"ao-codex|sol|" + $0] }
+        let routing = AOSnapshotParser.parse(["rotation":["candidates":candidates]])
+        check(Set(routing.candidates.compactMap(\.accountLabel)).count == 2, "candidate names")
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        check(card([b,c]).minRemaining == nil, "unreadable choice")
+        try FileManager.default.removeItem(at: file)
+
+        let unsafe = AccountName("acc_b", alias: "name" + "@mail.invalid", organization: String(repeating:"a", count:16))
+        check(unsafe.label(among:[]) == "acc_b", "unsafe identity")
+        let twins = poolsJSON.replacingOccurrences(of: #""alias":"团队""#, with: #""alias":"研发","org_name":"东区""#)
+            .replacingOccurrences(of: #""alias":"研究""#, with: #""alias":"研发","org_name":"东区""#)
+            .replacingOccurrences(of: #""buckets":{}"#, with: #""buckets":{"agy-gemini":{"remaining_pct":0}}"#)
+        let duplicateNames = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(twins.utf8))
+        let options = duplicateNames.channelAccounts!["ao-agy"]!
+        check(options.map { $0.title(provider:"agy-gemini", among: options) } ==
+              ["研发 · 东区 · acc_a · 0%", "研发 · 东区 · acc_b · 0%"], "equal quota menu")
+        check(duplicateNames.bindingLabel(duplicateNames.roles["worker"]![1]) == "固定 研发 · 东区 · acc_a",
+              "fixed summary")
+        let revision = Array(repeating:"abc01234", count:8).joined(separator:"-")
+        let modern = poolsJSON.replacingOccurrences(of: "rev1", with: revision)
+        let before = AccountFixture.writes
+        let sourceless = modern.replacingOccurrences(of: #""pools_path":"/fixture/one","#, with:"")
+        AccountFixture.payload = sourceless
+        AccountFixture.preview = #"{"rotation":{}}"#
+        await loader.loadPools()
+        let missing = loader.pools!
+        let noPath = AOPoolDraft(row: missing.roles["worker"]![0], pools: missing).request(role:"worker")
+        let missingError = await loader.updatePoolEntry(noPath)
+        check(missingError != nil && AccountFixture.writes == before, "modern pools missing path")
+        AccountFixture.payload = modern
+        await loader.loadPools()
+        let pools = loader.pools!
+        let request = AOPoolDraft(row: pools.roles["worker"]![1], pools: pools).request(role:"worker")
+        for response in [#"{"error":"POOLS_SOURCE_MISMATCH","rotation":{"state":"unavailable"}}"#,
+                         #"{"rotation":{}}"#, #"{"pools_path":"/fixture/two"}"#,
+                         #"{"pools_path":"/fixture/one","pools_revision":"stale"}"#] {
+            AccountFixture.preview = response
+            let error = await loader.updatePoolEntry(request)
+            check(error != nil && AccountFixture.writes == before, "rejected before POST")
+        }
+        AccountFixture.preview = #"{"pools_path":"/fixture/one","pools_revision":"\#(revision)"}"#
+        let result = await loader.updatePoolEntry(request)
+        check(result == nil && AccountFixture.writes == before + 1 && loader.pools?.revision == revision,
+              "confirmed save and reload")
+        check(AccountFixture.body["pools_path"] as? String == "/fixture/one" &&
+              AccountFixture.body["revision"] as? String == revision, "source and revision on wire")
+        let inspect = modern.replacingOccurrences(of: "platform_native_lock", with: "observable_only")
+        AccountFixture.payload = inspect
+        await loader.loadPools()
+        let unverified = loader.pools!
+        var disable = AOPoolDraft(row: unverified.roles["worker"]![1], pools: unverified)
+        disable.enabled = false
+        check(disable.pinError(in: unverified) == nil, "allow disable only")
+        let off = disable.request(role:"worker")
+        var enable = off
+        enable.enabled = true
+        let denied = await loader.updatePoolEntry(enable)
+        check(denied != nil && AccountFixture.writes == before + 1, "no enable via omitted account")
+        disable.selectAccount("acc_b")
+        check(disable.pinError(in: unverified) != nil, "no rebind while disabling")
+        let newRevision = Array(repeating:"def01234", count:8).joined(separator:"-")
+        AccountFixture.payload = inspect.replacingOccurrences(of: revision, with: newRevision)
+            .replacingOccurrences(of: #""account_alias":"团队","weight":1,"enabled":true"#,
+                                  with: #""account_alias":"团队","weight":1,"enabled":false"#)
+        let disabled = await loader.updatePoolEntry(off)
+        check(loader.pools?.revision == newRevision && loader.pools?.roles["worker"]?[1].enabled == false,
+              "read back new revision and disabled row")
+        check(disabled == nil && Set(AccountFixture.body.keys) == ["role","action","index","revision","pools_path","enabled"] &&
+              AccountFixture.body["enabled"] as? Bool == false, "disable alone omits binding")
+        if failures > 0 { print("Account regression failures:", failures); exit(1) }
+        print("Account regressions passed:", assertions)
+    }
+
+    static func candidateAccountLabelRegressions() {
+        typealias Row = [String: Any]
+        func parse(_ rows: [Row]) -> [AOCandidate] {
+            AOSnapshotParser.parse(["rotation": ["candidates": rows]]).candidates
+        }
+
+        let automatic: Row = [
+            "model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+            "account": "default", "resolved_account": "aoa_000000000001", "binding_mode": "auto"
+        ]
+        let single = parse([automatic])
+        precondition(single.count == 1 && single[0].accountLabel == nil,
+                     "automatic single account hides raw label")
+
+        var aliased = automatic
+        aliased["account_alias"] = "个人"
+        precondition(parse([aliased])[0].accountLabel == "个人", "alias remains visible")
+        var organized = automatic
+        organized["org_name"] = "工作室"
+        precondition(parse([organized])[0].accountLabel == "aoa_000000000001 · 工作室",
+                     "organization remains visible")
+
+        var strict = automatic
+        strict["binding_mode"] = "strict"
+        precondition(parse([strict])[0].accountLabel == "aoa_000000000001",
+                     "strict binding remains visible")
+        var fixed = automatic
+        fixed["account"] = "aoa_000000000001"
+        precondition(parse([fixed])[0].accountLabel == "aoa_000000000001",
+                     "fixed account remains visible")
+
+        var second = automatic
+        second["model"] = "gpt-6.3-neon"
+        second["resolved_account"] = "aoa_000000000002"
+        let multiple = parse([automatic, second])
+        precondition(Set(multiple.compactMap(\.accountLabel)) == ["aoa_000000000001", "aoa_000000000002"],
+                     "multiple accounts remain distinguishable")
+    }
+
+    static func refreshTimeoutRegressions(dir: URL, loader: DataLoader) async throws {
+        let registry = DaemonProviderMeta.builtInDefaults
+        precondition(DataLoader.manualRefreshTimeout(settings: .defaults, registry: registry) == 180)
+
+        var antigravity = DaemonSettings.defaults
+        antigravity.timeouts["antigravity"] = 70
+        antigravity.retries["antigravity"] = 1
+        precondition(DataLoader.manualRefreshTimeout(settings: antigravity, registry: registry) == 170)
+
+        let codexRegistry = registry.filter { $0.id == "codex" }
+        var codex = DaemonSettings.defaults(for: codexRegistry)
+        codex.timeouts["codex"] = 50
+        codex.retries["codex"] = 0
+        precondition(DataLoader.manualRefreshTimeout(settings: codex, registry: codexRegistry) == 90)
+
+        antigravity.timeouts["antigravity"] = 180
+        antigravity.retries["antigravity"] = 3
+        precondition(DataLoader.manualRefreshTimeout(settings: antigravity, registry: registry) == 360)
+
+        let store = DaemonConfigStore(fileURL: dir.appendingPathComponent("refresh-timeout/daemon-config.json"))
+        antigravity.timeouts["antigravity"] = 70
+        antigravity.retries["antigravity"] = 1
+        try store.save(antigravity)
+        precondition(DataLoader.manualRefreshTimeout(store: store, registry: registry) == 170)
+
+        AccountFixture.refreshTimeouts = []
+        loader.setPacingEnabled(false)
+        for _ in 0..<100 where AccountFixture.refreshTimeouts.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(AccountFixture.refreshTimeouts.first ?? 0 >= 15)
+        print("Dynamic refresh deadlines and bridge refresh timeout passed")
+    }
+
+    static func preview(_ loader: DataLoader, pools: AOPoolsPayload, prefix: String) async throws {
+        let defaults = UserDefaults(suiteName: "hud-accounts-" + UUID().uuidString)!
+        let state = HUDState(defaults: defaults)
+        state.observeOverview(loader)
+        state.overview.begin()
+        state.overview.change(.columns(2))
+        state.overview.finish()
+        precondition(state.overview.plan.size.width == 356)
+        let icons = ChannelIconStore()
+        let row = pools.roles["worker"]![1]
+        let draft = AOPoolDraft(row: row, pools: pools)
+        let card = loader.widget!.channels[0]
+        let inspectJSON = poolsJSON.replacingOccurrences(of: "platform_native_lock", with: "observable_only")
+            .replacingOccurrences(of: "verified\":true", with: "verified\":false")
+        let inspect = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(inspectJSON.utf8))
+        precondition(draft.pinError(in: inspect) != nil)
+        for dark in [false,true] {
+            let sample = HStack(alignment: .top, spacing: 16) {
+                VStack(spacing: 10) {
+                    ExpandedCard(loader: loader, state: state).environment(\.channelIcons, icons)
+                    CollapsedCapsule(loader: loader, state: state, icons: icons)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("账号").font(.headline)
+                        AccountMenuItems(loader: loader, channel: card)
+                    }.buttonStyle(.plain).padding().frame(width: 332)
+                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                }
+                AccountManagerView(loader: loader, onBack: {}).padding(12).frame(width: 356)
+                VStack(spacing: 12) {
+                    AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: {})
+                    Text("仅启动可观测").font(.headline)
+                    AOPoolEntryForm(loader: loader, pools: inspect, draft: .constant(draft),
+                                    error: nil, save: { _ in }, cancel: {})
+                    Text("已验证锁定 · 模拟服务").font(.headline)
+                    AOPoolEntryForm(loader: loader, pools: pools, draft: .constant(draft),
+                                    error: nil, save: { _ in }, cancel: {})
+                }.font(.system(size: 11)).controlSize(.small).padding(12).frame(width: 356)
+            }
+            .padding(16).background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.colorScheme, dark ? .dark : .light)
+            let host = NSHostingView(rootView: sample)
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            panel.contentView = host
+            defer { panel.contentView = nil }
+            panel.setContentSize(host.fittingSize)
+            try await Task.sleep(for: .milliseconds(450))
+            host.layoutSubtreeIfNeeded()
+            let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: image)
+            let file = URL(fileURLWithPath: prefix + (dark ? "accounts-dark.png" : "accounts-light.png"))
+            try image.representation(using: .png, properties: [:])!.write(to: file)
+        }
+    }
+}

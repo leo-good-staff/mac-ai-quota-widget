@@ -11,6 +11,7 @@ import urllib.error
 
 import pytest
 
+from ai_quota_daemon.providers import antigravity as antigravity_mod
 from ai_quota_daemon.providers.antigravity import AntigravityProvider
 from ai_quota_daemon.providers.bailian import BailianProvider
 from ai_quota_daemon.providers.codex import CodexProvider
@@ -104,30 +105,23 @@ def test_codex_direct_and_ao_fallback(tmp_path: Path, monkeypatch: pytest.Monkey
     assert res_unauth[0].status == "auth_required"
     assert res_unauth[0].error_code == "auth_required"
 
-    # Direct 401 with AO running.json -> falls back cleanly
+    # Direct 401 even with AO running.json and AO_API_BASE -> MUST NOT fall back to AO
+    monkeypatch.setenv("AO_API_BASE", "http://127.0.0.1:3999")
     ao_dir = tmp_path / ".ao"
     ao_dir.mkdir()
     (ao_dir / "running.json").write_text(json.dumps({"port": 3999}), encoding="utf-8")
 
-    class _FakeOpener:
-        def open(self, req, timeout=4.0):
-            return _FakeHTTPResp(
-                {
-                    "activeAccountId": "acc-1",
-                    "accounts": [
-                        {
-                            "id": "acc-1",
-                            "authentication": {"state": "authorized"},
-                            "capacity": {"remainingPercent": 72.5, "resetsAt": "2026-12-23T00:00:00Z"},
-                        }
-                    ],
-                }
-            )
+    def _forbid_opener(*a, **kw):
+        raise AssertionError("CodexProvider must never contact AO")
 
-    monkeypatch.setattr("urllib.request.build_opener", lambda *a, **kw: _FakeOpener())
-    res_fb = prov.fetch(tmp_path, 5.0)
-    assert res_fb[0].status == "ok"
-    assert res_fb[0].gauges[0].remaining_pct == 72.5
+    monkeypatch.setattr("urllib.request.build_opener", _forbid_opener)
+    res_no_ao = prov.fetch(tmp_path, 5.0)
+    assert res_no_ao[0].status == "auth_required"
+    assert res_no_ao[0].error_code == "auth_required"
+
+    # Without auth.json, AO running.json alone must NOT make CodexProvider detect True
+    auth_file.unlink()
+    assert prov.detect(tmp_path) is False
 
 
 def test_antigravity_dual_cards_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,7 +146,7 @@ def test_antigravity_dual_cards_and_errors(tmp_path: Path, monkeypatch: pytest.M
                         {
                             "name": "Gemini Models",
                             "buckets": [
-                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.601, "reset_time": "2026-12-20T15:53:09Z"},
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.601},
                                 {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-12-16T17:05:11Z"},
                             ],
                         },
@@ -160,7 +154,7 @@ def test_antigravity_dual_cards_and_errors(tmp_path: Path, monkeypatch: pytest.M
                             "name": "Claude and GPT models",
                             "buckets": [
                                 {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.045, "reset_time": "2026-12-19T07:29:37Z"},
-                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
+                                {"id": "3p-5h", "window": "5h", "disabled": True, "remaining_fraction": 1.0},
                             ],
                         },
                     ]
@@ -195,9 +189,10 @@ def test_antigravity_dual_cards_and_errors(tmp_path: Path, monkeypatch: pytest.M
     assert [r.id for r in res] == ["agy-gemini", "agy-claude"]
     assert res[0].status == "ok"
     assert [(g.period, g.remaining_pct) for g in res[0].gauges] == [("周", 60.1), ("5h", 90.0)]
+    assert res[0].gauges[0].resets_at is None
     assert res[1].status == "ok"
-    assert [(g.period, g.remaining_pct) for g in res[1].gauges] == [("周", 4.5), ("5h", 100.0)]
-    assert res[1].gauges[1].resets_at is None
+    assert [(g.period, g.remaining_pct) for g in res[1].gauges] == [("周", 4.5)]
+    assert res[1].gauges[0].resets_at == "2026-12-19T07:29:37Z"
 
     monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: _FakeProc("", timeout_exc=True))
     res_to = prov.fetch(tmp_path, 1.0)
@@ -479,6 +474,84 @@ def test_bailian_console_and_usage_fallback(tmp_path: Path, monkeypatch: pytest.
     res_fb = prov.fetch(tmp_path, 10.0)
     assert res_fb[0].status == "ok"
     assert res_fb[0].gauges[0].remaining_pct == 0.0
+
+
+def test_codex_and_antigravity_default_timeouts_keep_headroom() -> None:
+    """Defaults must absorb slow real CLIs: `codex app-server` startup and 38-68s `agy` runs."""
+    assert CodexProvider.default_timeout == 30.0
+    assert CodexProvider.default_retries == 1
+    assert AntigravityProvider.default_timeout == 75.0
+    assert AntigravityProvider.default_retries == 1
+
+
+def test_bailian_usage_fallback_passes_full_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The `bl usage token-plan` fallback must receive the caller timeout unclamped."""
+    monkeypatch.delenv("BL_BIN", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    bl_bin = tmp_path / ".local" / "bin" / "bl"
+    bl_bin.parent.mkdir(parents=True)
+    bl_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    bl_bin.chmod(0o755)
+
+    seen_timeouts: list[float | None] = []
+
+    def _fake_run(cmd, **kw):
+        seen_timeouts.append(kw.get("timeout"))
+        if "console" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="err")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps(
+                {
+                    "per1MonthPercentage": 1,
+                    "per1MonthResetTime": 1798473600000,
+                    "hasQuotaData": True,
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    res = BailianProvider().fetch(tmp_path, 35.0)
+
+    assert seen_timeouts == [35.0, 35.0]
+    assert res[0].status == "ok"
+
+
+def test_antigravity_passes_full_timeout_to_agy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quota fetch and the isolated account probe must hand `agy` the unclamped timeout."""
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    fake_agy = tmp_path / ".local" / "bin" / "agy"
+    fake_agy.parent.mkdir(parents=True)
+    fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+
+    seen_timeouts: list[float | None] = []
+
+    class _FakeProc:
+        pid = 4242
+        returncode = 1
+
+        def communicate(self, timeout: float | None = None):
+            seen_timeouts.append(timeout)
+            return "", "Error: not logged in"
+
+        def poll(self):
+            return 1
+
+        def wait(self) -> int:
+            return 1
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeProc())
+
+    results = AntigravityProvider().fetch(tmp_path, 60.0)
+    assert all(r.status == "auth_required" for r in results)
+    assert seen_timeouts == [60.0]
+
+    isolated = antigravity_mod._run_isolated_agy(fake_agy, tmp_path / ".gemini", 60.0)
+    assert isolated["error_code"] == "auth_blocked"
+    assert seen_timeouts == [60.0, 60.0]
 
 
 def test_minimax_detect_fetch_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

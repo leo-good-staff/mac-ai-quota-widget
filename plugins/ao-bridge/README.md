@@ -14,7 +14,7 @@ Watchdog 状态和 Codex 对齐状态。点击进入「AO 路由 · 升降档 & 
 ## 安装与配置
 
 需要 macOS 14+、Python 3.11+、本机 AO 和已安装的核心组件。Watchdog 需由用户在 AO
-侧独立管理。插件提供路由预览和本地池编辑，不启动 AO、不派发任务、不切换账号，也不替换系统的 ao-pool。
+侧独立管理。回环服务仅提供路由预览和本地池编辑，不启动 AO、不派发任务、不切换账号，也不替换系统的 ao-pool。
 
 在本目录运行以下命令。首次安装会从 [示例](MODEL-POOLS.example.json) 初始化
 `~/.config/ai-quota-hud/MODEL-POOLS.json`。已存在的配置不会被覆盖。
@@ -30,7 +30,7 @@ open -e "$HOME/.config/ai-quota-hud/MODEL-POOLS.json"
 前台运行按 Ctrl-C 停止。模型池根键 pools 下分别配置 worker、planner、reviewer 数组。
 每项 model 为模型标识，channel 为执行通道，harness 为本地适配器，family 为模型家族，
 weight 为正数基础权重，enabled 控制参与，effort 和 fast 可选。前台运行可用
-`AI_QUOTA_POOLS` 指向另一份同结构文件。请勿放入服务地址、账号或凭证。
+`AI_QUOTA_POOLS` 指向另一份同结构文件。请勿放入服务地址、外部账号 ID、邮箱或凭证。
 路由结合本地余量、冷却、近期使用次数及活跃任务计算，预览可能与实际派单不同。
 
 停止前台进程后，可用以下命令注册开机启动、停止、恢复或卸载。
@@ -56,15 +56,46 @@ curl --noproxy '*' --fail http://127.0.0.1:17786/v1/snapshot
 
 ### 模型池编辑（可选）
 
-- `GET /v1/pools` 返回 `ok`、`revision`、`roles`（worker、planner、reviewer，含禁用项）、`channels`（每项含 channel 和 models）和 `model_capabilities[channel][model]`。CLI 可用 `list --schema` 查看相同数据。自定义模型可附加 `?channel=…&model=…` 查询能力。
-- 条目包含从 0 开始的 index、channel、model、enabled、weight、effort、fast、tier 和 note。按条目或能力表中的 effort_mode、allowed_efforts、effort_hint 和 supports_fast 渲染。none 不传档位，binary 和 levels 只选返回的值。目录超时回退到已有模型。
-- `POST /v1/pools/update` 使用 application/json，例如 `{"action":"update","role":"worker","index":0,"weight":2.5,"enabled":true}`。建议带上最新 revision 避免覆盖其他编辑。update 支持部分字段，add 传 channel 和 model 并省略 index，delete 只传角色、索引、操作及版本。权重范围 0.5–10。成功返回 `{"ok":true,"updated":true,"pools":…}` 并刷新快照。校验失败返回 400 和中文 error。离线或 404 时隐藏编辑入口。
+- `GET /v1/pools` 返回 `ok`、规范化的 `pools_path`、`revision`、`roles`（worker、planner、reviewer，含禁用项）、`channels`（每项含 channel 和 models）和 `model_capabilities[channel][model]`。CLI 可用 `list --schema` 查看相同数据。自定义模型可附加 `?channel=…&model=…` 查询能力。
+- 条目包含从 0 开始的 index、channel、model、enabled、weight、effort、fast、tier 和 note。按条目或能力表中的 effort_mode、allowed_efforts、effort_hint 和 supports_fast 渲染。none 不传档位，binary 和 levels 只选返回的值。HTTP 路由在后台按来源异步获取动态目录（并发去重、保留上次成功结果，通用渠道成功缓存 60 秒、`codebuddy-cli` 本机 CLI 目录成功缓存 300 秒且超时 8 秒、失败或空结果 10 秒后重试），未就绪或异常时回退到已有模型且不阻塞响应；CLI `list --schema` 仍同步并发查询。
+- `POST /v1/pools/update` 使用 application/json。仅独立单号默认池可沿用旧请求，例如 `{"action":"update","role":"worker","index":0,"weight":2.5,"enabled":true}`。集成或账号路由编辑还须回传下述来源和版本。update 支持部分字段，add 传 channel 和 model 并省略 index，delete 按角色和索引删除，不传条目字段。权重范围 0.5–10。成功返回 `{"ok":true,"updated":true,"pools":…}` 并刷新快照。校验失败返回 400 和中文 error。离线或 404 时隐藏编辑入口。
 - HUD 在路由详情点击「配置池」。终端按 m 进入，方括号切角色，上下选择，c/n 切来源和模型，e 切强度，空格切启用，+/- 改权重，f 切 Fast。终端修改立即保存。
+
+### 账号与随包 CLI
+
+- 桥接与随包 `scripts/ao-pool.py` 共用 `AI_QUOTA_POOLS`。CLI 的 `--pools` 与该变量冲突时返回 `POOLS_SOURCE_MISMATCH`。未显式选池时，桥接沿用 `~/.config/ai-quota-hud/MODEL-POOLS.json`。跨进程集成须显式指向同一文件。本插件不会修改工作台技能或其配置。
+- `revision` 和快照的 `pools_revision` 均为池文件原始字节的完整 SHA-256，小写十六进制每 8 位一组，共 8 组，用 ASCII 短横线连接。连续 64 位旧摘要不能用于保存。
+- 显式设置 `AI_QUOTA_POOLS`（含指向默认路径或纯自动池）、存在 AO 执行账号或受管桶、任一角色含固定账号，或本次修改 `account` 时，增改删均须原样回传读取该池时的 `pools_path` 和 `revision`。路径只用于核对，不能选池。缺路径或错源返回 400，`error` 为 `POOLS_SOURCE_MISMATCH`，`message` 提示重读或升级。缺版本或版本不符也拒写。旧端无法回传来源时仅可查看，请升级后重读再保存。即使文件内容相同，也不能跨路径提交。
+- `GET /v1/pools` 的 `channel_accounts[channel]` 是账号数组。取 `model_capabilities[channel][model].quota_provider` 对应的 `buckets[quota_provider]` 查看 `remaining_pct`、`status` 和 `error_code`。旧端缺字段或模型未知时不推断。AGY 的 Gemini 和 Claude 各有独立读数。
+- 按角色和原始索引编辑。省略 `account` 保留原值，显式传 `"default"` 恢复自动。固定值只允许非敏感账号键。当前 Codex 和 AGY 仅可观测，`runtime_lock_verified` 与 `exec_verified` 均为 false，新增或改写固定号返回 400。可停用、删除既有固定行。
+- `rotation --dashboard --json` 和 `pick --role worker --peek --json` 可预览。不带 `--peek` 的 pick 仍会记轮转。运行按 `candidate_key` 去重，`merged_indices` 保留合并的原行索引。自动行优先保留健康默认号，否则选已配对且有实测正余量的最高余量账号。同角色、渠道、模型按拟启动目标合并，存在任一启用固定行时保留严格绑定。有效窗口取最低值，0% 永不回选，只有没有健康或未知候选时才放宽到 0% 以上、5% 及以下。
+- 只有随包 CLI 的 `spawn` 可派单。使用 `--account` 点名或选中固定行时，普通与 Fast 均须能证明全程锁定。当前两平台均拒发，不建会话、不发送、不记轮转、不修改全局设置。纯自动以已证账号为依据时，普通和 Fast 均用私有 `accountId` 空建会话，设置 Fast 前及首发前检查 `account.session` 归属和会话是否仍为空。无法核实则停派并返回 `AUTO_STARTUP_ACCOUNT_UNVERIFIED`，仅清理明确本次新建且再次确认为空的会话。首发后允许平台原生换号。私有轮转文件的 `dispatches` 在拒发前保存绑定和任务摘要，同一请求 ID 重试沿用原绑定。
+- `quota set`、`quota clear`、`cooldown` 和 `clear-cooldown` 支持 `--account`。校准按桶和身份生效，不能覆盖 0% 或认证阻断。冷却按实际账号和模型生效，旧无归属记录不跟随默认账号。
+- 降级前备份生效池至权限为 0600 的 `MODEL-POOLS.pre-rollback-<ts>.json`。停用所有固定行，保留其账号键，并停用重复的自动行。若某角色只剩固定行，维持停派并检查 `NO_AVAILABLE_MODEL`，不要删除账号键后启用。
+
+### 执行账号与配额账号关联
+
+插件只从本机 AO 的 `GET /api/v1/agents/accounts?cached=true` 同步执行账号。执行目录和关联分别存于
+`~/.ao/state/ao-accounts.json` 与 `~/.ao/state/account-links.json`（0600，独立加锁并原子替换）。
+可分别用 `AO_POOL_ACCOUNTS_FILE`、`AO_POOL_ACCOUNT_LINKS_FILE` 指定路径。插件不读取 Quota 的新旧登记或视图偏好。
+
+先列出执行键，再用 Quota 快照中对应的配额键建立关联。以下键为示例，AGY 使用 `--channel ao-agy`。
+
+```bash
+python3 scripts/ao-pool.py accounts links --json
+python3 scripts/ao-pool.py accounts link --channel ao-codex --ao-account aoa_0123456789ab --quota-account acc_example
+python3 scripts/ao-pool.py accounts unlink --channel ao-codex --ao-account aoa_0123456789ab --quota-account acc_example
+```
+
+- 执行键标识 AO 槽位。显式不可变主体与工作区优先；这些主体键均缺失或为 null 时，在线 Codex 以规范邮箱和 `orgId`、在线 AGY 以规范邮箱生成完整身份版本，邮箱只在内存中参与哈希，绝不落盘。显示名、短指纹和槽位 ID 均不能单独证明身份。
+- 默认使用手工确认。只有 AO 明确提供与 Quota 相同且双边唯一的规范 `claim_digest` 时才自动关联，不从未核验同源的 AO ID 推导该摘要。两端键已被占用返回 `LINK_CONFLICT`，身份冲突或缺证返回 `LINK_IDENTITY_CONFLICT`，均退出 2。解除关联会暂停该执行键的自动匹配，显式重新关联后恢复。
+- 每次推荐重新验证两端完整身份版本、在线状态和唯一性。离线、换登、缺证、冲突或超龄时不再推荐。换登需核实新身份后解除旧关联并重新绑定。列表中 `paired` 表示当前关联有效，`recommendation_eligible` 表示有可推荐的正余量。
+- 旧固定 `acc_*` 只有在插件独立保存的 `legacy_key_bindings` 含相同完整执行身份版本时才能解析。否则返回 `ACCOUNT_REBIND_REQUIRED`，同时阻断同角色、同渠道、同模型的自动行。可带原 `pools_path` 和 `revision` 停用旧行或显式改为自动。
 
 ### 路由快照
 
 仅监听 IPv4 回环。GET /health 返回 200 和 `{"ok":true}`，仅表示服务可达。
-GET /v1/snapshot 返回 200、application/json、Cache-Control: no-store。服务检测到余量快照、配速、路由或 Watchdog 状态文件变化时重新计算，输入不变时每 30 秒更新。
+GET /v1/snapshot 返回 200、application/json、Cache-Control: no-store。服务检测到余量快照、配速、路由、外部 `account-links.json` 或 Watchdog 状态文件变化时重新计算，输入不变时每 30 秒更新；自写缓存文件写入幂等并记录构建后时间戳，避免重复触发重建。
 rotation 是 worker 视图，rotation_roles 按角色索引。每个视图含 state、candidates、
 preview（最多三次预览）、window_minutes 和 omitted_count。候选含 model、provider、
 quota_pct（0–100 或 null）、quota_state、eligible、score 和 pacing。
@@ -79,12 +110,10 @@ aligned、drift、unverified 或 unknown。未知路径返回 404，非本机 Ho
 
 ## 余量来源
 
-仪表盘只读 `~/.config/ai-quota-hud/quota-snapshot.json`，可用 `AI_QUOTA_SNAPSHOT_FILE` 覆盖路径。
-快照须为 v2，文件生成时间和渠道观测时间均在最近 30 分钟内。只采纳状态为 `ok` 的有效百分比，
-多周期取最低余量，同时保留周、月重置时间和可用积分。缺失或过期时仪表盘显示未知，不主动请求供应商。
-
-独立运行 `ao-pool.py` 时，常规查询按观测时间在快照和有效本地缓存之间择新，
-认证阻断和手动覆盖优先。没有可用快照的渠道沿用原探测策略，显式 `quota --refresh` 可强制探测。
+仪表盘读取 `~/.config/ai-quota-hud/quota-snapshot.json` v2。可用 `AI_QUOTA_HOME` 指定快照目录，或用 `AI_QUOTA_SNAPSHOT_FILE` 单独覆盖路径。
+受管账号在配额缓存锁内重读磁盘快照，按执行键投影桶和默认号镜像。Codex 最长 900 秒，AGY 最长 1800 秒，
+文件和账号观测时间均须有效。多周期取最低余量。快照撤回、损坏或无法读取时清除对应缓存，不回退直查或沿用旧值。
+匿名单号无法证明与 AO 执行账号同号，不做账号关联（未配对默认账号可透传匿名单号真实余量读数，但保持 `paired=false`）。未进入账号路由的旧单号仍沿用既有探测与手动覆盖策略。
 
 Kimi 直查按同次响应的 5 小时、周和共享月总（`limit_month_total`）取最低余量，
 显示对应周期的重置时间。共享月总已包含 App 与 Code 消耗，`limit_month_code` 不再单独扣减。

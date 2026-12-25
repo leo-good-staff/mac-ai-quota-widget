@@ -78,12 +78,56 @@ def test_defaults_when_file_missing(tmp_path: Path) -> None:
     assert cfg.slow_interval_sec == 600.0
     assert cfg.provider_timeouts == DEFAULT_PROVIDER_TIMEOUTS
     assert cfg.provider_retries == DEFAULT_PROVIDER_RETRIES
-    assert cfg.timeout_for("agy") == 45.0
+    assert cfg.timeout_for("agy") == 75.0
     assert cfg.retries_for("agy") == 1
     assert cfg.timeout_for("bailian") == 30.0
     assert cfg.retries_for("codebuddy") == 0
     assert cfg.timeout_for("kimi-code") == 15.0
     assert not config_path(tmp_path).exists()
+
+
+def test_default_provider_timeouts_mirror_builtin_plugins() -> None:
+    """Config defaults derive from the plugin classes instead of a separate hard-coded table."""
+    for plugin in builtin_plugins():
+        assert DEFAULT_PROVIDER_TIMEOUTS[plugin.provider_id] == plugin.default_timeout
+        assert DEFAULT_PROVIDER_RETRIES[plugin.provider_id] == plugin.default_retries
+    assert DEFAULT_PROVIDER_TIMEOUTS["codex"] == 30.0
+    assert DEFAULT_PROVIDER_RETRIES["codex"] == 1
+    assert DEFAULT_PROVIDER_TIMEOUTS["antigravity"] == 75.0
+    assert DEFAULT_PROVIDER_RETRIES["antigravity"] == 1
+
+
+@pytest.mark.parametrize("codex_timeout", [60.0, 12.0])
+def test_user_provider_timeouts_override_defaults(tmp_path: Path, codex_timeout: float) -> None:
+    """An explicit daemon-config.json value wins over the built-in default, both up and down."""
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "provider_timeouts": {"codex": codex_timeout},
+                "provider_retries": {"codex": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_daemon_config(tmp_path)
+    assert cfg.timeout_for("codex") == codex_timeout
+    assert cfg.retries_for("codex") == 2
+    assert cfg.timeout_for("antigravity") == 75.0
+
+    plugin = _DummyProvider("codex", ("codex",), timeouts_first=99)
+    stats: dict[str, str] = {}
+    run_refresh(
+        tmp_path,
+        plugins=[plugin],
+        lock_checker=lambda: False,
+        sleep_fn=lambda _s: None,
+        stats_out=stats,
+    )
+    assert plugin.seen_timeouts == [codex_timeout, codex_timeout, codex_timeout]
+    assert stats["codex"] == f"codex=timeout({codex_timeout:.1f}s,retry=2)"
 
 
 def test_partial_and_aliased_document_merges_over_defaults(tmp_path: Path) -> None:
@@ -96,7 +140,7 @@ def test_partial_and_aliased_document_merges_over_defaults(tmp_path: Path) -> No
     assert cfg.fast_interval_sec == 120.0
     assert cfg.slow_interval_sec == 600.0
     assert cfg.timeout_for("antigravity") == 90.0
-    assert cfg.timeout_for("codex") == 15.0
+    assert cfg.timeout_for("codex") == 30.0
     assert cfg.retries_for("antigravity") == 1
 
 
@@ -190,8 +234,8 @@ def test_unknown_keys_are_preserved(tmp_path: Path) -> None:
     assert doc["future_flag"] == {"keep": True}
     assert doc["provider_timeouts"]["future-provider"] == 12.0
     assert doc["fast_interval_sec"] == 300.0
-    assert doc["provider_timeouts"]["codex"] == 15.0
-    assert doc["provider_retries"]["codex"] == 0
+    assert doc["provider_timeouts"]["codex"] == 30.0
+    assert doc["provider_retries"]["codex"] == 1
 
 
 def test_save_writes_private_file_and_lock(tmp_path: Path) -> None:
@@ -220,9 +264,9 @@ def test_invalid_stored_values_fall_back_on_read(tmp_path: Path) -> None:
     cfg = load_daemon_config(tmp_path)
     assert cfg.fast_interval_sec == 300.0
     assert cfg.slow_interval_sec == 600.0
-    assert cfg.timeout_for("codex") == 15.0
+    assert cfg.timeout_for("codex") == 30.0
     assert cfg.timeout_for("kimi") == 15.0
-    assert cfg.retries_for("codex") == 0
+    assert cfg.retries_for("codex") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +316,7 @@ def test_refresh_retry_budget_exhausted_reports_timeout(tmp_path: Path) -> None:
 
     assert plugin.calls == 2
     assert delays == [3.0]
-    assert stats["antigravity"] == "antigravity=timeout(45.0s,retry=1)"
+    assert stats["antigravity"] == "antigravity=timeout(75.0s,retry=1)"
 
 
 def test_refresh_does_not_retry_non_timeout_failures(tmp_path: Path) -> None:
@@ -292,7 +336,7 @@ def test_refresh_does_not_retry_non_timeout_failures(tmp_path: Path) -> None:
 def test_refresh_without_config_file_uses_defaults(tmp_path: Path) -> None:
     plugin = _DummyProvider("antigravity", ("agy-gemini", "agy-claude"), slow=True)
     run_refresh(tmp_path, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _s: None)
-    assert plugin.seen_timeouts == [45.0]
+    assert plugin.seen_timeouts == [75.0]
 
 
 def test_plugin_run_stats_summary() -> None:
@@ -423,7 +467,7 @@ def test_antigravity_timeout_kills_process_group(
     monkeypatch.setattr(antigravity_mod.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
 
     prov = antigravity_mod.AntigravityProvider()
-    assert prov.default_timeout == 45.0
+    assert prov.default_timeout == 75.0
     results = prov.fetch(tmp_path, 1.0)
 
     assert all(r.status == "timeout" for r in results)
@@ -479,7 +523,7 @@ def test_cli_config_get_set_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     payload = json.loads(capsys.readouterr().out)
     assert payload["path"] == str(hud_dir / "daemon-config.json")
     assert payload["fast_interval_sec"] == 300.0
-    assert payload["provider_timeouts"]["antigravity"] == 45.0
+    assert payload["provider_timeouts"]["antigravity"] == 75.0
     assert payload["provider_retries"]["antigravity"] == 1
 
     assert (
@@ -520,7 +564,7 @@ def test_cli_config_get_set_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     doc = json.loads(path.read_text(encoding="utf-8"))
     assert doc["fast_interval_sec"] == 300.0
     assert doc["slow_interval_sec"] == 600.0
-    assert doc["provider_timeouts"]["antigravity"] == 45.0
+    assert doc["provider_timeouts"]["antigravity"] == 75.0
     assert doc["provider_retries"]["antigravity"] == 1
     assert doc["provider_retries"]["kimi"] == 0
     assert doc["provider_lanes"]["antigravity"] == "slow"
@@ -620,7 +664,7 @@ def test_builtin_plugin_metadata_and_legacy_snapshot_compat() -> None:
         "display_name": "Antigravity",
         "channel_ids": ["agy-gemini", "agy-claude"],
         "default_lane": "slow",
-        "default_timeout": 45.0,
+        "default_timeout": 75.0,
         "default_retries": 1,
         "detected": True,
     }

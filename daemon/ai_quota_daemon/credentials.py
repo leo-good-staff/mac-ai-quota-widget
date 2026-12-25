@@ -142,19 +142,6 @@ def read_codex_auth(home: Path | None = None) -> dict[str, str] | None:
     return out
 
 
-def find_ao_api_base(home: Path | None = None) -> str | None:
-    """Optional compatibility discovery for local AO Codex account endpoint."""
-    env_base = os.environ.get("AO_API_BASE", "").strip()
-    if env_base:
-        return env_base.rstrip("/")
-    running = read_json_dict(resolve_home(home) / ".ao" / "running.json")
-    if running:
-        port = running.get("port")
-        if isinstance(port, int) and 1 <= port <= 65535:
-            return f"http://127.0.0.1:{port}"
-    return None
-
-
 def kimi_credential_candidates(home: Path | None = None) -> tuple[Path, ...]:
     h = resolve_home(home)
     return (

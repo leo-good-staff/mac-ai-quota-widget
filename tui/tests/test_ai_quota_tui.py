@@ -946,3 +946,803 @@ def test_plugin_conflicts_and_bounds():
     cards = tui.parse_widget_snapshot(root).channels
     assert [c.name for c in cards] == ["Same", "Same"]
     assert [(g.period, g.remaining, g.reset_text) for g in cards[0].gauges] == [("Xh", 100, "—")]
+
+
+def account_channel(cid, values=(0, 80)):
+    accounts = [
+        dict(account_key=f"acc_{i}", alias=f"团队{i}", is_default=i == 0, identity_verified=True,
+             status="ok", gauges=[dict(period="周", remaining_pct=pct)])
+        for i, pct in enumerate(values)
+    ]
+    return dict(id=cid, name=cid, detected=True, accounts=accounts,
+                account_key="acc_0", gauges=accounts[0]["gauges"])
+
+
+@pytest.fixture
+def account_view(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / "config"))
+    snapshot = tmp_path / "quota-snapshot.json"
+
+    def create(*channels):
+        snapshot.write_text(json.dumps(dict(schema_version=2, channels=channels)))
+        return tui.TUIController(snapshot, "http://127.0.0.1:1", 2, False)
+    return create, tmp_path / "config/view-selection/local"
+
+
+def test_shared_channel_views(account_view):
+    create, views = account_view
+    codex = account_channel("codex")
+    codex["accounts"][1]["credits"] = {"remaining": 0, "total": 452}
+    c = create(codex, account_channel("agy-gemini", (31, 62)), account_channel("agy-claude", (70, 4)))
+    assert not views.exists()
+    assert "[a] 账号" in render_to_str(c.snapshot_renderable(80), 80)
+    for key in ("a", "DOWN", "\r", "a", "]", "DOWN", "\r"):
+        assert c.handle_key(key)
+    assert [ch.gauges[0].remaining for ch in c.widget.channels] == [80, 62, 70]
+    out = render_to_str(c.snapshot_renderable(80), 80)
+    assert "团队1" in out and "452" in out
+    assert {p.name for p in views.iterdir()} == {"codex.json", "agy-gemini.json"}
+    assert views.stat().st_mode & 0o777 == 0o700
+    assert views.parent.stat().st_mode & 0o777 == 0o700
+    path = views / "codex.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    doc = json.loads(path.read_text())
+    assert datetime.fromisoformat(doc.pop("updated_at")).utcoffset() == timedelta(0)
+    assert doc == {"version": 1, "account_key": "acc_1"}
+    path.write_text(json.dumps(dict(version=1, account_key="acc_0", updated_at=iso_at())))
+    c.refresh_data()
+    assert [ch.gauges[0].remaining for ch in c.widget.channels] == [0, 62, 70]
+    assert not (views.parent.parent / "daemon-config.json").exists()
+
+
+def test_selected_refresh_is_targeted_and_does_not_switch(account_view, tmp_path):
+    create, views = account_view
+    channel = account_channel("agy-claude", (70, 0))
+    c = create(channel)
+    tool = tmp_path / ".local/bin/ai-quota-daemon"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("""#!/bin/sh
+echo "$*" >> "$HOME/calls"
+cat "$HOME/response"
+""")
+    tool.chmod(0o700)
+    channel["accounts"][1].update(gauges=[], status="error", error_code="auth_blocked")
+    response = tmp_path / "response"
+    response.write_text(json.dumps(dict(schema_version=2, channels=[channel])))
+    for key in ("a", "DOWN", "r"):
+        c.handle_key(key)
+    _wait_probe_done(c)
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "refresh-now --provider agy-claude --account acc_1 --json"]
+    assert "认证异常" in render_to_str(c.snapshot_renderable(80), 80)
+    assert not views.exists()
+    assert c.widget.channels[0].gauges[0].remaining == 70
+    response.write_text("not-json")
+    c.handle_key("r")
+    _wait_probe_done(c)
+    assert "失败" in render_to_str(c.snapshot_renderable(80), 80)
+    assert len((tmp_path / "calls").read_text().splitlines()) == 2
+
+
+def test_missing_corrupt_single_and_many_accounts(account_view):
+    create, views = account_view
+    single = account_channel("codex", [50])
+    c = create(single)
+    c.handle_key("a")
+    assert "账号" not in render_to_str(c.snapshot_renderable(80), 80)
+    assert not views.exists()
+    large = account_channel("codex", list(range(61)))
+    large["accounts"][60].update(alias="name" + "@example.test", org_name="a" * 24,
+                                 external_ref="private-value", gauges=[], error_code="limits_missing")
+    c = create(large)
+    for key in ("a", "UP"):
+        c.handle_key(key)
+    out = render_to_str(c.snapshot_renderable(80), 80)
+    assert "acc_60" in out and "余量未知" in out
+    assert all(secret not in out for secret in ("@", "a" * 16, "private-value"))
+    c.handle_key("\r")
+    assert not c.widget.channels[0].gauges
+    c = create(account_channel("codex"))
+    assert "所选账号已移除" in render_to_str(c.snapshot_renderable(80), 80)
+    assert not c.widget.channels[0].gauges
+    assert create(single).widget.channels[0].gauges[0].remaining == 50
+    path = views / "codex.json"
+    for bad in ("{", "[]", '{"version":1,"account_key":"acc_1","updated_at":"bad"}'):
+        path.write_text(bad)
+        c = create(account_channel("codex"))
+        assert not c.widget.channels[0].gauges and not c.widget.channels[0].credits_text
+        assert path.read_text() == bad
+
+
+def test_ambiguous_accounts_never_show_another_reading(account_view):
+    create, views = account_view
+    channel = account_channel("codex")
+    for row in channel["accounts"]:
+        row["alias"] = "同名"
+        row["org_name"] = "团队"
+    c = create(channel)
+    for key in ("a", "DOWN", "\r"):
+        c.handle_key(key)
+    assert "acc_1" in render_to_str(c.snapshot_renderable(80), 80)
+    channel["accounts"].append(dict(channel["accounts"][1], gauges=channel["gauges"]))
+    c = create(channel)
+    assert not c.widget.channels[0].gauges
+    assert "异常" in render_to_str(c.snapshot_renderable(80), 80)
+
+
+def test_narrow_account_footer_and_default_root(account_view, tmp_path, monkeypatch):
+    create, _ = account_view
+    monkeypatch.delenv("AI_QUOTA_HOME")
+    c = create(account_channel("codex"))
+    assert "[q] 退出" in render_to_str(c.snapshot_renderable(80), 80).splitlines()[-1]
+    for key in ("a", "j", "\r"):
+        c.handle_key(key)
+    path = tmp_path / ".config/ai-quota-hud/view-selection/local/codex.json"
+    assert json.loads(path.read_text())["account_key"] == "acc_1"
+    path.unlink()
+    c.refresh_data()
+    assert c.widget.channels[0].gauges[0].remaining == 0
+
+
+@pytest.mark.parametrize("count,remaining", [(2, [0]), (3, [0, 2]), (2, [])])
+def test_refresh_keeps_removed_rows_out_of_view(account_view, tmp_path, count, remaining):
+    create, views = account_view
+    channel = account_channel("codex", (75, 18, 42)[:count])
+    other = account_channel("agy-gemini", (63, 90))
+    c = create(channel, other)
+    for key in ("a", "DOWN", "\r", "a"):
+        c.handle_key(key)
+    path = views / "codex.json"
+    saved = path.read_bytes(), path.stat().st_ino
+    assert c.widget.channels[0].selected_key == "acc_1"
+    tool = tmp_path / ".local/bin/ai-quota-daemon"
+    tool.parent.mkdir(parents=True)
+    tool.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n')
+    tool.chmod(0o700)
+
+    for i, row in enumerate(channel["accounts"]):
+        if i not in remaining:
+            row.update(status="unknown", error_code="account_missing", identity_verified=False,
+                       is_default=False, gauges=[], credits=None)
+    c.snapshot_path.write_text(json.dumps(dict(schema_version=2, channels=[channel, other])))
+    c.refresh_data()
+    card, sibling = c.widget.channels
+    assert [row.key for row in card.accounts] == [f"acc_{i}" for i in remaining]
+    assert sibling.selected_key == "acc_0" and sibling.gauges[0].remaining == 63
+    panel = render_to_str(c.snapshot_renderable(80), 80)
+    assert "acc_1" not in panel and "团队1" not in panel
+    assert f"{len(remaining)} 项" in panel and "0/" not in panel
+    for key in ("r", "\r"):
+        c.handle_key(key)
+    _wait_probe_done(c)
+    assert not (tmp_path / "calls").exists()
+    c.handle_key("ESC")
+    out = render_to_str(c.snapshot_renderable(80), 80)
+    if len(remaining) == 1:
+        assert card.selected_key == "acc_0" and card.gauges[0].remaining == 75 and "75%" in out
+    else:
+        assert not card.selected_key and not card.gauges and not card.credits_text
+        assert "所选账号已移除" in out and "75%" not in out and "18%" not in out
+        c.handle_key("a")
+        for key in ("UP", "DOWN", "DOWN", "UP"):
+            c.handle_key(key)
+            panel = render_to_str(c.snapshot_renderable(80), 80)
+            assert "acc_1" not in panel
+            if remaining:
+                assert "acc_0" in panel and "acc_2" in panel
+                assert "1/2" in panel or "2/2" in panel
+            else:
+                assert "acc_0" not in panel and "acc_2" not in panel
+    assert (path.read_bytes(), path.stat().st_ino) == saved
+    assert list(views.iterdir()) == [path]
+
+
+def test_targeted_refresh_observes_removed_status(account_view, tmp_path):
+    create, views = account_view
+    channel = account_channel("codex", (75, 18, 42))
+    c = create(channel)
+    tool = tmp_path / ".local/bin/ai-quota-daemon"
+    tool.parent.mkdir(parents=True)
+    tool.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\ncat "$HOME/response"\n')
+    tool.chmod(0o700)
+    channel["accounts"][1].update(status="account_missing")
+    (tmp_path / "response").write_text(json.dumps(dict(schema_version=2, channels=[channel])))
+    for key in ("a", "DOWN", "\r", "a", "r"):
+        c.handle_key(key)
+    _wait_probe_done(c)
+    assert not c.widget.channels[0].selected_key
+    assert "所选账号已移除" in render_to_str(c.snapshot_renderable(80), 80)
+    c.handle_key("r")
+    _wait_probe_done(c)
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "refresh-now --provider codex --account acc_1 --json"]
+    assert json.loads((views / "codex.json").read_text())["account_key"] == "acc_1"
+
+
+def test_removed_duplicate_does_not_mask_ambiguous_key_or_drop_errors(account_view):
+    create, _ = account_view
+    channel = account_channel("codex", (75, 18, 42))
+    a, b, c = channel["accounts"]
+    channel["accounts"].insert(0, dict(a, status="unknown", error_code="account_missing"))
+    b.update(status="timeout", error_code="timeout", gauges=[])
+    c.update(status="auth_required", error_code="auth_blocked", gauges=[])
+    card = create(channel).widget.channels[0]
+    assert "异常" in card.account_label and not card.selected_key
+    assert [(row.key, row.badge) for row in card.accounts] == [
+        ("acc_1", "刷新超时"), ("acc_2", "认证异常")]
+
+
+def test_legacy_single_with_historical_view_keeps_top_level_reading(account_view):
+    create, views = account_view
+    c = create(account_channel("codex"))
+    for key in ("a", "DOWN", "ENTER"):
+        c.handle_key(key)
+    path = views / "codex.json"
+    saved = path.read_bytes(), path.stat().st_ino
+    single = dict(id="codex", name="Codex", provider="codex", detected=True, status="ok",
+                  error_code=None, updated_at=iso_at(), gauges=[dict(period="周", remaining_pct=75)],
+                  credits=dict(remaining=0, total=452))
+    c.snapshot_path.write_text(json.dumps(dict(schema_version=2, channels=[single])))
+    c.refresh_data()
+    card = c.widget.channels[0]
+    assert not card.selected_key and not card.account_label and not card.accounts
+    assert [g.remaining for g in card.gauges] == [75] and "452" in card.credits_text
+    c.handle_key("a")
+    out = render_to_str(c.snapshot_renderable(80), 80)
+    assert "75%" in out and "账号" not in out and c.account_panel is None
+    assert (path.read_bytes(), path.stat().st_ino) == saved
+    assert create(account_channel("codex")).widget.channels[0].selected_key == "acc_1"
+
+
+@pytest.mark.parametrize("fields", [
+    {"accounts": []}, {"accounts": None}, {"account_key": "acc_other"},
+    {"account_fp8": "12345678"}, {"error_code": "account_missing"}, {"status": "account_missing"},
+    {"accounts_error": "source_missing"},
+    {"accounts": [{"account_key": "acc_0"}], "accounts_error": "source_missing"},
+    {"accounts": [{"account_key": "acc_0"}, {"account_key": "acc_1"}, {"account_key": "acc_1"}]},
+])
+def test_bad_directory_or_ambiguous_identity_never_falls_back(account_view, fields):
+    create, views = account_view
+    views.mkdir(parents=True)
+    path = views / "codex.json"
+    channel = dict(id="codex", detected=True, gauges=[dict(period="周", remaining_pct=75)],
+                   credits=dict(remaining=7, total=452), **fields)
+    for row in channel.get("accounts") or []:
+        row.update(gauges=[dict(period="周", remaining_pct=24)], credits=channel["credits"])
+    doc = json.dumps(dict(version=1, account_key="acc_0", updated_at=iso_at()))
+    path.write_text(doc)
+    card = create(channel).widget.channels[0]
+    assert not card.gauges and not card.credits_text and not card.selected_key
+    assert path.read_text() == doc
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_corrupt_view_cannot_auto_select_only_member(account_view, legacy):
+    create, views = account_view
+    views.mkdir(parents=True)
+    path = views / "codex.json"
+    path.write_text("{")
+    channel = account_channel("codex", [75])
+    if legacy:
+        channel.pop("accounts")
+        channel.pop("account_key")
+    card = create(channel).widget.channels[0]
+    assert not card.selected_key and not card.gauges and card.account_label == "选择文件损坏"
+    assert path.read_text() == "{"
+
+
+def _make_claim(suffix: str = "11111111") -> str:
+    return f"v1:{suffix}-22222222-33333333-44444444"
+
+
+def test_view_selection_separation_upgrade_rollback_reupgrade(account_view, tmp_path):
+    create, local_views = account_view
+    legacy_views = local_views.parent
+    legacy_views.mkdir(parents=True, mode=0o700)
+    legacy_codex = legacy_views / "codex.json"
+    legacy_doc = json.dumps({"version": 1, "account_key": "acc_1", "updated_at": iso_at()})
+    legacy_codex.write_text(legacy_doc, encoding="utf-8")
+    legacy_codex.chmod(0o600)
+    legacy_saved = (legacy_codex.read_bytes(), legacy_codex.stat().st_ino)
+
+    # Independent multi-account mode does not inherit legacy view-selection/codex.json; default acc_0 wins initially.
+    channel = account_channel("codex", (10, 50, 90))
+    ctrl = create(channel)
+    assert ctrl.widget.channels[0].selected_key == "acc_0"
+    assert not local_views.exists()
+
+    # Switching to acc_2 writes only view-selection/local/codex.json (0600).
+    for key in ("a", "DOWN", "DOWN", "\r"):
+        assert ctrl.handle_key(key)
+    assert ctrl.widget.channels[0].selected_key == "acc_2"
+    assert ctrl.widget.channels[0].gauges[0].remaining == 90
+
+    local_codex = local_views / "codex.json"
+    assert local_codex.stat().st_mode & 0o777 == 0o600
+    assert local_views.stat().st_mode & 0o777 == 0o700
+    local_doc = json.loads(local_codex.read_text(encoding="utf-8"))
+    assert datetime.fromisoformat(local_doc.pop("updated_at")).utcoffset() == timedelta(0)
+    assert local_doc == {"version": 1, "account_key": "acc_2"}
+
+    # Legacy file untouched byte-for-byte and same inode (legacy rollback reads acc_1 cleanly).
+    assert (legacy_codex.read_bytes(), legacy_codex.stat().st_ino) == legacy_saved
+    rolled_back = json.loads(legacy_codex.read_text(encoding="utf-8"))
+    assert rolled_back["account_key"] == "acc_1"
+
+    # Re-upgrade to independent multi-account mode restores acc_2 losslessly.
+    reupgraded = create(channel)
+    assert reupgraded.widget.channels[0].selected_key == "acc_2"
+    assert reupgraded.widget.channels[0].gauges[0].remaining == 90
+
+    # No side-effect writes to global/AO/Codex files.
+    for forbidden in (
+        tmp_path / ".ao",
+        tmp_path / ".codex" / "auth.json",
+        tmp_path / "MODEL-POOLS.json",
+        local_views.parent.parent / "daemon-config.json",
+    ):
+        assert not forbidden.exists()
+
+
+def test_agy_anonymous_dual_bucket_unshadowed_by_legacy_views(account_view, tmp_path):
+    create, local_views = account_view
+    legacy_views = local_views.parent
+    legacy_views.mkdir(parents=True, mode=0o700)
+    legacy_gemini = legacy_views / "agy-gemini.json"
+    legacy_claude = legacy_views / "agy-claude.json"
+    legacy_gemini.write_text(json.dumps({"version": 1, "account_key": "acc_9", "updated_at": iso_at()}), encoding="utf-8")
+    legacy_claude.write_text("{corrupt-legacy-json", encoding="utf-8")
+    gemini_saved = (legacy_gemini.read_bytes(), legacy_gemini.stat().st_ino)
+    claude_saved = (legacy_claude.read_bytes(), legacy_claude.stat().st_ino)
+
+    legacy_reg_dir = local_views.parent.parent / "accounts" / "antigravity"
+    legacy_reg_dir.mkdir(parents=True, mode=0o700)
+    legacy_reg = legacy_reg_dir / "registry.json"
+    legacy_reg.write_text(json.dumps({"version": 1, "members": []}), encoding="utf-8")
+    reg_saved = (legacy_reg.read_bytes(), legacy_reg.stat().st_ino)
+
+    payload = {
+        "schema_version": 2,
+        "generated_at": iso_at(),
+        "provider_registry": [
+            {
+                "id": "antigravity",
+                "display_name": "Antigravity",
+                "channel_ids": ["agy-gemini", "agy-claude"],
+                "default_lane": "slow",
+                "default_timeout": 45,
+                "default_retries": 1,
+                "detected": True,
+                "quota_scope": "single_only",
+                "manage_mode": "local_registry",
+                "isolation_verified": False,
+                "supports_add_remove": False,
+                "exec_scope": "inspect_only",
+                "runtime_lock_basis": "none",
+                "runtime_lock_verified": False,
+                "exec_verified": False,
+            }
+        ],
+        "channels": [
+            {
+                "id": "agy-gemini",
+                "provider": "antigravity",
+                "name": "Gemini",
+                "detected": True,
+                "status": "ok",
+                "error_code": None,
+                "updated_at": iso_at(),
+                "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 81}],
+            },
+            {
+                "id": "agy-claude",
+                "provider": "antigravity",
+                "name": "Claude",
+                "detected": True,
+                "status": "ok",
+                "error_code": None,
+                "updated_at": iso_at(),
+                "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 34}],
+            },
+        ],
+    }
+    snap = tmp_path / "quota-snapshot.json"
+    snap.write_text(json.dumps(payload), encoding="utf-8")
+    ctrl = tui.TUIController(snap, "http://127.0.0.1:1", 2, False)
+
+    gem, cla = ctrl.widget.channels
+    for ch, expected_pct in ((gem, 81), (cla, 34)):
+        assert ch.account_mode == "anonymous_single"
+        assert ch.identity_verified is False
+        assert ch.claim_digest is None
+        assert ch.selected_key == ""
+        assert ch.account_label == ""
+        assert ch.accounts == ()
+        assert ch.quota_scope == "single_only"
+        assert ch.manage_mode == "local_registry"
+        assert ch.isolation_verified is False
+        assert ch.supports_add_remove is False
+        assert ch.badge is None
+        assert [(g.period, g.remaining) for g in ch.gauges] == [("周", expected_pct)]
+
+    out = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "81%" in out and "34%" in out
+    assert "当前单号（匿名/未证多号）" in out
+    assert "选择文件损坏" not in out
+    assert "隔离未证" not in out
+    assert "5h" not in out
+
+    # Legacy files remain intact.
+    assert (legacy_gemini.read_bytes(), legacy_gemini.stat().st_ino) == gemini_saved
+    assert (legacy_claude.read_bytes(), legacy_claude.stat().st_ino) == claude_saved
+    assert (legacy_reg.read_bytes(), legacy_reg.stat().st_ino) == reg_saved
+    assert not local_views.exists()
+
+
+def test_provider_registry_claim_digest_modes_and_isolation_badge(account_view, tmp_path):
+    create, _ = account_view
+    valid_digest = _make_claim("abcdef12")
+    payload = {
+        "schema_version": 2,
+        "generated_at": iso_at(),
+        "provider_registry": [
+            {
+                "id": "codex",
+                "display_name": "Codex",
+                "channel_ids": ["codex"],
+                "default_lane": "fast",
+                "default_timeout": 15,
+                "default_retries": 0,
+                "detected": True,
+                "quota_scope": "multi_isolated",
+                "manage_mode": "local_registry",
+                "isolation_verified": True,
+                "supports_add_remove": True,
+                "exec_scope": "inspect_only",
+                "runtime_lock_basis": "none",
+                "runtime_lock_verified": False,
+                "exec_verified": False,
+            },
+            {
+                "id": "antigravity",
+                "display_name": "Antigravity",
+                "channel_ids": ["agy-gemini", "agy-claude"],
+                "default_lane": "slow",
+                "default_timeout": 45,
+                "default_retries": 1,
+                "detected": True,
+                "quota_scope": "single_only",
+                "manage_mode": "ao_desktop_managed",
+                "isolation_verified": True,
+                "supports_add_remove": True,
+            },
+            {
+                "id": "kimi",
+                "display_name": "Kimi",
+                "channel_ids": ["kimi"],
+                "default_lane": "fast",
+                "default_timeout": 15,
+                "default_retries": 0,
+                "detected": True,
+            },
+        ],
+        "channels": [
+            {
+                "id": "codex",
+                "provider": "codex",
+                "name": "Codex",
+                "detected": True,
+                "status": "ok",
+                "account_key": "acc_0",
+                "gauges": [{"period": "周", "remaining_pct": 72}],
+                "accounts": [
+                    {
+                        "account_key": "acc_0",
+                        "alias": "同名",
+                        "org_name": "团队",
+                        "is_default": True,
+                        "identity_verified": True,
+                        "claim_digest": valid_digest,
+                        "status": "ok",
+                        "gauges": [{"period": "周", "remaining_pct": 72}],
+                    },
+                    {
+                        "account_key": "acc_1",
+                        "alias": "同名",
+                        "org_name": "团队",
+                        "is_default": False,
+                        "identity_verified": False,
+                        "claim_digest": valid_digest,
+                        "status": "ok",
+                        "gauges": [{"period": "周", "remaining_pct": 40}],
+                        "credits": {"remaining": 135, "total": 452},
+                    },
+                    {
+                        "account_key": "acc_2",
+                        "alias": "坏摘要",
+                        "is_default": False,
+                        "identity_verified": True,
+                        "claim_digest": "v1:0123456789abcdef0123456789abcdef",
+                        "status": "ok",
+                        "gauges": [{"period": "周", "remaining_pct": 20}],
+                    },
+                ],
+            },
+            {
+                "id": "kimi",
+                "provider": "kimi",
+                "name": "Kimi",
+                "detected": True,
+                "status": "ok",
+                "gauges": [{"period": "月", "remaining_pct": 55}],
+            },
+        ],
+    }
+
+    parsed_reg = {m.id: m for m in tui.parse_provider_registry(payload)}
+    assert parsed_reg["codex"].quota_scope == "multi_isolated"
+    assert parsed_reg["codex"].manage_mode == "local_registry"
+    assert parsed_reg["codex"].isolation_verified is True
+    assert parsed_reg["codex"].supports_add_remove is True
+
+    # Untrusted ao_desktop_managed rejected and single_only clamps isolation/add_remove to False.
+    assert parsed_reg["antigravity"].manage_mode != "ao_desktop_managed"
+    assert parsed_reg["antigravity"].quota_scope == "single_only"
+    assert parsed_reg["antigravity"].isolation_verified is False
+    assert parsed_reg["antigravity"].supports_add_remove is False
+
+    # Legacy entry without new fields stays backward compatible.
+    assert parsed_reg["kimi"].quota_scope == "single_only"
+    assert parsed_reg["kimi"].manage_mode == "local_registry"
+    assert parsed_reg["kimi"].isolation_verified is False
+    assert parsed_reg["kimi"].supports_add_remove is False
+
+    snap = tmp_path / "quota-snapshot.json"
+    snap.write_text(json.dumps(payload), encoding="utf-8")
+    ctrl = tui.TUIController(snap, "http://127.0.0.1:1", 2, False)
+    codex, kimi = ctrl.widget.channels
+
+    assert codex.account_mode == "verified_multi"
+    assert codex.identity_verified is True
+    assert codex.claim_digest == valid_digest
+    assert codex.accounts[0].claim_digest == valid_digest
+    assert codex.accounts[1].claim_digest is None
+    assert codex.accounts[1].gauges == []
+    assert codex.accounts[1].credits is None
+    assert codex.accounts[1].badge == "未证"
+    assert codex.accounts[2].claim_digest is None
+    assert kimi.account_mode == "anonymous_single"
+
+    # Switching to unverified acc_1 must fail-closed on both dashboard card and AccountPanel.
+    for key in ("a", "DOWN", "\r"):
+        assert ctrl.handle_key(key)
+    unver = ctrl.widget.channels[0]
+    assert unver.selected_key == "acc_1"
+    assert unver.account_mode == "unverified_multi"
+    assert unver.identity_verified is False
+    assert unver.claim_digest is None
+    assert unver.gauges == []
+    assert unver.credits_text is None
+    assert unver.badge == "未证"
+    unver_card = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "未证" in unver_card and "40%" not in unver_card and "452" not in unver_card
+    ctrl.handle_key("a")
+    unver_panel = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "未证" in unver_panel and "40%" not in unver_panel and "452" not in unver_panel
+    ctrl.handle_key("ESC")
+    # Reset local preference back to acc_0 for subsequent assertions.
+    for key in ("a", "UP", "\r"):
+        assert ctrl.handle_key(key)
+
+    # Long ambiguous label still renders 逐号已证 without truncating it away at width 108.
+    out = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "逐号已证" in out
+    assert "当前单号（匿名/未证多号）" in out
+    assert "acc_0" in out
+
+    # Single verified registered account also displays 逐号已证 (not anonymous_single).
+    single_verified = account_channel("codex", [64])
+    single_verified["accounts"][0]["claim_digest"] = valid_digest
+    c_single = create(single_verified)
+    assert c_single.widget.channels[0].account_mode == "verified_multi"
+    assert c_single.widget.channels[0].claim_digest == valid_digest
+    assert "逐号已证" in render_to_str(c_single.snapshot_renderable(108), width=108)
+
+    # Channel-level accounts_error=isolation_unverified fails closed with badge.
+    iso_ch = account_channel("codex", (75, 40))
+    iso_ch["accounts_error"] = "isolation_unverified"
+    for row in iso_ch["accounts"]:
+        row.update(identity_verified=False, error_code="isolation_unverified", gauges=[])
+    c_iso = create(iso_ch)
+    card_iso = c_iso.widget.channels[0]
+    assert card_iso.badge == "隔离未证"
+    assert card_iso.gauges == []
+    assert card_iso.identity_verified is False
+    assert card_iso.account_mode == "unverified_multi"
+    assert "隔离未证" in render_to_str(c_iso.snapshot_renderable(108), width=108)
+    assert "逐号已证" not in render_to_str(c_iso.snapshot_renderable(108), width=108)
+
+    # Row-level isolation_unverified strips stale gauges/credits fail-closed and shows badge.
+    row_iso = account_channel("codex", (75, 40))
+    row_iso["accounts"][0].update(
+        error_code="isolation_unverified",
+        identity_verified=True,
+        claim_digest=valid_digest,
+        credits={"remaining": 50, "total": 100},
+    )
+    c_row_iso = create(row_iso)
+    card_row_iso = c_row_iso.widget.channels[0]
+    assert card_row_iso.badge == "隔离未证"
+    assert card_row_iso.gauges == []
+    assert card_row_iso.credits_text is None
+    assert card_row_iso.identity_verified is False
+    assert card_row_iso.claim_digest is None
+    assert card_row_iso.account_mode == "unverified_multi"
+    assert "隔离未证" in render_to_str(c_row_iso.snapshot_renderable(108), width=108)
+
+    # Registry-level multi_isolated + isolation_verified=False marks unverified_multi with badge.
+    reg_iso_payload = {
+        "schema_version": 2,
+        "generated_at": iso_at(),
+        "provider_registry": [
+            {
+                "id": "codex",
+                "display_name": "Codex",
+                "channel_ids": ["codex"],
+                "default_lane": "fast",
+                "default_timeout": 15,
+                "default_retries": 0,
+                "detected": True,
+                "quota_scope": "multi_isolated",
+                "manage_mode": "local_registry",
+                "isolation_verified": False,
+                "supports_add_remove": True,
+            }
+        ],
+        "channels": [account_channel("codex", (75, 40))],
+    }
+    snap.write_text(json.dumps(reg_iso_payload), encoding="utf-8")
+    c_reg_iso = tui.TUIController(snap, "http://127.0.0.1:1", 2, False)
+    card_reg_iso = c_reg_iso.widget.channels[0]
+    assert card_reg_iso.badge == "隔离未证"
+    assert card_reg_iso.account_mode == "unverified_multi"
+    assert card_reg_iso.identity_verified is False
+    assert card_reg_iso.claim_digest is None
+    assert "隔离未证" in render_to_str(c_reg_iso.snapshot_renderable(108), width=108)
+    assert "逐号已证" not in render_to_str(c_reg_iso.snapshot_renderable(108), width=108)
+    c_reg_iso.handle_key("a")
+    panel_out = render_to_str(c_reg_iso.snapshot_renderable(108), width=108)
+    assert "隔离未证" in panel_out and "逐号已证" not in panel_out and "75%" not in panel_out
+
+
+def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_path):
+    create, local_views = account_view
+
+    # Direction 1: Only row acc_0 has isolation_unverified; healthy verified acc_1 must NOT be masked.
+    row_only = account_channel("codex", (12, 36, 79))
+    row_only["accounts"][0].update(
+        error_code="isolation_unverified",
+        identity_verified=False,
+        credits={"remaining": 50, "total": 100},
+    )
+    row_only["accounts"][1]["credits"] = {"remaining": 135, "total": 452}
+    c_row = create(row_only)
+    card_row = c_row.widget.channels[0]
+    assert card_row.channel_isolation_unverified is False
+    assert card_row.badge == "隔离未证" and card_row.gauges == [] and card_row.credits_text is None
+    c_row.handle_key("a")
+    panel_row = render_to_str(c_row.snapshot_renderable(108), width=108)
+    lines_row = panel_row.splitlines()
+    line_0 = next(ln for ln in lines_row if "acc_0" in ln)
+    line_1 = next(ln for ln in lines_row if "acc_1" in ln)
+    line_2 = next(ln for ln in lines_row if "acc_2" in ln)
+    assert "隔离未证" in line_0 and "12%" not in line_0 and "100" not in line_0
+    assert "逐号已证" in line_1 and "36%" in line_1 and "452" in line_1
+    assert "逐号已证" in line_2 and "79%" in line_2
+    # Switching directly to healthy acc_1 restores its reading cleanly.
+    for key in ("DOWN", "\r"):
+        assert c_row.handle_key(key)
+    assert c_row.widget.channels[0].selected_key == "acc_1"
+    assert c_row.widget.channels[0].account_mode == "verified_multi"
+    assert [g.remaining for g in c_row.widget.channels[0].gauges] == [36]
+
+    # Direction 2a: Provider-level isolation_verified=False with selected acc_0 auth_blocked
+    # must NOT let sibling acc_1/acc_2 display 逐号已证 or leak stale quota/credits.
+    (local_views / "codex.json").unlink()
+    prov_ch = account_channel("codex", (12, 36, 79))
+    prov_ch["accounts"][0].update(status="error", error_code="auth_blocked", identity_verified=False, gauges=[])
+    prov_ch["accounts"][1]["credits"] = {"remaining": 135, "total": 452}
+    prov_payload = {
+        "schema_version": 2,
+        "generated_at": iso_at(),
+        "provider_registry": [
+            {
+                "id": "codex",
+                "display_name": "Codex",
+                "channel_ids": ["codex"],
+                "default_lane": "fast",
+                "default_timeout": 15,
+                "default_retries": 0,
+                "detected": True,
+                "quota_scope": "multi_isolated",
+                "manage_mode": "local_registry",
+                "isolation_verified": False,
+                "supports_add_remove": True,
+            }
+        ],
+        "channels": [prov_ch],
+    }
+    snap = tmp_path / "quota-snapshot.json"
+    snap.write_text(json.dumps(prov_payload), encoding="utf-8")
+    c_prov = tui.TUIController(snap, "http://127.0.0.1:1", 2, False)
+    card_prov = c_prov.widget.channels[0]
+    assert card_prov.selected_key == "acc_0"
+    assert card_prov.channel_isolation_unverified is True
+    assert card_prov.badge == "认证异常"
+    assert card_prov.gauges == [] and card_prov.credits_text is None
+    assert card_prov.account_mode == "unverified_multi" and card_prov.identity_verified is False
+    c_prov.handle_key("a")
+    panel_prov = render_to_str(c_prov.snapshot_renderable(108), width=108)
+    assert "逐号已证" not in panel_prov
+    assert "36%" not in panel_prov and "79%" not in panel_prov and "452" not in panel_prov
+    p_lines = panel_prov.splitlines()
+    assert "认证异常" in next(ln for ln in p_lines if "acc_0" in ln)
+    assert "隔离未证" in next(ln for ln in p_lines if "acc_1" in ln)
+    assert "隔离未证" in next(ln for ln in p_lines if "acc_2" in ln)
+
+    # Direction 2b: Channel accounts_error=isolation_unverified with selected acc_0 auth_blocked
+    # also blocks every row from showing 逐号已证 or stale quota/credits.
+    ch_iso = account_channel("codex", (12, 36, 79))
+    ch_iso["accounts_error"] = "isolation_unverified"
+    ch_iso["accounts"][0].update(status="error", error_code="auth_blocked", identity_verified=False, gauges=[])
+    ch_iso["accounts"][1]["credits"] = {"remaining": 135, "total": 452}
+    c_ch_iso = create(ch_iso)
+    card_ch_iso = c_ch_iso.widget.channels[0]
+    assert card_ch_iso.channel_isolation_unverified is True
+    assert card_ch_iso.gauges == [] and card_ch_iso.credits_text is None
+    c_ch_iso.handle_key("a")
+    panel_ch_iso = render_to_str(c_ch_iso.snapshot_renderable(108), width=108)
+    assert "逐号已证" not in panel_ch_iso
+    assert "36%" not in panel_ch_iso and "79%" not in panel_ch_iso and "452" not in panel_ch_iso
+    c_lines = panel_ch_iso.splitlines()
+    assert "认证异常" in next(ln for ln in c_lines if "acc_0" in ln)
+    assert "隔离未证" in next(ln for ln in c_lines if "acc_1" in ln)
+    assert "隔离未证" in next(ln for ln in c_lines if "acc_2" in ln)
+
+
+def test_removed_selection_in_local_store_and_zero_ao_account_copy(account_view):
+    create, local_views = account_view
+    local_views.mkdir(parents=True, mode=0o700)
+    local_file = local_views / "codex.json"
+    local_file.write_text(json.dumps({"version": 1, "account_key": "acc_1", "updated_at": iso_at()}), encoding="utf-8")
+
+    # Legacy file pointing to acc_0 must NOT hijack or silently switch removed acc_1.
+    legacy_file = local_views.parent / "codex.json"
+    legacy_file.write_text(json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}), encoding="utf-8")
+    legacy_saved = legacy_file.read_bytes()
+
+    channel = account_channel("codex", (75, 18, 42))
+    channel["accounts"][1].update(status="unknown", error_code="account_missing", identity_verified=False, gauges=[])
+    ctrl = create(channel)
+    card = ctrl.widget.channels[0]
+    assert card.account_label == "所选账号已移除"
+    assert card.selected_key == ""
+    assert card.gauges == []
+    assert card.credits_text is None
+    assert "所选账号已移除" in render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert legacy_file.read_bytes() == legacy_saved
+
+    # Verify zero AO-managed account hard-binding wording or API refs in TUI source.
+    src = (TUI_DIR / "ai_quota_tui.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "ao_desktop_managed",
+        "ao_managed",
+        "由 Orchestrator",
+        "桌面托管",
+        "桌面端管理",
+        "find_ao_api_base",
+        "AO_API_BASE",
+        "/api/v1/agents/",
+    ):
+        assert forbidden not in src, f"unexpected AO coupling text {forbidden!r} in ai_quota_tui.py"

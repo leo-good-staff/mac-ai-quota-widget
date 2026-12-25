@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import contextlib
+from dataclasses import replace
 from datetime import datetime
 import fcntl
 import json
@@ -157,6 +158,40 @@ def _coerce_existing(
     return {}, []
 
 
+def _prune_prev_accounts(
+    prev: ChannelQuota | None,
+    reg_index: dict[str, dict[str, Any]] | None,
+) -> list | None:
+    if prev is None or prev.accounts is None:
+        return None
+    if reg_index is None:
+        return list(prev.accounts)
+    pruned = []
+    for acc in prev.accounts:
+        meta = reg_index.get(acc.account_key)
+        if meta is None:
+            continue
+        reg_gen = int(meta["gen"])
+        if meta.get("state") == "account_missing" or reg_gen > acc.gen:
+            pruned.append(
+                replace(
+                    acc,
+                    gen=reg_gen,
+                    is_default=False,
+                    identity_verified=False,
+                    claim_digest=None,
+                    status="unknown",
+                    error_code="account_missing",
+                    updated_at=None,
+                    gauges=[],
+                    credits=None,
+                )
+            )
+        else:
+            pruned.append(acc)
+    return pruned
+
+
 def merge_channel_results(
     existing_snapshot: SnapshotV2 | dict[str, Any] | None,
     new_results: list[ChannelResult],
@@ -165,6 +200,7 @@ def merge_channel_results(
     auto_refresh_enabled: bool = True,
     screen_locked: bool = False,
     provider_registry: list[dict[str, Any]] | None = None,
+    active_accounts_by_provider: dict[str, dict[str, dict[str, Any]] | None] | None = None,
 ) -> SnapshotV2:
     """Merge new provider results into existing snapshot with strict anti-degradation."""
     if isinstance(now, datetime):
@@ -189,10 +225,112 @@ def merge_channel_results(
     for cid in ordered_ids:
         prev = prev_map.get(cid)
         res = new_map.get(cid)
+        provider_id = res.provider if res is not None else (prev.provider if prev is not None else None)
+        reg_idx = (
+            active_accounts_by_provider.get(provider_id)
+            if (active_accounts_by_provider is not None and provider_id is not None)
+            else None
+        )
 
         if res is None:
+            if prev is not None and prev.accounts is not None and reg_idx is not None:
+                pruned = _prune_prev_accounts(prev, reg_idx) or []
+                if pruned != prev.accounts:
+                    default = next((a for a in pruned if a.is_default), None)
+                    merged_channels.append(
+                        ChannelQuota(
+                            id=prev.id,
+                            provider=prev.provider,
+                            name=prev.name,
+                            detected=prev.detected,
+                            status=default.status if default else "unknown",
+                            error_code=default.error_code if default else "account_missing",
+                            updated_at=default.updated_at if default else None,
+                            gauges=list(default.gauges) if default else [],
+                            credits=default.credits if default else None,
+                            round=prev.round,
+                            accounts=pruned,
+                            accounts_error=prev.accounts_error,
+                        )
+                    )
+                    continue
             merged_channels.append(prev if prev is not None else ChannelQuota.not_configured(cid))
             continue
+
+        if res.accounts_error == "registry_invalid" and prev and prev.accounts:
+            cleared_accounts = [
+                replace(
+                    a,
+                    identity_verified=False,
+                    claim_digest=None,
+                    status="unknown",
+                    error_code=res.accounts_error,
+                    updated_at=None,
+                    gauges=[],
+                    credits=None,
+                )
+                for a in prev.accounts
+                if not res.target_account or a.account_key == res.target_account
+            ]
+            res.accounts = cleared_accounts
+            res.gauges = []
+            res.updated_at = None
+            res.credits = None
+            res.status = "unknown"
+            res.error_code = res.accounts_error
+
+        if res.target_account and res.accounts:
+            # Only the targeted reading may change, while pruning removed/replaced members.
+            target, = res.accounts
+            generation = prev.round if prev else 0
+            target.round = generation
+            accounts = _prune_prev_accounts(prev, reg_idx) or []
+            for index, old in enumerate(accounts):
+                if old.account_key == target.account_key:
+                    accounts[index] = target
+                    break
+            else:
+                if reg_idx is None or target.account_key in reg_idx:
+                    accounts.append(target)
+            if not res.accounts_error:
+                accounts = [replace(a, is_default=a.account_key == res.default_account) for a in accounts]
+            default = next((a for a in accounts if a.is_default), None)
+            merged_channels.append(ChannelQuota(
+                id=res.id, provider=res.provider, name=res.name, detected=True,
+                status=default.status if default else "unknown",
+                error_code=default.error_code if default else "account_missing",
+                updated_at=default.updated_at if default else None,
+                gauges=default.gauges if default else [], credits=default.credits if default else None,
+                round=generation, accounts=accounts, accounts_error=res.accounts_error,
+            ))
+            continue
+
+        if res.accounts is not None:
+            # Managed samples are authoritative. Never carry another default's windows.
+            if res.preserve_round:
+                generation = prev.round if prev is not None else 0
+                prev_rounds = (
+                    {a.account_key: a.round for a in (prev.accounts or ())}
+                    if prev is not None
+                    else {}
+                )
+                for account in res.accounts:
+                    account.round = prev_rounds.get(account.account_key, generation)
+            else:
+                generation = (prev.round if prev else 0) + 1
+                for account in res.accounts:
+                    account.round = generation
+            keep_list = bool(res.accounts or res.accounts_error or reg_idx is not None)
+            merged_channels.append(ChannelQuota(
+                id=res.id, provider=res.provider, name=res.name, detected=res.detected,
+                status=res.status, error_code=res.error_code, updated_at=res.updated_at,
+                gauges=res.gauges, credits=res.credits, round=generation,
+                accounts=res.accounts if keep_list else None,
+                accounts_error=res.accounts_error,
+            ))
+            continue
+
+        switching_from_multi = prev is not None and prev.accounts is not None
 
         if res.status == "not_configured" and not res.detected:
             merged_channels.append(
@@ -210,11 +348,15 @@ def merge_channel_results(
             )
             continue
 
-        prev_has_valid = prev is not None and (_has_valid_gauges(prev.gauges) or prev.credits is not None)
+        prev_has_valid = (
+            not switching_from_multi
+            and prev is not None
+            and (_has_valid_gauges(prev.gauges) or prev.credits is not None)
+        )
 
         if res.status == "ok" and _has_valid_gauges(res.gauges):
             gauges = list(res.gauges)
-            if prev is not None and prev.gauges:
+            if not switching_from_multi and prev is not None and prev.gauges:
                 covered_periods = {g.period for g in gauges}.union(res.no_carry_periods)
                 for old_g in prev.gauges:
                     if old_g.period not in covered_periods and _is_gauge_unexpired(old_g, now_ts):

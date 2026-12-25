@@ -3,11 +3,12 @@ import SwiftUI
 // SwiftUI can still read a form's bindings while removing it. Each opening
 // owns its draft, even when the next form edits the very same index.
 @Observable private final class AOPoolEditSession {
+    let role: String
     var draft: AOPoolDraft
     var saving = false
     var error: String?
 
-    init(_ draft: AOPoolDraft) { self.draft = draft }
+    init(_ draft: AOPoolDraft, role: String) { self.draft = draft; self.role = role }
 }
 
 struct AOPoolEditorView: View {
@@ -71,7 +72,7 @@ struct AOPoolEditorView: View {
 
     private func edit(_ row: AOPoolRoleEntry?) {
         withAnimation(.easeInOut(duration: 0.15)) {
-            session = AOPoolEditSession(AOPoolDraft(row: row, pools: pools))
+            session = AOPoolEditSession(AOPoolDraft(row: row, pools: pools), role: role)
         }
     }
 
@@ -86,9 +87,11 @@ struct AOPoolEditorView: View {
                 Image(systemName: row.enabled ? "checkmark.circle.fill" : "pause.circle")
                     .foregroundStyle(row.enabled ? Color.accentColor : Color.secondary)
                 VStack(alignment: .leading, spacing: 2) {
+                    let binding = pools.bindingLabel(row)
                     Text(row.model).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                    Text([row.channel, row.effort, row.fast ? "Fast" : nil].compactMap { $0 }
+                    Text([row.channel, binding, row.effort, row.fast ? "Fast" : nil].compactMap { $0 }
                         .joined(separator: " · ")).foregroundStyle(.secondary).lineLimit(1)
+                        .truncationMode(.middle).help(binding ?? row.channel)
                 }
                 Spacer(minLength: 2)
                 Text("×\(row.weight.formatted())").monospacedDigit()
@@ -115,7 +118,12 @@ struct AOPoolEditorView: View {
 
     private func submit(_ current: AOPoolEditSession, delete: Bool) {
         guard session === current, !current.saving else { return }
-        let request = current.draft.request(role: role, delete: delete)
+        guard current.role == role, current.draft.revision == pools.revision else {
+            current.error = "模型池已更改，请取消并重新编辑"
+            return
+        }
+        if !delete, let reason = current.draft.pinError(in: pools) { current.error = reason; return }
+        let request = current.draft.request(role: current.role, delete: delete)
         current.saving = true
         Task { @MainActor in
             let message = await loader.updatePoolEntry(request)
@@ -185,6 +193,7 @@ struct AOPoolEntryForm: View {
                     .help(draft.model)
                 }
             }
+            accountPicker
             if let cap = capability {
                 effortControls(cap)
             } else {
@@ -215,7 +224,7 @@ struct AOPoolEntryForm: View {
                 Button("取消", action: cancel)
                 Button("保存") { save(false) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(capability == nil || querying)
+                    .disabled(capability == nil || querying || draft.pinError(in: pools) != nil)
             }
         }
         .padding(8)
@@ -232,6 +241,36 @@ struct AOPoolEntryForm: View {
             if let cap { custom = (channel, model, cap) }
             draft.adapt(to: cap)
             querying = false
+        }
+    }
+
+    @ViewBuilder private var accountPicker: some View {
+        let rows = pools.channelAccounts?[draft.channel] ?? []
+        let key = draft.account ?? "default"
+        let provider = capability?.quotaProvider
+        let selected = rows.first { key == "default" ? $0.isDefault : $0.id == key }
+        let reason = draft.pinError(in: pools)
+        if rows.count > 1 || key != "default" {
+            HStack(spacing: 6) {
+                Text("账号").fixedSize()
+                Menu {
+                    Button("自动") { draft.selectAccount("default") }
+                    Divider()
+                    ForEach(rows) { row in
+                        let label = row.title(provider: provider, among: rows) + (row.blockedReason.map { " · " + $0 } ?? "")
+                        Button(label) { draft.selectAccount(row.id) }.disabled(row.blockedReason != nil)
+                    }
+                } label: {
+                    let prefix = key == "default" ? "自动" : "固定"
+                    let title = selected.map { prefix + " · " + $0.title(provider: provider, among: rows) }
+                    Text(title ?? (key == "default" ? "自动" : "固定 · 不可用"))
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if let message = reason ?? (rows.allSatisfy({ $0.blockedReason != nil }) ? rows.first?.blockedReason : nil) {
+                Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

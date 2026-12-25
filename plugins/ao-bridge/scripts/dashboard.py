@@ -1,7 +1,8 @@
-"""Dashboard projection and optional pool editing. No account sync or provider subprocesses."""
+"""Dashboard projection and optional pool editing. Execution accounts come from the bundled pool CLI."""
 
 import concurrent.futures
 import http.client
+import account_routing as routing
 import importlib
 import json
 import math
@@ -15,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ao_widget_snapshot import snapshot_inputs
+from ao_widget_snapshot import snapshot_inputs as account_inputs, file_stamps
 
 VALID_PROVIDERS = {
     "codex",
@@ -37,7 +38,7 @@ VALID_QUOTA_STATES = {
     "blocked",
 }
 VALID_ROUTING_EFFECTS = {"normal", "unknown", "blocked"}
-VALID_SKIP_REASONS = {None, "cooldown", "low_quota", "auth_blocked"}
+VALID_SKIP_REASONS = {None, "cooldown", "low_quota", "auth_blocked", "exhausted", "account_missing", "ACCOUNT_REBIND_REQUIRED", "unpaired"}
 VALID_PACING_STATES = {
     "surplus_urgent",
     "surplus",
@@ -59,6 +60,27 @@ VALID_EFFORTS = {
 }
 _MODEL_ALLOWED_RE = re.compile(r"^[A-Za-z0-9._/:-]+$")
 _HEX16_RE = re.compile(r"[0-9a-fA-F]{16}")
+
+
+def _binding(row, whitelist):
+    if "candidate_key" not in row:
+        return {}
+    parts = str(row["candidate_key"]).split("|")
+    if len(parts) != 3 or parts[0] not in VALID_CHANNELS or _project_model(parts[1], whitelist) == "other":
+        return {}
+    try:
+        key = routing.account_key(parts[2])
+        account = routing.account_key(row.get("account"))
+    except ValueError:
+        return {}
+    provider = row.get("provider")
+    if provider not in VALID_PROVIDERS:
+        return {}
+    return dict(candidate_key=row["candidate_key"], account=account, resolved_account=key,
+                binding_mode="strict" if account != "default" else "auto",
+                merged_indices=[v for v in row.get("merged_indices", []) if type(v) is int and v >= 0],
+                account_alias=routing.label(row.get("account_alias")), org_name=routing.label(row.get("org_name")),
+                bucket_key=f"{provider}::{key}")
 
 
 def _project_rotation_role(
@@ -100,6 +122,7 @@ def _project_rotation_role(
         if channel_val not in VALID_CHANNELS:
             channel_val = "other"
         cand_item: dict[str, Any] = {
+            **_binding(c, model_whitelist),
             "model": _project_model(c.get("model"), model_whitelist),
             "provider": prov,
             "channel": channel_val,
@@ -114,6 +137,7 @@ def _project_rotation_role(
             else None,
             "quota_state": qstate,
             "eligible": bool(c.get("eligible", False)),
+            "recommendation_eligible": c.get("recommendation_eligible") is True,
             "routing_effect": reff,
             "skip_reason": sr,
         }
@@ -173,8 +197,6 @@ def _project_rotation_role(
             x["model"],
         )
     )
-    omitted = max(0, len(cands) - 16)
-    cands_16 = cands[:16]
     all_blocked = bool(cands) and all(
         (not c["eligible"]) and c.get("skip_reason") == "auth_blocked" for c in cands
     )
@@ -197,6 +219,7 @@ def _project_rotation_role(
                 prov = "unknown"
             prev_list.append(
                 {
+                    **_binding(ps, model_whitelist),
                     "step": max(1, int(ps.get("step", len(prev_list) + 1))),
                     "model": _project_model(ps.get("model"), model_whitelist),
                     "provider": prov,
@@ -212,8 +235,8 @@ def _project_rotation_role(
         "role": role_name,
         "state": "all_blocked" if all_blocked else "ok",
         "window_minutes": window_minutes,
-        "candidates": cands_16,
-        "omitted_count": omitted,
+        "candidates": cands,
+        "omitted_count": 0,
         "preview": prev_list,
     }
 
@@ -287,12 +310,14 @@ def alignment():
 def pool_path():
     return Path(
         os.environ.get("AI_QUOTA_POOLS", "~/.config/ai-quota-hud/MODEL-POOLS.json")
-    ).expanduser()
+    ).expanduser().resolve()
 
 
 def snapshot():
     path = pool_path()
-    pools = json.loads(path.read_text())["pools"]
+    content = path.read_bytes()
+    revision = routing.pool_revision(content)
+    pools = json.loads(content)["pools"]
     allowed = {
         r["model"] for rows in pools.values() for r in rows if r.get("enabled", True)
     }
@@ -300,6 +325,8 @@ def snapshot():
         wd = ex.submit(pool, "watchdog", "daemon", "status")
         codex = ex.submit(alignment)
         raw = pool("rotation", "--steps", "3", "--dashboard", "--pools", str(path))
+    if raw.get("pools_path", str(path)) != str(path) or raw.get("revision", revision) != revision:
+        return {"error": "POOLS_SOURCE_MISMATCH", "rotation": {"state": "unavailable"}}
     state = wd.result()
     health = "unknown"
     if state:
@@ -317,6 +344,7 @@ def snapshot():
     }
     return {
         "version": 1,
+        "pools_path": str(path), "revision": revision, "pools_revision": revision,
         "rotation_roles": roles,
         "rotation": roles.get(
             "worker", {"state": "unavailable", "preview": [], "candidates": []}
@@ -376,6 +404,25 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def snapshot_inputs(home):
+    state = home / ".ao/state"
+    paths = (
+        Path(os.environ.get("AI_QUOTA_POOLS") or home / ".config/ai-quota-hud/MODEL-POOLS.json").expanduser(),
+        Path(os.environ.get("AO_POOL_COOLDOWN_FILE") or state / "model-pool-cooldown.json").expanduser(),
+        Path(os.environ.get("AO_POOL_QUOTA_OVERRIDES_V2_FILE") or state / "model-pool-quota-overrides.v2.json").expanduser(),
+        Path(os.environ.get("AO_POOL_PACING_CONFIG") or state / "quota-pacing.json").expanduser(),
+        Path(os.environ.get("AO_POOL_WATCHDOG_DIR") or state / "watchdogs").expanduser() / "_global.json",
+        Path(os.environ.get("AO_POOL_ROTATION_FILE") or state / "model-pool-rotation.json").expanduser(),
+    )
+    return account_inputs(home) + file_stamps(paths)
+
+
+# Indices in snapshot_inputs(): 0=daemon snapshot, 2=account-links.json (also modified externally by
+# `ao-pool accounts link/unlink`), 3..8=pools/cooldown/overrides/pacing/watchdog/rotation.
+# Index 1 (ao-accounts.json) is self-written by ao-pool during snapshot builds.
+_EXTERNAL_INPUT_INDICES = (0, 2, 3, 4, 5, 6, 7, 8)
+
+
 class Dashboard(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -386,8 +433,15 @@ class Dashboard(ThreadingHTTPServer):
             inputs = snapshot_inputs(Path.home())
             if periodic and inputs == self._inputs and time.monotonic() < self.next_refresh:
                 return self.payload
-            self._inputs = inputs
-            return self._build_snapshot()
+            payload = self._build_snapshot()
+            after = snapshot_inputs(Path.home())
+            if len(after) == len(inputs) and all(
+                after[i] == inputs[i] for i in _EXTERNAL_INPUT_INDICES if i < len(inputs)
+            ):
+                self._inputs = after
+            else:
+                self._inputs = inputs
+            return payload
 
     def _build_snapshot(self):
         try:

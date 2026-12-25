@@ -2,7 +2,17 @@ import Foundation
 
 /// Prefer the standalone snapshot. The bridge is optional and only owns routing in v2.
 final class DataLoader: ObservableObject {
-    @Published private(set) var widget: WidgetSnapshot?
+    // Clearing a revoked snapshot must not re-enable legacy fallback on the next poll.
+    private var lastSnapshotHadAccounts = false
+    @Published private(set) var widget: WidgetSnapshot? {
+        didSet {
+            if let widget {
+                lastSnapshotHadAccounts = widget.channels.contains {
+                    !$0.accounts.isEmpty || $0.accountIssue != nil || $0.selectedKey != nil
+                }
+            }
+        }
+    }
     @Published private(set) var ao: AOSnapshot?
     @Published private(set) var aoAvailable = false
     @Published private(set) var aoOnline = AOBridgeHealthTracker().isOnline
@@ -24,9 +34,16 @@ final class DataLoader: ObservableObject {
     static let daemonPath = NSHomeDirectory() + "/.local/bin/ai-quota-daemon"
     static let bridgePath = NSHomeDirectory() + "/.local/bin/ao-quota-bridge"
     private let snapshotQueue = DispatchQueue(label: "quota.snapshot", qos: .userInitiated)
+    @Published private(set) var updatingAccount: String?
+    @Published private var accountErrors: [String: [String: String]] = [:]
+    func accountError(channel: String, key: String) -> String? {
+        accountErrors[channel]?[key]
+    }
+    private let accountTool: String
+    private let accountViews: AccountViewStore
     private let quotaURL: URL
     private let snapshotURL: URL?
-    private let manualSnapshotURL: URL
+    private let manualSnapshotURL: URL?
     private let aoURL: URL
     private let session: URLSession
     private var timer: Timer?
@@ -39,18 +56,23 @@ final class DataLoader: ObservableObject {
     private var needsPacingRefresh = false
 
     init(
-        quotaURL: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/ai-quota-hud/quota-snapshot.json"),
+        quotaURL: URL = AccountViewStore.snapshotURL,
         snapshotURL: URL? = nil,
-        manualSnapshotURL: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".ao/state/quota-bridge/manual-widget-snapshot.json"),
+        manualSnapshotURL: URL? = nil,
         aoURL: URL = URL(string: "http://127.0.0.1:17786/v1/snapshot")!,
         pacingConfigURL: URL = PacingConfigStore.defaultURL,
-        injectedSession: URLSession? = nil
+        injectedSession: URLSession? = nil,
+        accountTool: String = DataLoader.daemonPath
     ) {
         self.quotaURL = quotaURL
+        self.accountTool = accountTool
+        accountViews = AccountViewStore(root: quotaURL.deletingLastPathComponent())
         self.snapshotURL = snapshotURL
-        self.manualSnapshotURL = manualSnapshotURL
+        let legacyBridge = !FileManager.default.isExecutableFile(atPath: Self.daemonPath) &&
+            FileManager.default.isExecutableFile(atPath: Self.bridgePath)
+        self.manualSnapshotURL = manualSnapshotURL ?? (legacyBridge
+            ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ao/state/quota-bridge/manual-widget-snapshot.json")
+            : nil)
         self.aoURL = aoURL
         self.pacingConfigURL = pacingConfigURL
         let config = URLSessionConfiguration.ephemeral
@@ -60,7 +82,7 @@ final class DataLoader: ObservableObject {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = injectedSession ?? URLSession(configuration: config)
         config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 12
+        config.timeoutIntervalForResource = 25
         self.poolSession = injectedSession ?? URLSession(configuration: config)
     }
 
@@ -124,7 +146,8 @@ final class DataLoader: ObservableObject {
     private func refreshBridgeSnapshot() async {
         var request = URLRequest(url: aoURL.appendingPathComponent("refresh"))
         request.httpMethod = "POST"
-        _ = try? await session.data(for: request)
+        request.timeoutInterval = 20
+        _ = try? await poolSession.data(for: request)
     }
 
     func setAutoRefresh(_ enabled: Bool) {
@@ -145,6 +168,18 @@ final class DataLoader: ObservableObject {
 
     // MARK: - Local snapshots
 
+    private func hasAccountRegistryOrQuarantine() -> Bool {
+        let root = quotaURL.deletingLastPathComponent()
+        let files = FileManager.default
+        let names = (try? files.contentsOfDirectory(atPath: root.path)) ?? []
+        if names.contains(where: { $0.hasPrefix("quota-snapshot.corrupt-") && $0.hasSuffix(".json") }) {
+            return true
+        }
+        let accounts = root.appendingPathComponent("accounts")
+        let providers = (try? files.contentsOfDirectory(at: accounts, includingPropertiesForKeys: nil)) ?? []
+        return providers.contains { files.fileExists(atPath: $0.appendingPathComponent("local-registry.json").path) }
+    }
+
     private func loadWidgetSnapshot() {
         let url = snapshotURL
         let manualURL = manualSnapshotURL
@@ -158,7 +193,7 @@ final class DataLoader: ObservableObject {
             }
             if let root = readRoot(self.quotaURL), root["schema_version"] as? Int == 2,
                root["channels"] is [Any] {
-                let parsed = QuotaSnapshotV2Parser.parse(root)
+                let parsed = self.accountViews.project(QuotaSnapshotV2Parser.parse(root))
                 DispatchQueue.main.async {
                     if self.widget?.autoRefreshEnabled == nil { self.startFileWatch() }
                     self.widget = parsed
@@ -167,17 +202,22 @@ final class DataLoader: ObservableObject {
                 }
                 return
             }
-            let native = url.flatMap(readRoot)
-            let manual = readRoot(manualURL)
-            let roots = WidgetSnapshotParser.orderedRoots(native, manual)
-            guard let root = roots.first else {
-                return // keep previous data on transient read failure
+            let hasMarkers = self.hasAccountRegistryOrQuarantine()
+            let revoked = DispatchQueue.main.sync {
+                guard hasMarkers || self.lastSnapshotHadAccounts else { return false }
+                if self.widget != nil { self.widget = nil }
+                return true
             }
+            if revoked { return }
+            let native = url.flatMap(readRoot)
+            let manual = manualURL.flatMap(readRoot)
+            let roots = WidgetSnapshotParser.orderedRoots(native, manual)
+            guard let root = roots.first else { return }
             let parsed = WidgetSnapshotParser.parse(root)
             let other = parsed.channels.contains(where: \.needsAntigravityBackup)
                 ? roots.dropFirst().first.map { WidgetSnapshotParser.parse($0) } : nil
             DispatchQueue.main.async {
-                self.widget = parsed.preservingAntigravity(from: other, previous: self.widget)
+                self.widget = self.accountViews.project(parsed.preservingAntigravity(from: other, previous: self.widget))
                 self.lastUpdated = Date()
             }
         }
@@ -191,7 +231,7 @@ final class DataLoader: ObservableObject {
             manualFileSource = nil
         } else {
             fileSource = snapshotURL.flatMap(watchFile)
-            manualFileSource = watchFile(manualSnapshotURL)
+            manualFileSource = manualSnapshotURL.flatMap(watchFile)
         }
     }
 
@@ -214,6 +254,93 @@ final class DataLoader: ObservableObject {
         return source
     }
 
+    private var activeProviderRegistry: [DaemonProviderMeta] {
+        let live = widget?.providerRegistry ?? []
+        return live.isEmpty ? DaemonProviderMeta.builtInDefaults : live
+    }
+
+    static func manualRefreshTimeout(
+        settings: DaemonSettings,
+        registry: [DaemonProviderMeta]
+    ) -> TimeInterval {
+        let active = registry.isEmpty ? DaemonProviderMeta.builtInDefaults : registry
+        let maxChannelBudget = active.map { provider in
+            let timeout = settings.timeouts[provider.id] ?? provider.defaultTimeout
+            let retries = settings.retries[provider.id] ?? provider.defaultRetries
+            return timeout * Double(retries + 1)
+        }.max() ?? 0
+        return min(max(maxChannelBudget + 30.0, 90.0), 360.0)
+    }
+
+    static func manualRefreshTimeout(
+        store: DaemonConfigStore = DaemonConfigStore(),
+        registry: [DaemonProviderMeta]
+    ) -> TimeInterval {
+        let settings = (try? store.load(registry: registry)) ?? .defaults(for: registry)
+        return manualRefreshTimeout(settings: settings, registry: registry)
+    }
+
+    // The full v2 snapshot may exceed the toolbox command card's 256 KiB text limit.
+    private func accountJSON(_ arguments: [String]) async throws -> Data {
+        let job = Process()
+        job.executableURL = URL(fileURLWithPath: accountTool)
+        job.arguments = arguments + ["--json"]
+        let pipe = Pipe()
+        job.standardInput = FileHandle.nullDevice
+        job.standardOutput = pipe
+        job.standardError = FileHandle.nullDevice
+        try job.run()
+        let timeoutSeconds = arguments.first == "refresh-now"
+            ? Self.manualRefreshTimeout(registry: activeProviderRegistry)
+            : 60
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(timeoutSeconds))
+            if job.isRunning { job.terminate() }
+        }
+        defer { timeout.cancel() }
+        let data = try pipe.fileHandleForReading.readToEnd()
+        job.waitUntilExit()
+        guard job.terminationStatus == 0, let data else { throw CocoaError(.fileReadUnknown) }
+        return data
+    }
+
+    func accounts(provider: String, alias: (key: String, name: String)? = nil) async throws -> AccountDirectory {
+        var args = ["accounts", alias == nil ? "list" : "alias", "--provider", provider]
+        if let alias { args += ["--account", alias.key, "--alias", alias.name] }
+        let result = try JSONDecoder().decode(AccountDirectory.self, from: await accountJSON(args))
+        guard result.providerID == provider else { throw CocoaError(.fileReadCorruptFile) }
+        return result
+    }
+
+    @MainActor func selectAccount(_ key: String, channel: String) {
+        guard widget?.channels.first(where: { $0.id == channel })?.accounts.contains(where: { $0.id == key && !$0.removed }) == true else { return }
+        do {
+            try accountViews.select(key, channel: channel)
+            accountErrors[channel, default: [:]][key] = nil
+            loadWidgetSnapshot()
+        } catch { accountErrors[channel, default: [:]][key] = "保存账号选择失败" }
+    }
+
+    @MainActor func refreshAccount(_ key: String, channel: String) async {
+        guard !manualRefreshing, updatingAccount == nil else { return }
+        updatingAccount = channel
+        defer { updatingAccount = nil }
+        do {
+            let data = try await accountJSON(["refresh-now", "--provider", channel, "--account", key])
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  root["schema_version"] as? Int == 2 else { throw CocoaError(.fileReadCorruptFile) }
+            let snapshot = QuotaSnapshotV2Parser.parse(root)
+            guard snapshot.channels.first(where: { $0.id == channel })?.accounts.contains(where: { $0.id == key && !$0.removed }) == true
+            else { throw CocoaError(.fileReadCorruptFile) }
+            widget = accountViews.project(snapshot)
+            accountErrors[channel, default: [:]][key] = nil
+            lastUpdated = Date()
+        } catch {
+            accountErrors[channel, default: [:]][key] = "指定账号更新失败，请重试"
+            loadWidgetSnapshot()
+        }
+    }
+
     // MARK: - Streaming manual refresh
 
     func refreshNow() {
@@ -222,8 +349,8 @@ final class DataLoader: ObservableObject {
         guard !manualRefreshing else { return }
         manualRefreshing = true
         refreshDone = 0
-        let live = widget?.providerRegistry ?? []
-        let registry = live.isEmpty ? DaemonProviderMeta.builtInDefaults : live
+        let registry = activeProviderRegistry
+        let timeoutSeconds = Self.manualRefreshTimeout(registry: registry)
         refreshTotal = registry.count
         pendingChannels = Set(registry.flatMap(\.channelIDs))
         let daemon = FileManager.default.isExecutableFile(atPath: Self.daemonPath)
@@ -247,7 +374,7 @@ final class DataLoader: ObservableObject {
             do {
                 try proc.run()
                 let timeout = Task { @MainActor in
-                    try await Task.sleep(for: .seconds(60))
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
                     if proc.isRunning { proc.terminate() }
                 }
                 defer { timeout.cancel(); try? pipe.fileHandleForReading.close() }
@@ -313,6 +440,36 @@ final class DataLoader: ObservableObject {
     }
 
     @MainActor func updatePoolEntry(_ change: AOPoolChange) async -> String? {
+        guard let pools, change.revision == pools.revision else { return "模型池已更改，请刷新后重试" }
+        let mismatch = "模型池与路由预览的配置来源不一致，未保存"
+        guard pools.poolsPath == change.pools_path else { return mismatch }
+        if let reason = pools.pinError(channel: change.channel ?? "", account: change.account) { return reason }
+        if change.action == "update", change.account == nil,
+           let row = pools.roles[change.role]?.first(where: { $0.index == change.index }),
+           let key = row.account, key != "default",
+           let reason = pools.pinError(channel: row.channel, account: key) {
+            guard row.enabled, change.enabled == false, change.channel == nil, change.model == nil,
+                  change.weight == nil, change.effort == nil, change.fast == nil else { return reason }
+        }
+        // A source mismatch response deliberately omits the path. Never reuse a previous probe.
+        do {
+            let (data, response) = try await session.data(from: aoURL)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  root["error"] as? String == nil else { return mismatch }
+            if pools.requiresSource || root["pools_path"] != nil || root["pools_revision"] != nil {
+                guard let path = pools.poolsPath, !path.isEmpty, path == root["pools_path"] as? String,
+                      let revision = pools.revision, !revision.isEmpty else { return mismatch }
+                for field in ["pools_revision", "revision"] where root[field] != nil {
+                    guard root[field] as? String == revision else { return "模型池已更改，请刷新后重试" }
+                }
+            }
+            guard let current = self.pools, current.revision == change.revision,
+                  current.poolsPath == change.pools_path else { return "模型池已更改，请刷新后重试" }
+            if let reason = current.pinError(channel: change.channel ?? "", account: change.account) { return reason }
+        } catch {
+            return "无法核对模型池来源，未保存"
+        }
         do {
             var request = URLRequest(url: poolsURL.appendingPathComponent("update"))
             request.httpMethod = "POST"
@@ -320,13 +477,17 @@ final class DataLoader: ObservableObject {
             request.httpBody = try JSONEncoder().encode(change)
             let (data, response) = try await poolSession.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode
-            if status == 404 { pools = nil; return nil }
+            if status == 404 { self.pools = nil; return "当前桥接不支持编辑，未保存" }
             let result = try JSONDecoder().decode(PoolResponse.self, from: data)
             guard status == 200, result.ok, let updated = result.pools else {
                 return result.error ?? "模型池更新失败"
             }
+            guard updated.ok, updated.poolsPath == change.pools_path,
+                  !pools.requiresSource || updated.revision?.isEmpty == false else {
+                return "未确认保存结果，请刷新后检查"
+            }
             poolGeneration += 1
-            pools = updated
+            self.pools = updated
             loadAOSnapshot()
             return nil
         } catch {
@@ -336,8 +497,6 @@ final class DataLoader: ObservableObject {
 
     func loadAOSnapshot() {
         // Callers run on the main thread. Coalesce updates that arrive during a probe.
-        let settings = PacingConfigStore.read(from: pacingConfigURL)
-        if pacingSettings != settings { pacingSettings = settings }
         guard !loadingAOSnapshot else {
             needsAOSnapshotReload = true
             return
@@ -365,6 +524,8 @@ final class DataLoader: ObservableObject {
                     throw URLError(.badServerResponse)
                 }
                 self.aoAvailable = true
+                let settings = PacingConfigStore.read(from: self.pacingConfigURL)
+                if self.pacingSettings != settings { self.pacingSettings = settings }
                 let (data, response) = try await self.session.data(from: self.aoURL)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     throw URLError(.badServerResponse)
