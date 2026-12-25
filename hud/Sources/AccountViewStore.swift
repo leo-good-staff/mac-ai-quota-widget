@@ -84,6 +84,19 @@ struct AccountViewStore {
     }
 }
 
+enum AccountDirectoryRefresh {
+    /// Write responses drop identity fields by contract, so a fresh read-only listing wins.
+    static func merged(_ providers: [AccountDirectory], fresh: AccountDirectory?,
+                       providerID: String) -> [AccountDirectory] {
+        guard let fresh, let index = providers.firstIndex(where: { $0.providerID == providerID }) else {
+            return providers
+        }
+        var updated = providers
+        updated[index] = fresh
+        return updated
+    }
+}
+
 struct AccountDirectory: Decodable {
     struct Member: Decodable, Identifiable {
         let account_key: String
@@ -93,9 +106,40 @@ struct AccountDirectory: Decodable {
         let org_name: String?
         let is_default: Bool?
         let state: String?
+        let email: String?
+        let plan: String?
+        let sourceLabel: String?
+        let readonly: Bool
         var removed: Bool { state == "account_missing" }
         var id: String { account_key }
         var name: AccountName { AccountName(id, alias: alias, organization: org_name) }
+        /// Read-only rows are the machine's own default account and must never reach a write action.
+        var showsWriteActions: Bool { !readonly }
+        /// Every visible field, so a silent poll notices identity and source changes too.
+        var signature: String {
+            [id, alias ?? "", String(is_default ?? false), state ?? "", email ?? "", plan ?? "",
+             org_name ?? "", sourceLabel ?? "", String(readonly)].joined(separator: "\u{1}")
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case account_key, alias, source_kind, claim_digest, org_name, is_default, state
+            case email, plan, source_label, readonly
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            account_key = try values.decode(String.self, forKey: .account_key)
+            alias = try values.decodeIfPresent(String.self, forKey: .alias)
+            source_kind = try values.decodeIfPresent(String.self, forKey: .source_kind)
+            claim_digest = try values.decodeIfPresent(String.self, forKey: .claim_digest)
+            org_name = try values.decodeIfPresent(String.self, forKey: .org_name)
+            is_default = try values.decodeIfPresent(Bool.self, forKey: .is_default)
+            state = try values.decodeIfPresent(String.self, forKey: .state)
+            email = AccountText.email(try values.decodeIfPresent(String.self, forKey: .email))
+            plan = AccountText.safe(try values.decodeIfPresent(String.self, forKey: .plan))
+            sourceLabel = AccountText.source(try values.decodeIfPresent(String.self, forKey: .source_label))
+            readonly = try values.decodeIfPresent(Bool.self, forKey: .readonly) ?? false
+        }
     }
 
     let providerID: String

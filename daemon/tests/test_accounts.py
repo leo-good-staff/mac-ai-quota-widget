@@ -1000,8 +1000,12 @@ def test_agy_isolated_multi_account_refresh_and_token_precheck(agy_env, capsys):
     assert stat.S_IMODE(registry_path.stat().st_mode) == 0o600
     assert '"locator": {' in registry_text and '"kind": "gemini_dir"' in registry_text
     assert all(secret not in registry_text for secret in secrets)
-    listed = _cli(capsys, "accounts", "list", "--provider", "antigravity", secrets=secrets)
+    listed = _cli(capsys, "accounts", "list", "--provider", "antigravity",
+                  secrets=("subject-alpha", "subject-beta", "secret-subject"))
     assert all("locator" not in account for account in listed["accounts"])
+    assert {a["account_key"]: (a["email"], a["readonly"]) for a in listed["accounts"]} == {
+        key_a: (agy_env["email_a"], False), key_b: (agy_env["email_b"], False),
+    }
 
     before = len(invocations)
     agy_env["token_a"].unlink()
@@ -1317,7 +1321,8 @@ def test_add_duplicate_identity_and_timeout_and_claim_digest_validation(codex_en
     assert dup["accounts_error"] == "identity_conflict"
     assert _cli(capsys, "accounts", "add", "--provider", "codex", code=2)["accounts_error"] == "invalid_codex_home"
     assert _cli(capsys, "accounts", "add", "--provider", "codex", "--codex-home", str(dir_c), "--alias", "bad" + "@mail.test", code=2)["accounts_error"] == "invalid_alias"
-    assert _cli(capsys, "accounts", "list", "--provider", "kimi")["accounts_error"] == "unsupported"
+    kimi_list = _cli(capsys, "accounts", "list", "--provider", "kimi")
+    assert kimi_list["accounts_error"] is None and kimi_list["accounts"] == []
     assert _cli(capsys, "accounts", "add", "--provider", "kimi", code=2)["accounts_error"] == "unsupported"
 
     # claim_digest must reject >=16 consecutive hex digits

@@ -83,6 +83,7 @@ struct AccountTests {
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         candidateAccountLabelRegressions()
+        let identityFailures = existingAccountRows()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let views = dir.appendingPathComponent("view-selection/local")
         try FileManager.default.createDirectory(at: views, withIntermediateDirectories: true)
@@ -235,7 +236,7 @@ struct AccountTests {
         loader.refresh()
         for _ in 0..<100 where loader.widget != nil { try await Task.sleep(for: .milliseconds(20)) }
         if loader.widget != nil { print("FAIL independent-accounts revoked snapshot retained") }
-        if independentFailures + revokedFailures > 0 || loader.widget != nil { exit(1) }
+        if independentFailures + revokedFailures + identityFailures > 0 || loader.widget != nil { exit(1) }
         print("independent-accounts passed")
         print("Account directory, targeted refresh, isolated model buckets and pin controls passed")
     }
@@ -286,6 +287,124 @@ struct AccountTests {
         return failures
     }
 
+    static func existingAccountRows() -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures += 1; print("FAIL", name) }
+        }
+        let mailbox = "dev" + "@example.test"
+        let desk = "desk-support" + "@example.test"
+        let taskForce = "user" + "@task-force.example.test"
+        check(AccountText.email(mailbox) == mailbox, "plain mailbox survives")
+        check(AccountText.email(desk) == desk, "hyphenated local part survives")
+        check(AccountText.email(taskForce) == taskForce, "hyphenated domain label survives")
+        check(AccountText.email("first.last+tag" + "@sub.example.test") != nil, "dotted mailbox survives")
+        check(AccountText.email("user" + "@research.institute.test") != nil, "multi-level domain survives")
+        check(AccountText.email("user" + "@research.example.test") != nil, "short multi-level domain survives")
+        check(AccountText.email("person+0123456789abcdef" + "@example.test") == nil, "long hex run rejected")
+        for (bad, why) in [
+            ("bad space" + "@example.test", "whitespace rejected"),
+            ("line\nbreak" + "@example.test", "newline rejected"),
+            ("a" + "@localhost", "single label domain rejected"),
+            ("two" + "@a" + "@example.test", "double separator rejected"),
+            ("user" + "@-bad.example.test", "leading hyphen label rejected"),
+            ("user" + "@bad-.example.test", "trailing hyphen label rejected"),
+            (".lead" + "@example.test", "leading dot rejected"),
+            ("trail." + "@example.test", "trailing dot rejected"),
+            ("double..dot" + "@example.test", "consecutive dots rejected"),
+            ("colon:part" + "@example.test", "illegal local character rejected"),
+            ("sk-" + "abcdefghijklmnopqrstuvwx", "token prefix rejected"),
+            ("Bearer " + "abcdefghijklmnopqrst", "authorization header rejected"),
+            ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh" + "@example.test",
+             "jwt shaped local part rejected"),
+            ("0123456789abcdef01" + "@example.test", "long hex run rejected"),
+            (String(repeating: "x", count: 65) + "@example.test", "over-long local part rejected"),
+        ] {
+            check(AccountText.email(bad) == nil, why)
+        }
+        check(AccountText.email(nil) == nil && AccountText.email("") == nil, "empty rejected")
+        check(AccountText.source("~/.codex") == "~/.codex", "home directory source")
+        check(AccountText.source("隔离槽位 (slot-0123456789ab)") != nil, "managed slot source")
+        check(AccountText.source("本机 WorkBuddy 会话") != nil, "session source")
+        check(AccountText.source("sk-" + "abcdefghijklmnopqrst") == nil, "token-like source rejected")
+        check(AccountText.source("SK-" + "ABCDEFGHIJKLMNOP") == nil, "upper-case token source rejected")
+
+        let synthetic = #"""
+        {"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","accounts_error":null,
+         "accounts":[{"account_key":"default","alias":"","source_kind":"codex_default","is_default":true,
+                      "state":"active","identity_verified":false,"readonly":true,"email":"dev@example.test",
+                      "plan":"Pro","org_name":"Studio","source_label":"~/.codex"}]}
+        """#
+        let writeResponse = #"""
+        {"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","accounts_error":null,
+         "accounts":[{"account_key":"acc_a","alias":"研发","org_name":"东区","is_default":true,"state":"active"}]}
+        """#
+        let listed = #"""
+        {"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","accounts_error":null,
+         "accounts":[{"account_key":"acc_a","alias":"研发","org_name":"东区","is_default":true,"state":"active",
+                      "email":"dev@example.test","plan":"Pro","source_label":"~/.codex","readonly":false}]}
+        """#
+        guard let defaultDirectory = try? JSONDecoder().decode(AccountDirectory.self, from: Data(synthetic.utf8)),
+              let defaultMember = defaultDirectory.members.first,
+              let written = try? JSONDecoder().decode(AccountDirectory.self, from: Data(writeResponse.utf8)),
+              let fresh = try? JSONDecoder().decode(AccountDirectory.self, from: Data(listed.utf8)),
+              let writtenMember = written.members.first,
+              let freshMember = fresh.members.first else {
+            print("FAIL directory decode")
+            return failures + 1
+        }
+        check(defaultDirectory.members.count == 1 && defaultMember.id == "default" && defaultMember.readonly,
+              "synthetic default is read-only")
+        check(!defaultMember.showsWriteActions && writtenMember.showsWriteActions && !freshMember.readonly,
+              "only registered members expose write actions")
+        check(defaultMember.email == mailbox && defaultMember.plan == "Pro" && defaultMember.sourceLabel == "~/.codex",
+              "synthetic default carries identity")
+        check(defaultMember.is_default == true && defaultMember.state == "active" && defaultMember.name.alias == nil,
+              "synthetic defaults")
+        check(writtenMember.email == nil && writtenMember.plan == nil && writtenMember.sourceLabel == nil,
+              "write response stays free of identity fields")
+        check(freshMember.email == mailbox && freshMember.plan == "Pro" && freshMember.sourceLabel == "~/.codex",
+              "read-only listing restores identity fields")
+        check(writtenMember.signature != freshMember.signature, "poll signature notices identity changes")
+        let merged = AccountDirectoryRefresh.merged([written], fresh: fresh, providerID: "codex")
+        check(merged.count == 1 && merged[0].members.first?.email == mailbox,
+              "fresh listing replaces the write response")
+        check(AccountDirectoryRefresh.merged([written], fresh: nil, providerID: "codex")[0].members.first?.email == nil,
+              "a failed re-read keeps the previous directory")
+        check(AccountDirectoryRefresh.merged([written], fresh: fresh, providerID: "kimi")[0].members.first?.email == nil,
+              "a listing for another provider never replaces this one")
+
+        let registered = #"""
+        {"provider_id":"codex","accounts":[{"account_key":"acc_a","alias":"研发","org_name":"东区"}]}
+        """#
+        if let rows = try? JSONDecoder().decode(AccountDirectory.self, from: Data(registered.utf8)).members.first {
+            check(!rows.readonly && rows.email == nil && rows.plan == nil && rows.sourceLabel == nil,
+                  "registered member defaults")
+        } else {
+            print("FAIL registered member decode"); failures += 1
+        }
+        let hostile = #"""
+        {"provider_id":"codex","accounts":[{"account_key":"acc_b","email":"bad space@example.test",
+                                            "plan":"sk-abcdefghijklmnopqrst","source_label":"~/.codex"}]}
+        """#
+        if let row = try? JSONDecoder().decode(AccountDirectory.self, from: Data(hostile.utf8)).members.first {
+            check(row.email == nil && row.plan == nil && row.sourceLabel == "~/.codex", "hostile fields filtered")
+        } else {
+            print("FAIL hostile member decode"); failures += 1
+        }
+
+        let single = QuotaSnapshotV2Parser.parse(["channels":[["id":"codex","detected":true,
+            "gauges":[["period":"周","remaining_pct":83],["period":"5h","remaining_pct":33]]]]]).channels[0]
+        check(single.periodSummary == "周 83% · 5h 33%", "live per-period summary")
+        check(single.showsLiveFallback(for: "default", removed: false), "default row reads the channel itself")
+        check(!single.showsLiveFallback(for: "acc_a", removed: false), "registered row keeps its own reading")
+        check(!single.showsLiveFallback(for: "default", removed: true), "removed row never falls back")
+        let unmeasured = QuotaSnapshotV2Parser.parse(["channels":[["id":"kimi","detected":true,
+            "gauges":[["period":"月"]]]]]).channels[0]
+        check(unmeasured.periodSummary == "未知", "unmeasured channel stays unknown")
+        return failures
+    }
+
     static func independentAccounts(root: URL) throws -> Int {
         var failures = 0
         func check(_ ok: Bool, _ name: String) {
@@ -329,7 +448,7 @@ struct AccountTests {
         ]])
         let failed = store.project(blocked).channels[0]
         check(failed.alert?.badge == "隔离未证" && failed.minRemaining == nil, "unverified isolation clears stale quota")
-        check(current.allSatisfy { $0.accountModeLabel == "当前单号（匿名/未证多号）" }, "anonymous label")
+        check(current.allSatisfy { $0.accountModeLabel == "本机默认单号" }, "anonymous label")
         check(upgraded.accountModeLabel != "逐号已证" && upgraded.accounts[0].claimDigest == nil, "legacy lacks proof")
         let digest = "v1:01234567-89abcdef-01234567-89abcdef"
         let info: [String: Any] = ["provider_id":"codex","id":"codex","quota_scope":"multi_isolated",

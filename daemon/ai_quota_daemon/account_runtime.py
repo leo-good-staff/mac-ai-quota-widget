@@ -25,6 +25,13 @@ from .account_registry import (
     valid_claim_digest,
     valid_key,
 )
+from .account_identity import (
+    DirectoryView,
+    directory_metadata,
+    directory_source_label,
+    directory_view,
+    single_account_source_label,
+)
 from .base import ChannelResult
 from .config import load_daemon_config
 from .credentials import atomic_write_json
@@ -348,6 +355,82 @@ def _commit_member_change(plugin, home: Path, path: Path, key: str | None, resul
         return result
 
 
+def _member_claim_matches(member: dict[str, Any], candidates: set[str]) -> bool:
+    """A verified member only keeps its identity while local credentials reproduce its claim."""
+    claim = member.get("claim_digest")
+    if not valid_claim_digest(claim):
+        return True
+    return bool(candidates) and claim in candidates
+
+
+def _decorate_listed_member(member: dict[str, Any], provider_id: str, home: Path) -> dict[str, Any]:
+    """Attach in-memory identity fields to a registered member for `accounts list` only."""
+    row = public_member(member)
+    registered_org = row.get("org_name")
+    row["readonly"] = False
+    row["email"] = None
+    row["plan"] = None
+    row["org_name"] = None
+    row["source_label"] = None
+    locator = member.get("locator")
+    if not isinstance(locator, dict):
+        return row
+    directory = resolve_locator_path(locator, home)
+    if directory is None:
+        return row
+    is_default = locator.get("kind") in ("codex_default", "gemini_default")
+    org_id = member.get("org_id")
+    try:
+        view = directory_view(provider_id, directory, (org_id,) if isinstance(org_id, str) else ())
+    except (OSError, ValueError, TypeError):
+        view = DirectoryView({}, set(), ())
+    try:
+        row["source_label"] = directory_source_label(
+            directory, home, provider_id, is_default=is_default, raw_values=view.raw_values,
+        )
+    except (OSError, ValueError, TypeError):
+        pass
+    if member.get("state") != "account_missing" and _member_claim_matches(member, view.candidates):
+        row["email"] = view.meta.get("email")
+        row["plan"] = view.meta.get("plan")
+        row["org_name"] = view.meta.get("org_name") or registered_org
+    return row
+
+
+def _local_default_account(plugin, home: Path) -> list[dict[str, Any]]:
+    """Read-only synthetic row describing the account this machine is already signed in with."""
+    provider_id = plugin.provider_id
+    try:
+        detected = bool(plugin.detect(home))
+    except (OSError, ValueError, TypeError):
+        detected = False
+    if not detected:
+        return []
+    if provider_id in ("codex", "antigravity"):
+        source_kind = "codex_default" if provider_id == "codex" else "gemini_default"
+        directory = resolve_locator_path({"kind": source_kind}, home)
+        meta = (
+            directory_metadata(provider_id, directory, home, is_default=True)
+            if directory is not None else {}
+        )
+    else:
+        source_kind = "local_default"
+        meta = {"source_label": single_account_source_label(provider_id, home)}
+    return [{
+        "account_key": "default",
+        "alias": "",
+        "source_kind": source_kind,
+        "is_default": True,
+        "readonly": True,
+        "state": "active",
+        "identity_verified": False,
+        "email": meta.get("email"),
+        "plan": meta.get("plan"),
+        "org_name": meta.get("org_name"),
+        "source_label": meta.get("source_label"),
+    }]
+
+
 def account_command(
     plugin, home: Path, action: str, key: str | None = None, alias: str | None = None,
     *, codex_home: str | None = None, gemini_dir: str | None = None,
@@ -364,14 +447,22 @@ def account_command(
         "accounts": [], "accounts_error": None,
     }
     if adapter is None:
-        result["accounts_error"] = "unsupported"
+        if action != "list":
+            result["accounts_error"] = "unsupported"
+            return result
+        result["accounts"] = _local_default_account(plugin, home)
         return result
     path = local_registry_path(home, plugin.provider_id)
 
     if action == "list":
         members, err = read_local_members(home, plugin.provider_id)
         result["accounts_error"] = err
-        result["accounts"] = [] if err else [public_member(m) for m in (members or [])]
+        if err:
+            return result
+        result["accounts"] = (
+            [_decorate_listed_member(m, plugin.provider_id, home) for m in members]
+            if members else _local_default_account(plugin, home)
+        )
         return result
 
     if action == "alias":
@@ -499,9 +590,17 @@ class AccountBatch:
         return self.revocation_error is not None
 
     def enabled(self, plugin) -> bool:
-        return getattr(plugin, "account_adapter", None) is not None and (
-            local_registry_path(self.home, plugin.provider_id).exists() or plugin.provider_id in self.bound
-        )
+        if getattr(plugin, "account_adapter", None) is None:
+            return False
+        members, err = read_local_members(self.home, plugin.provider_id)
+        if err:
+            # A corrupt registry must keep failing loudly instead of silently falling back.
+            return True
+        if members is not None:
+            # A valid but empty registry means the last account was removed: read the
+            # machine's own default account exactly like `accounts list` already does.
+            return bool(members)
+        return plugin.provider_id in self.bound
 
     def capabilities_for(self, plugin) -> dict[str, Any]:
         caps = dict(plugin.account_capabilities(self.home))

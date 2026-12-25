@@ -112,7 +112,7 @@ struct AccountManagerView: View {
         .onChange(of: widgetAccountSignature) { _, _ in
             Task { await pollAccountsSilently() }
         }
-        .task(id: waitingTerminalProvider) {
+        .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled else { return }
@@ -281,8 +281,9 @@ struct AccountManagerView: View {
     private func section(_ provider: AccountDirectory) -> some View {
         let meta = registry.first { $0.id == provider.providerID }
         let channels = loader.widget?.channels.filter { meta?.channelIDs.contains($0.id) == true } ?? []
+        let registered = provider.members.filter { !$0.readonly }
         let isolationFailed = provider.error == "isolation_unverified" ||
-            (!provider.members.isEmpty && provider.quota.isolation_verified == false)
+            (!registered.isEmpty && provider.quota.isolation_verified == false)
         let mode = isolationFailed ? "逐号查看" : (channels.first?.accountModeLabel ?? provider.capability.label)
         let supportsAddRemove = canAddRemove(provider)
         return VStack(alignment: .leading, spacing: 6) {
@@ -339,63 +340,104 @@ struct AccountManagerView: View {
         }
     }
 
+    private func memberTitle(_ member: AccountDirectory.Member, peers: [AccountName]) -> String {
+        if let alias = member.name.alias, !alias.isEmpty { return alias }
+        if let email = member.email { return email }
+        if member.readonly && member.id == "default" { return "本机当前账号" }
+        return member.name.label(among: peers)
+    }
+
+    private func memberSubtitle(_ member: AccountDirectory.Member) -> String? {
+        guard let source = member.sourceLabel else { return nil }
+        if let alias = member.name.alias, !alias.isEmpty, let email = member.email {
+            return email + " · " + source
+        }
+        return "来源：" + source
+    }
+
+    private func planBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(.primary.opacity(0.09), in: Capsule())
+    }
+
     private func memberRow(_ member: AccountDirectory.Member, provider: AccountDirectory,
                            channels: [ChannelQuota]) -> some View {
         let id = provider.providerID + "/" + member.id
-        let name = member.name.label(among: provider.members.map(\.name))
+        let peers = provider.members.map(\.name)
+        let title = memberTitle(member, peers: peers)
         let supportsAddRemove = canAddRemove(provider)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 5) {
                 if editing == id {
                     TextField("别名", text: $alias)
                     Button("取消") { editing = nil }
                     Button("保存") { Task { await save(provider.providerID, key: member.id) } }
                         .disabled(!alias.isEmpty && AccountText.safe(alias) == nil)
                 } else if confirmingRemove == id {
-                    Text(name).fontWeight(.medium).truncationMode(.middle).help(name)
+                    Text(title).fontWeight(.medium).truncationMode(.middle).help(title)
                     Spacer(minLength: 2)
                     Button("确认移除", role: .destructive) {
                         Task { await remove(provider.providerID, key: member.id) }
                     }
                     Button("取消") { confirmingRemove = nil }
                 } else {
-                    Text(name).fontWeight(.medium).truncationMode(.middle).help(name)
+                    Text(title).fontWeight(.medium).truncationMode(.middle).help(title)
+                    if let plan = member.plan { planBadge(plan) }
+                    if let org = member.name.organization { Text(org).foregroundStyle(.secondary) }
                     if member.removed { Text("已移除").foregroundStyle(.secondary) }
                     else if member.is_default == true { Text("默认").foregroundStyle(.secondary) }
                     Spacer(minLength: 2)
-                    Button("别名") {
-                        confirmingRemove = nil
-                        closeAddForm()
-                        alias = member.name.alias ?? ""
-                        editing = id
-                    }
-                    .help("本地来源 · " + member.id)
-                    if supportsAddRemove && !member.removed {
-                        Button("移除") {
-                            editing = nil
+                    if member.showsWriteActions {
+                        Button("别名") {
+                            confirmingRemove = nil
                             closeAddForm()
-                            confirmingRemove = id
+                            alias = member.name.alias ?? ""
+                            editing = id
+                        }
+                        .help("本地来源 · " + member.id)
+                        if supportsAddRemove && !member.removed {
+                            Button("移除") {
+                                editing = nil
+                                closeAddForm()
+                                confirmingRemove = id
+                            }
                         }
                     }
                 }
             }.lineLimit(1).disabled(busy)
+            if let subtitle = memberSubtitle(member) {
+                Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+            }
             HStack(spacing: 6) {
                 ForEach(channels, id: \.id) { channel in
                     let item = member.removed ? nil : channel.accounts.first { $0.id == member.id }
+                    let fallback = item == nil && channel.showsLiveFallback(for: member.id, removed: member.removed)
                     let selected = !member.removed && channel.selectedKey == member.id
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
                             Text(channel.name).lineLimit(1)
                             Spacer(minLength: 0)
-                            Text(member.removed ? "已移除" : (item?.summary ?? "未知")).monospacedDigit()
-                                .help([item?.reading.detailTooltip, item?.updatedAt.map { ParserUtil.headerTimestamp($0) },
+                            Text(member.removed ? "已移除"
+                                 : (item?.summary ?? (fallback ? channel.periodSummary : "未知")))
+                                .monospacedDigit()
+                                .help([item?.reading.detailTooltip ?? (fallback ? channel.detailTooltip : nil),
+                                       item?.updatedAt.map { ParserUtil.headerTimestamp($0) },
                                        item?.round.map { "第 " + String($0) + " 轮" }].compactMap { $0 }.joined(separator: " · "))
                         }
                         HStack(spacing: 5) {
-                            Button(selected ? "正在查看" : "切看") { loader.selectAccount(member.id, channel: channel.id) }
-                                .disabled(selected || item == nil)
-                            Button("更新") { Task { await loader.refreshAccount(member.id, channel: channel.id) } }
-                                .disabled(loader.updatingAccount != nil || loader.manualRefreshing)
+                            if fallback {
+                                Text("当前使用中").foregroundStyle(.secondary)
+                                Button("更新") { loader.refreshNow() }
+                                    .disabled(loader.updatingAccount != nil || loader.manualRefreshing)
+                            } else {
+                                Button(selected ? "正在查看" : "切看") { loader.selectAccount(member.id, channel: channel.id) }
+                                    .disabled(selected || item == nil)
+                                Button("更新") { Task { await loader.refreshAccount(member.id, channel: channel.id) } }
+                                    .disabled(loader.updatingAccount != nil || loader.manualRefreshing)
+                            }
                         }
                         .disabled(member.removed)
                         if let error = loader.accountError(channel: channel.id, key: member.id) { Text(error).foregroundStyle(.secondary) }
@@ -420,10 +462,18 @@ struct AccountManagerView: View {
             editing = nil
             message = nil
             messageIsError = false
+            await reloadDirectory(provider)
         } catch {
             message = "别名未确认保存，请重新读取后检查"
             messageIsError = true
         }
+    }
+
+    /// Write responses stay free of identity fields by contract; re-read the read-only listing.
+    @MainActor private func reloadDirectory(_ providerID: String) async {
+        guard !Task.isCancelled else { return }
+        let fresh = try? await loader.accounts(provider: providerID)
+        providers = AccountDirectoryRefresh.merged(providers, fresh: fresh, providerID: providerID)
     }
 
     @MainActor private func pollAccountsSilently() async {
@@ -444,10 +494,8 @@ struct AccountManagerView: View {
         var listChanged = false
         var refreshedSnapshot = false
         for dir in updated {
-            let newSig = dir.members.map { "\($0.id):\($0.alias ?? ""):\($0.is_default ?? false):\($0.state ?? "")" }
-            let oldSig = previousByProvider[dir.providerID]?.members.map {
-                "\($0.id):\($0.alias ?? ""):\($0.is_default ?? false):\($0.state ?? "")"
-            }
+            let newSig = dir.members.map(\.signature)
+            let oldSig = previousByProvider[dir.providerID]?.members.map(\.signature)
             if oldSig != newSig {
                 listChanged = true
                 if let index = merged.firstIndex(where: { $0.providerID == dir.providerID }) {
@@ -505,6 +553,7 @@ struct AccountManagerView: View {
             closeAddForm()
             message = "账号登录并登记成功"
             messageIsError = false
+            await reloadDirectory(providerID)
         } catch {
             message = error.localizedDescription
             messageIsError = true
@@ -556,6 +605,7 @@ struct AccountManagerView: View {
             closeAddForm()
             message = nil
             messageIsError = false
+            await reloadDirectory(providerID)
         } catch {
             message = error.localizedDescription
             messageIsError = true
@@ -576,6 +626,7 @@ struct AccountManagerView: View {
             confirmingRemove = nil
             message = nil
             messageIsError = false
+            await reloadDirectory(providerID)
         } catch {
             confirmingRemove = nil
             message = error.localizedDescription

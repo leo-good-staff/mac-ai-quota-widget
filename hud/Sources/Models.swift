@@ -22,6 +22,26 @@ struct GaugeDatum: Equatable {
 }
 
 enum AccountText {
+    private static let sourceAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: " .()·/+~:-_…")
+        return set
+    }()
+    private static let localChars = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.!#$%&'*+/=?^_`{|}~-"
+    )
+    private static let domainChars = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-"
+    )
+    /// Credential shapes must never be echoed: key prefixes, bearer, a real JWT header and
+    /// long hex runs. The generic three-segment token shape is applied to the local part only,
+    /// so ordinary multi-level domains such as research.institute.test stay valid.
+    private static let sensitivePattern = #"(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{8,}|sess_[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9]{12,}|bearer\b)|eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|[a-f0-9]{16}"#
+
+    static func looksSensitive(_ text: String) -> Bool {
+        text.range(of: sensitivePattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     static func safe(_ raw: Any?) -> String? {
         guard let s = DaemonProviderMeta.text(raw),
               s.range(of: #"\A[\w .()·/+-]+\z"#, options: .regularExpression) != nil,
@@ -31,6 +51,53 @@ enum AccountText {
     }
 
     static func key(_ raw: Any?) -> String? { safe(DaemonProviderMeta.key(raw)) }
+
+    private static func looksTokenLocal(_ local: String) -> Bool {
+        if local.lowercased().hasPrefix("eyj") { return true }
+        let segments = local.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 3 else { return false }
+        return segments.allSatisfy { segment in
+            segment.count >= 8 && segment.allSatisfy { character in
+                character.isASCII && (character.isLetter || character.isNumber || character == "-" || character == "_")
+            }
+        }
+    }
+
+    /// Mailbox addresses are shown as-is; `safe` rejects the `@` separator, so validate them here.
+    static func email(_ raw: Any?) -> String? {
+        guard let s = DaemonProviderMeta.text(raw, limit: 120),
+              s.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !looksSensitive(s)
+        else { return nil }
+        let parts = s.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let local = String(parts[0]), domain = String(parts[1])
+        guard (1...64).contains(local.count), !local.hasPrefix("."), !local.hasSuffix("."),
+              !local.contains(".."), local.allSatisfy({ localChars.contains($0) }),
+              !looksTokenLocal(local)
+        else { return nil }
+        let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return nil }
+        for label in labels {
+            let text = String(label)
+            guard (1...63).contains(text.count), !text.hasPrefix("-"), !text.hasSuffix("-"),
+                  text.allSatisfy({ domainChars.contains($0) })
+            else { return nil }
+        }
+        guard let tld = labels.last.map(String.init), tld.count >= 2,
+              tld.allSatisfy({ $0.isASCII && $0.isLetter })
+        else { return nil }
+        return s
+    }
+
+    /// Human-readable origin of an account directory or local credential store.
+    static func source(_ raw: Any?) -> String? {
+        guard let s = DaemonProviderMeta.text(raw, limit: 80),
+              s.unicodeScalars.allSatisfy({ sourceAllowed.contains($0) }),
+              !looksSensitive(s)
+        else { return nil }
+        return s
+    }
 }
 
 struct AccountName: Equatable {
@@ -98,7 +165,7 @@ struct ChannelQuota: Equatable {
     var accountModeLabel: String {
         if let accountIssue { return accountIssue }
         if let alert, alert.isError { return alert.badge }
-        guard !accounts.isEmpty else { return "当前单号（匿名/未证多号）" }
+        guard !accounts.isEmpty else { return "本机默认单号" }
         let selected = accounts.first { $0.id == selectedKey }
         return selected?.identityVerified == true ? "逐号已证" : "逐号查看"
     }
@@ -108,6 +175,19 @@ struct ChannelQuota: Equatable {
         return "\(name) · \(item.name.label(among: accounts.map(\.name)))"
     }
     var minRemaining: Double? { gauges.compactMap(\.remaining).min() }
+    /// Compact per-period read-out, e.g. "周 83% · 5h 33%"; falls back to subText when no gauge is measured.
+    var periodSummary: String {
+        let parts = gauges.compactMap { gauge -> String? in
+            guard let remaining = gauge.remaining else { return nil }
+            return gauge.period + " " + String(format: "%.0f%%", remaining)
+        }
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        return subText ?? "未知"
+    }
+    /// True when the machine's own default account has no member row yet and the channel reading applies.
+    func showsLiveFallback(for memberID: String, removed: Bool) -> Bool {
+        !removed && accounts.isEmpty && memberID == "default"
+    }
     var needsAntigravityBackup: Bool {
         (id == "agy-gemini" || id == "agy-claude") && (isDegradedAntigravity || minRemaining == nil)
     }
