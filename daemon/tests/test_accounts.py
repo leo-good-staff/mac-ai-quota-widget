@@ -1770,3 +1770,31 @@ def test_targeted_retry_after_quarantine_preserves_zero_round(codex_env, capsys,
         assert all(not a["gauges"] for a in retried["accounts"])
     else:
         assert key_a not in {a["account_key"] for a in retried["accounts"]}
+
+
+def test_accounts_list_stays_readable_while_refresh_lock_is_held(codex_env, capsys):
+    """Read-only `accounts list` must not contend for refresh-now.lock; writers must still be serialized."""
+    key_a, key_b = _register_ab(codex_env, capsys)
+
+    with acquire_refresh_lock(codex_env["home"]):
+        codex = _cli(capsys, "accounts", "list", "--provider", "codex")
+        assert codex["provider_id"] == "codex"
+        assert codex["accounts_error"] != "locked"
+        assert [m["account_key"] for m in codex["accounts"]] == [key_a, key_b]
+        assert codex["quota_scope"] == "multi_isolated"
+        assert codex["manage_mode"] == "local_registry"
+        assert codex["supports_add_remove"] is True
+
+        kimi = _cli(capsys, "accounts", "list", "--provider", "kimi")
+        assert kimi["provider_id"] == "kimi"
+        assert kimi["accounts_error"] != "locked"
+        assert kimi["manage_mode"] == "local_registry"
+        assert kimi["quota_scope"] == "single_only"
+        assert kimi["accounts"] == []
+
+        for action in ("alias", "remove", "default"):
+            blocked = _cli(
+                capsys, "accounts", action, "--provider", "codex",
+                "--account", key_a, "--alias", "Locked", code=2,
+            )
+            assert blocked["accounts_error"] == "locked", action

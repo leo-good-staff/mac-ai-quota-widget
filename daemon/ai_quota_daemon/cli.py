@@ -151,7 +151,7 @@ def _cmd_refresh_now(args: argparse.Namespace) -> int:
 def _cmd_accounts(args: argparse.Namespace) -> int:
     try:
         plugin, = filter_plugins(default_plugins(), args.provider)
-        if args.action == "add":
+        if args.action in ("list", "add"):
             result = account_command(
                 plugin,
                 resolve_home(),

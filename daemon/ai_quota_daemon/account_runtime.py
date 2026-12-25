@@ -352,7 +352,11 @@ def account_command(
     plugin, home: Path, action: str, key: str | None = None, alias: str | None = None,
     *, codex_home: str | None = None, gemini_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Execute accounts CLI action. Non-add callers hold refresh-now.lock; add locks only final commits."""
+    """Execute accounts CLI action. Only alias/remove/default callers hold refresh-now.lock.
+
+    `list` is read-only (atomic local-registry.json read) and `add` locks only its final commits,
+    so neither blocks on a slow background poll.
+    """
     adapter = getattr(plugin, "account_adapter", None)
     result: dict[str, Any] = {
         "provider_id": plugin.provider_id, **format_capabilities(plugin.account_capabilities(home)),

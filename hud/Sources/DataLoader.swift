@@ -1,5 +1,59 @@
 import Foundation
 
+enum AccountOperationError: LocalizedError, Equatable {
+    case message(code: String?, text: String)
+
+    var errorDescription: String? {
+        if case let .message(_, text) = self { return text }
+        return nil
+    }
+
+    static func from(code: String?, isAdd: Bool) -> Self {
+        let text: String
+        switch code {
+        case "locked":
+            text = "正在刷新配额，请稍后再试"
+        case "auth_required", "auth_blocked":
+            text = "该目录未登录或登录态已失效，请先完成登录"
+        case "duplicate_account", "conflict", "identity_conflict":
+            text = "该账号或目录已登记，无需重复添加"
+        case "isolation_unverified":
+            text = "账号隔离核验未通过，暂不能添加"
+        case "identity_unknown":
+            text = "无法确认该目录的账号身份，请检查登录态"
+        case "timeout":
+            text = "校验超时，请稍后重试"
+        case "invalid_path", "invalid_codex_home", "invalid_gemini_dir":
+            text = "目录路径无效，请选择有效的账号目录"
+        case "forbidden_path":
+            text = "禁止使用 ~/.ao/ 下的目录作为账号目录"
+        case "invalid_alias":
+            text = "别名格式无效，请调整后重试"
+        case "invalid_request":
+            text = "请求参数无效，请检查后重试"
+        case "source_missing":
+            text = "目录不存在或未找到对应 CLI 工具"
+        case "source_unavailable":
+            text = "对应 CLI 暂不可用，请稍后重试"
+        case "account_missing":
+            text = "未找到该账号，可能已被移除"
+        case "unsupported":
+            text = isAdd ? "当前来源暂不支持添加账号" : "当前来源暂不支持移除账号"
+        case "registry_invalid":
+            text = "本地账号登记异常，请检查后重试"
+        case "network":
+            text = "网络异常，请稍后重试"
+        case "parse":
+            text = "读取账号信息失败，请稍后重试"
+        case "revocation_snapshot_failed", "revocation_failed", "revocation_registry_failed":
+            text = "移除状态更新失败，请刷新列表后重试"
+        default:
+            text = isAdd ? "添加账号失败，请重试" : "移除账号失败，请重试"
+        }
+        return .message(code: code, text: text)
+    }
+}
+
 /// Prefer the standalone snapshot. The bridge is optional and only owns routing in v2.
 final class DataLoader: ObservableObject {
     // Clearing a revoked snapshot must not re-enable legacy fallback on the next poll.
@@ -280,28 +334,163 @@ final class DataLoader: ObservableObject {
         return manualRefreshTimeout(settings: settings, registry: registry)
     }
 
-    // The full v2 snapshot may exceed the toolbox command card's 256 KiB text limit.
-    private func accountJSON(_ arguments: [String]) async throws -> Data {
+    static func addAccountArguments(provider: String, directory: String, alias: String?) -> [String]? {
+        let trimmedDir = directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDir.isEmpty else { return nil }
+        let expandedPath = (trimmedDir as NSString).expandingTildeInPath
+        let flag: String
+        switch provider {
+        case "codex": flag = "--codex-home"
+        case "antigravity": flag = "--gemini-dir"
+        default: return nil
+        }
+        var args = ["accounts", "add", "--provider", provider, flag, expandedPath]
+        if let trimmedAlias = alias?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedAlias.isEmpty,
+           let safeAlias = AccountText.safe(trimmedAlias) {
+            args += ["--alias", safeAlias]
+        }
+        return args
+    }
+
+    static func removeAccountArguments(provider: String, key: String) -> [String] {
+        ["accounts", "remove", "--provider", provider, "--account", key]
+    }
+
+    static func accountCommandTimeout(for arguments: [String]) -> TimeInterval {
+        if arguments.count >= 2 && arguments[0] == "accounts" && arguments[1] == "add" {
+            return 330
+        }
+        return 60
+    }
+
+    static func parseAccountErrorCode(stdout: Data, stderr: Data) -> String? {
+        for data in [stdout, stderr] {
+            guard !data.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            for field in ["accounts_error", "error"] {
+                if let raw = obj[field] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+        }
+        return nil
+    }
+
+    private struct ProcessOutput {
+        let status: Int32
+        let stdout: Data
+        let stderr: Data
+        let timedOut: Bool
+    }
+
+    private final class ProcessTimeoutState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private(set) var timedOut = false
+
+        func markTimedOutIfRunning() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return false }
+            timedOut = true
+            return true
+        }
+
+        func markFinished() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            finished = true
+            return timedOut
+        }
+    }
+
+    private final class ProcessResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var status: Int32 = -1
+        private var stdout = Data()
+        private var stderr = Data()
+
+        func setStatus(_ value: Int32) {
+            lock.lock(); status = value; lock.unlock()
+        }
+        func setStdout(_ value: Data) {
+            lock.lock(); stdout = value; lock.unlock()
+        }
+        func setStderr(_ value: Data) {
+            lock.lock(); stderr = value; lock.unlock()
+        }
+        func snapshot(timedOut: Bool) -> ProcessOutput {
+            lock.lock()
+            defer { lock.unlock() }
+            return ProcessOutput(status: status, stdout: stdout, stderr: stderr, timedOut: timedOut)
+        }
+    }
+
+    private func runAccountProcess(_ arguments: [String], timeoutSeconds: TimeInterval) async throws -> ProcessOutput {
         let job = Process()
         job.executableURL = URL(fileURLWithPath: accountTool)
         job.arguments = arguments + ["--json"]
-        let pipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
         job.standardInput = FileHandle.nullDevice
-        job.standardOutput = pipe
-        job.standardError = FileHandle.nullDevice
-        try job.run()
-        let timeoutSeconds = arguments.first == "refresh-now"
-            ? Self.manualRefreshTimeout(registry: activeProviderRegistry)
-            : 60
+        job.standardOutput = outPipe
+        job.standardError = errPipe
+
+        let group = DispatchGroup()
+        let resultBox = ProcessResultBox()
+        let timeoutState = ProcessTimeoutState()
+
+        group.enter()
+        job.terminationHandler = { proc in
+            let _ = timeoutState.markFinished()
+            resultBox.setStatus(proc.terminationStatus)
+            group.leave()
+        }
+
+        do {
+            try job.run()
+        } catch {
+            job.terminationHandler = nil
+            group.leave()
+            throw error
+        }
+
         let timeout = Task {
             try await Task.sleep(for: .seconds(timeoutSeconds))
-            if job.isRunning { job.terminate() }
+            if timeoutState.markTimedOutIfRunning(), job.isRunning { job.terminate() }
         }
-        defer { timeout.cancel() }
-        let data = try pipe.fileHandleForReading.readToEnd()
-        job.waitUntilExit()
-        guard job.terminationStatus == 0, let data else { throw CocoaError(.fileReadUnknown) }
-        return data
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            resultBox.setStdout((try? outPipe.fileHandleForReading.readToEnd()) ?? Data())
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            resultBox.setStderr((try? errPipe.fileHandleForReading.readToEnd()) ?? Data())
+            group.leave()
+        }
+
+        return await withCheckedContinuation { continuation in
+            group.notify(queue: .global(qos: .userInitiated)) {
+                let timedOut = timeoutState.markFinished()
+                timeout.cancel()
+                continuation.resume(returning: resultBox.snapshot(timedOut: timedOut))
+            }
+        }
+    }
+
+    // The full v2 snapshot may exceed the toolbox command card's 256 KiB text limit.
+    private func accountJSON(_ arguments: [String]) async throws -> Data {
+        let timeoutSeconds = arguments.first == "refresh-now"
+            ? Self.manualRefreshTimeout(registry: activeProviderRegistry)
+            : Self.accountCommandTimeout(for: arguments)
+        let output = try await runAccountProcess(arguments, timeoutSeconds: timeoutSeconds)
+        guard !output.timedOut, output.status == 0 else { throw CocoaError(.fileReadUnknown) }
+        return output.stdout
     }
 
     func accounts(provider: String, alias: (key: String, name: String)? = nil) async throws -> AccountDirectory {
@@ -309,6 +498,50 @@ final class DataLoader: ObservableObject {
         if let alias { args += ["--account", alias.key, "--alias", alias.name] }
         let result = try JSONDecoder().decode(AccountDirectory.self, from: await accountJSON(args))
         guard result.providerID == provider else { throw CocoaError(.fileReadCorruptFile) }
+        return result
+    }
+
+    func addAccount(provider: String, directory: String, alias: String?) async throws -> AccountDirectory {
+        guard let args = Self.addAccountArguments(provider: provider, directory: directory, alias: alias) else {
+            let code = (provider == "codex" || provider == "antigravity") ? "invalid_path" : "unsupported"
+            throw AccountOperationError.from(code: code, isAdd: true)
+        }
+        return try await performAccountMutation(provider: provider, arguments: args, isAdd: true)
+    }
+
+    func removeAccount(provider: String, key: String) async throws -> AccountDirectory {
+        guard AccountText.key(key) != nil else {
+            throw AccountOperationError.from(code: "account_missing", isAdd: false)
+        }
+        let args = Self.removeAccountArguments(provider: provider, key: key)
+        return try await performAccountMutation(provider: provider, arguments: args, isAdd: false)
+    }
+
+    private func performAccountMutation(provider: String, arguments: [String], isAdd: Bool) async throws -> AccountDirectory {
+        let timeoutSeconds = Self.accountCommandTimeout(for: arguments)
+        let output: ProcessOutput
+        do {
+            output = try await runAccountProcess(arguments, timeoutSeconds: timeoutSeconds)
+        } catch {
+            throw AccountOperationError.from(code: "source_missing", isAdd: isAdd)
+        }
+        if output.timedOut {
+            throw AccountOperationError.from(code: "timeout", isAdd: isAdd)
+        }
+        if let code = Self.parseAccountErrorCode(stdout: output.stdout, stderr: output.stderr) {
+            throw AccountOperationError.from(code: code, isAdd: isAdd)
+        }
+        guard output.status == 0 else {
+            throw AccountOperationError.from(code: nil, isAdd: isAdd)
+        }
+        guard let result = try? JSONDecoder().decode(AccountDirectory.self, from: output.stdout),
+              result.providerID == provider else {
+            throw AccountOperationError.from(code: "parse", isAdd: isAdd)
+        }
+        if let error = result.error, !error.isEmpty {
+            throw AccountOperationError.from(code: error, isAdd: isAdd)
+        }
+        loadWidgetSnapshot()
         return result
     }
 

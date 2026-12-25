@@ -176,7 +176,7 @@ Kimi 的「月」取自 `/coding/v1/usages` 的 `usages.limit_month_total`，余
 
 ## 多账号与稳定性更新
 
-- **独立多账号采集（Codex / Antigravity）**：`ai-quota-daemon` 维护独立于旧路由文件的本地账号注册表，支持多账号隔离采集并在 `AIQuotaHUD.app` 与 `ai-quota-tui` 中按账号切换视图。移除账号时先撤回快照条目再清理本地元数据（失败时进入隔离保护，不回退到过期旧值）。
+- **独立多账号采集（Codex / Antigravity）**：`ai-quota-daemon` 维护独立于旧路由文件的本地账号注册表，支持多账号隔离采集并在 `AIQuotaHUD.app` 与 `ai-quota-tui` 中按账号切换视图。移除账号时先撤回快照条目再清理本地元数据（失败时进入隔离保护，不回退到过期旧值）。HUD 账号管理页还支持可视化 `+ 添加账号`（含目录选择）与 `移除`。
 - **动态超时与非阻塞快照**：内置默认预算更新为 **Codex `30s` / 重试 `1` 次**、**Antigravity `75s` / 重试 `1` 次**、**百炼 `30s` / 重试 `0` 次**（已移除此前 `15s` 的百炼回退截断），其余内置服务商保持 `15s` / 重试 `0` 次。`AIQuotaHUD.app` 手动刷新超时按当前生效配置动态计算：`clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`。可选 `ao-bridge` 的 `GET /v1/snapshot` 通过自写文件构建后时间戳追踪与幂等缓存写入消除重复重建卡顿，同时外部修改 `account-links.json` 仍立即触发重算。
 - **账号关联路由与 `codebuddy-cli` 动态模型目录**：可选 `plugins/ao-bridge` 支持双边校验的账号关联管理（`ao-pool.py accounts link/unlink`），允许未配对默认账号透传匿名单号真实读数（不伪称已配对）；HUD 在单号自动路由场景隐藏原始 `aoa_*` 哈希标签（保留别名、组织、严格绑定与多号区分）；`GET /v1/pools` 在后台异步拉取动态模型目录，其中 `codebuddy-cli` 从本机 CLI 自动发现（超时 `8s`，成功缓存 TTL `300s`）。
 

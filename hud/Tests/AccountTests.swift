@@ -229,6 +229,7 @@ struct AccountTests {
         precondition(stale?.contains("已更改") == true && AccountFixture.writes == 1)
         try await regressions(dir: dir, loader: loader)
         try await refreshTimeoutRegressions(dir: dir, loader: loader)
+        try await addRemoveAccountRegressions(dir: dir, session: URLSession(configuration: config))
         try FileManager.default.removeItem(at: url)
         loader.refresh()
         for _ in 0..<100 where loader.widget != nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -588,6 +589,170 @@ struct AccountTests {
         }
         precondition(AccountFixture.refreshTimeouts.first ?? 0 >= 15)
         print("Dynamic refresh deadlines and bridge refresh timeout passed")
+    }
+
+    static func addRemoveAccountRegressions(dir: URL, session: URLSession) async throws {
+        let home = NSHomeDirectory()
+        let codexArgs = DataLoader.addAccountArguments(provider: "codex", directory: "~/.codex", alias: "  个人  ")
+        precondition(codexArgs == ["accounts", "add", "--provider", "codex", "--codex-home", home + "/.codex", "--alias", "个人"])
+        precondition(DataLoader.addAccountArguments(provider: "codex", directory: "~/.codex", alias: nil)
+                     == ["accounts", "add", "--provider", "codex", "--codex-home", home + "/.codex"])
+        precondition(DataLoader.addAccountArguments(provider: "codex", directory: "~/.codex", alias: "  ")
+                     == ["accounts", "add", "--provider", "codex", "--codex-home", home + "/.codex"])
+        precondition(DataLoader.addAccountArguments(provider: "codex", directory: "~/.codex", alias: "bad@example.invalid")
+                     == ["accounts", "add", "--provider", "codex", "--codex-home", home + "/.codex"])
+        precondition(DataLoader.addAccountArguments(provider: "codex", directory: "   ", alias: "个人") == nil)
+
+        let agyArgs = DataLoader.addAccountArguments(provider: "antigravity", directory: "~/agy-alt", alias: "备用")
+        precondition(agyArgs == ["accounts", "add", "--provider", "antigravity", "--gemini-dir", home + "/agy-alt", "--alias", "备用"])
+        for unsupported in ["kimi", "minimax", "workbuddy", "alibabatokenplan"] {
+            precondition(DataLoader.addAccountArguments(provider: unsupported, directory: "~/.codex", alias: nil) == nil)
+        }
+
+        precondition(DataLoader.removeAccountArguments(provider: "codex", key: "acc_b")
+                     == ["accounts", "remove", "--provider", "codex", "--account", "acc_b"])
+        precondition(DataLoader.removeAccountArguments(provider: "antigravity", key: "acc_c")
+                     == ["accounts", "remove", "--provider", "antigravity", "--account", "acc_c"])
+
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "add", "--provider", "codex", "--codex-home", "/tmp/x"]) == 330)
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "remove", "--provider", "codex", "--account", "acc_b"]) == 60)
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "list", "--provider", "codex"]) == 60)
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "alias", "--provider", "codex", "--account", "acc_b", "--alias", "a"]) == 60)
+
+        let root = dir.appendingPathComponent("add-remove")
+        let codexDir = root.appendingPathComponent("codex-alt")
+        let agyDir = root.appendingPathComponent("agy-alt")
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: agyDir, withIntermediateDirectories: true)
+        let snapshotURL = root.appendingPathComponent("quota-snapshot.json")
+        let initialSnapshot = #"""
+        {"schema_version":2,"channels":[
+          {"id":"codex","name":"Codex","provider":"codex","detected":true,"account_key":"acc_a",
+           "gauges":[{"period":"周","remaining_pct":50}],"accounts":[
+             {"account_key":"acc_a","alias":"主号","is_default":true,"gauges":[{"period":"周","remaining_pct":50}]}]}
+        ]}
+        """#
+        let addedSnapshot = #"""
+        {"schema_version":2,"channels":[
+          {"id":"codex","name":"Codex","provider":"codex","detected":true,"account_key":"acc_a",
+           "gauges":[{"period":"周","remaining_pct":50}],"accounts":[
+             {"account_key":"acc_a","alias":"主号","is_default":true,"gauges":[{"period":"周","remaining_pct":50}]},
+             {"account_key":"acc_c","alias":"新号","is_default":false,"gauges":[{"period":"周","remaining_pct":92}]}]}
+        ]}
+        """#
+        try Data(initialSnapshot.utf8).write(to: snapshotURL)
+        try Data(addedSnapshot.utf8).write(to: root.appendingPathComponent("added.json"))
+        try Data(initialSnapshot.utf8).write(to: root.appendingPathComponent("removed.json"))
+
+        let modeFile = root.appendingPathComponent("mode")
+        let stub = root.appendingPathComponent("daemon")
+        let stubScript = #"""
+        #!/bin/sh
+        dir="$(dirname "$0")"
+        mode="$(cat "$dir/mode" 2>/dev/null || echo ok)"
+        case "$mode" in
+          ok)
+            case "$*" in
+              "accounts add --provider codex --codex-home "*" --alias 新号 --json")
+                cp "$dir/added.json" "$dir/quota-snapshot.json"
+                echo '{"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,"accounts":[{"account_key":"acc_a","alias":"主号","is_default":true},{"account_key":"acc_c","alias":"新号","is_default":false}]}'
+                exit 0 ;;
+              "accounts add --provider antigravity --gemini-dir "*" --alias 备号 --json")
+                echo '{"provider_id":"antigravity","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,"accounts":[{"account_key":"acc_agy","alias":"备号","is_default":true}]}'
+                exit 0 ;;
+              "accounts remove --provider codex --account acc_c --json")
+                cp "$dir/removed.json" "$dir/quota-snapshot.json"
+                echo '{"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,"accounts":[{"account_key":"acc_a","alias":"主号","is_default":true}]}'
+                exit 0 ;;
+              *)
+                echo '{"accounts":[],"accounts_error":"invalid_request"}'
+                exit 2 ;;
+            esac ;;
+          err_stderr:*)
+            code="${mode#err_stderr:}"
+            echo '{"error":"'"$code"'","message":"leak@example.invalid sk-secret1234567890abcdef"}' >&2
+            exit 2 ;;
+          err_stdout:*)
+            code="${mode#err_stdout:}"
+            echo '{"provider_id":"codex","accounts":[],"accounts_error":"'"$code"'","message":"leak@example.invalid sk-secret1234567890abcdef"}'
+            echo "leak@example.invalid sk-secret1234567890abcdef" >&2
+            exit 2 ;;
+          err_json:*)
+            code="${mode#err_json:}"
+            echo '{"error":"'"$code"'","message":"leak@example.invalid sk-secret1234567890abcdef"}'
+            exit 2 ;;
+          *)
+            echo "leak@example.invalid sk-secret1234567890abcdef"
+            exit 2 ;;
+        esac
+        """#
+        try Data(stubScript.utf8).write(to: stub)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+
+        let loader = DataLoader(quotaURL: snapshotURL, manualSnapshotURL: root.appendingPathComponent("empty"),
+                                pacingConfigURL: root.appendingPathComponent("pacing.json"),
+                                injectedSession: session, accountTool: stub.path)
+        defer { loader.stop() }
+        loader.refresh()
+        for _ in 0..<100 where loader.widget == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(loader.widget?.channels.first?.accounts.map(\.id) == ["acc_a"])
+
+        let added = try await loader.addAccount(provider: "codex", directory: codexDir.path, alias: "新号")
+        precondition(added.providerID == "codex" && added.members.map(\.id) == ["acc_a", "acc_c"])
+        for _ in 0..<100 where loader.widget?.channels.first?.accounts.contains(where: { $0.id == "acc_c" }) != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(loader.widget?.channels.first?.accounts.map(\.id) == ["acc_a", "acc_c"])
+
+        let agyAdded = try await loader.addAccount(provider: "antigravity", directory: agyDir.path, alias: "备号")
+        precondition(agyAdded.providerID == "antigravity" && agyAdded.members.map(\.id) == ["acc_agy"])
+
+        let removed = try await loader.removeAccount(provider: "codex", key: "acc_c")
+        precondition(removed.providerID == "codex" && removed.members.map(\.id) == ["acc_a"])
+        for _ in 0..<100 where loader.widget?.channels.first?.accounts.contains(where: { $0.id == "acc_c" }) == true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(loader.widget?.channels.first?.accounts.map(\.id) == ["acc_a"])
+
+        let errorCases: [(mode: String, isAdd: Bool, expected: String)] = [
+            ("err_stdout:locked", true, "刷新"),
+            ("err_stderr:auth_required", true, "登录"),
+            ("err_stdout:auth_blocked", true, "登录"),
+            ("err_json:duplicate_account", true, "重复"),
+            ("err_json:conflict", true, "重复"),
+            ("err_stdout:identity_conflict", true, "重复"),
+            ("err_stdout:isolation_unverified", true, "隔离"),
+            ("err_json:timeout", true, "超时"),
+            ("err_json:invalid_path", true, "路径"),
+            ("err_stdout:forbidden_path", true, ".ao"),
+            ("err_stdout:source_missing", true, "不存在"),
+            ("err_stdout:account_missing", false, "未找到"),
+            ("err_stdout:unknown_code", true, "失败"),
+            ("raw_garbage", true, "失败"),
+        ]
+        for (mode, isAdd, expected) in errorCases {
+            try Data(mode.utf8).write(to: modeFile)
+            do {
+                if isAdd {
+                    _ = try await loader.addAccount(provider: "codex", directory: codexDir.path, alias: "新号")
+                } else {
+                    _ = try await loader.removeAccount(provider: "codex", key: "acc_c")
+                }
+                fatalError("expected failure for \(mode)")
+            } catch {
+                let text = error.localizedDescription
+                precondition(text.contains(expected), "mode \(mode) got \(text)")
+                precondition(!text.contains("leak@example.invalid") && !text.contains("sk-secret") && !text.contains("secret1234567890"),
+                             "sensitive text leaked for \(mode): \(text)")
+            }
+        }
+        do {
+            _ = try await loader.addAccount(provider: "kimi", directory: codexDir.path, alias: nil)
+            fatalError("expected unsupported provider failure")
+        } catch {
+            precondition(error.localizedDescription.contains("不支持"))
+        }
+        print("Account add/remove arguments, 330s timeout policy, refresh and safe error mapping passed")
     }
 
     static func preview(_ loader: DataLoader, pools: AOPoolsPayload, prefix: String) async throws {

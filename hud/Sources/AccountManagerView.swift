@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct AccountMenuItems: View {
@@ -53,8 +54,14 @@ struct AccountManagerView: View {
     let onBack: () -> Void
     @State private var providers: [AccountDirectory] = []
     @State private var message: String?
+    @State private var messageIsError = false
     @State private var editing: String?
     @State private var alias = ""
+    @State private var addingProvider: String?
+    @State private var newDirectory = ""
+    @State private var newAlias = ""
+    @State private var confirmingRemove: String?
+    @State private var submittingAdd = false
     @State private var busy = false
 
     private var registry: [DaemonProviderMeta] {
@@ -77,7 +84,11 @@ struct AccountManagerView: View {
                 Button("重新读取") { Task { await reload() } }.disabled(busy)
             }
             Text("切看不改变登录、默认账号或派单。").foregroundStyle(.secondary)
-            if let message { Text(message).foregroundStyle(.secondary) }
+            if let message {
+                Text(message)
+                    .foregroundStyle(messageIsError ? Color.red : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(providers, id: \.providerID) { provider in
@@ -94,7 +105,9 @@ struct AccountManagerView: View {
         busy = true
         defer { busy = false }
         message = nil
+        messageIsError = false
         editing = nil
+        confirmingRemove = nil
         var results: [AccountDirectory] = []
         var unavailable: [String] = []
         for provider in activeProviders {
@@ -104,8 +117,100 @@ struct AccountManagerView: View {
         }
         guard !Task.isCancelled else { return }
         providers = results
-        if !unavailable.isEmpty { message = "暂时无法读取 " + unavailable.joined(separator: "、") }
-        else if results.isEmpty { message = "暂无已检测到的来源" }
+        if !unavailable.isEmpty {
+            message = "暂时无法读取 " + unavailable.joined(separator: "、")
+            messageIsError = true
+        } else if results.isEmpty {
+            message = "暂无已检测到的来源"
+            messageIsError = false
+        }
+    }
+
+    private func canAddRemove(_ provider: AccountDirectory) -> Bool {
+        provider.quota.supports_add_remove == true &&
+            (provider.providerID == "codex" || provider.providerID == "antigravity")
+    }
+
+    private func defaultDirectory(for providerID: String) -> String {
+        providerID == "codex" ? "~/.codex" : "~/.gemini"
+    }
+
+    private func closeAddForm() {
+        addingProvider = nil
+        newDirectory = ""
+        newAlias = ""
+    }
+
+    private func chooseDirectory(defaultPath: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.message = "选择账号隔离目录"
+        panel.prompt = "选择目录"
+        panel.level = .modalPanel
+        let expanded = (defaultPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if !expanded.isEmpty && FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) {
+            panel.directoryURL = URL(
+                fileURLWithPath: isDir.boolValue ? expanded : (expanded as NSString).deletingLastPathComponent,
+                isDirectory: true
+            )
+        } else {
+            panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        }
+        let previous = NSWorkspace.shared.frontmostApplication
+        NSApp.activate(ignoringOtherApps: true)
+        defer {
+            if previous?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previous?.activate()
+            }
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            newDirectory = url.path
+        }
+    }
+
+    private func addAccountForm(for providerID: String) -> some View {
+        let trimmedDir = newDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAlias = newAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliasInvalid = !trimmedAlias.isEmpty && AccountText.safe(trimmedAlias) == nil
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                TextField(defaultDirectory(for: providerID), text: $newDirectory)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(busy)
+                Button("选择目录…") {
+                    chooseDirectory(defaultPath: trimmedDir.isEmpty ? defaultDirectory(for: providerID) : trimmedDir)
+                }
+                .disabled(busy)
+            }
+            TextField("别名（可选）", text: $newAlias)
+                .textFieldStyle(.roundedBorder)
+                .disabled(busy)
+            if aliasInvalid {
+                Text("别名仅支持字母、数字、空格及 .()-+/·")
+                    .font(.system(size: 10)).foregroundStyle(.red)
+            }
+            if submittingAdd {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在校验并登记账号，首次可能需要约 1 分钟…")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                Button("取消") { closeAddForm() }.disabled(busy)
+                Button("确认添加") { Task { await submitAdd(providerID) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || trimmedDir.isEmpty || aliasInvalid)
+            }
+        }
+        .padding(7)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
     }
 
     private func section(_ provider: AccountDirectory) -> some View {
@@ -114,14 +219,36 @@ struct AccountManagerView: View {
         let isolationFailed = provider.error == "isolation_unverified" ||
             (!provider.members.isEmpty && provider.quota.isolation_verified == false)
         let mode = isolationFailed ? "逐号查看" : (channels.first?.accountModeLabel ?? provider.capability.label)
+        let supportsAddRemove = canAddRemove(provider)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(meta?.displayName ?? provider.providerID).fontWeight(.semibold)
-                Spacer()
-                Text(mode).foregroundStyle(.secondary).font(.system(size: 10))
+                Spacer(minLength: 4)
+                Text(mode).foregroundStyle(.secondary).font(.system(size: 10)).lineLimit(1)
+                if supportsAddRemove {
+                    Button("+ 添加账号") {
+                        if addingProvider == provider.providerID {
+                            closeAddForm()
+                        } else {
+                            editing = nil
+                            confirmingRemove = nil
+                            message = nil
+                            messageIsError = false
+                            addingProvider = provider.providerID
+                            newDirectory = defaultDirectory(for: provider.providerID)
+                            newAlias = ""
+                        }
+                    }
+                    .disabled(busy)
+                }
             }
-            Text(provider.quota.supports_add_remove == true ? "本地来源 · 可通过 ai-quota-daemon 添加或移除账号" : "本地来源 · 账号由来源管理")
+            Text(supportsAddRemove
+                 ? "支持多账号隔离 · 点击右上「+ 添加账号」登记目录"
+                 : "当前仅支持单账号（由本地来源自动读取）")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
+            if supportsAddRemove && addingProvider == provider.providerID {
+                addAccountForm(for: provider.providerID)
+            }
             if isolationFailed { Text("隔离未证") }
             else if provider.failed { Text("账号列表异常，请重试") }
             else if provider.members.isEmpty && !provider.standalone && channels.isEmpty { Text("暂无账号") }
@@ -135,6 +262,7 @@ struct AccountManagerView: View {
                            channels: [ChannelQuota]) -> some View {
         let id = provider.providerID + "/" + member.id
         let name = member.name.label(among: provider.members.map(\.name))
+        let supportsAddRemove = canAddRemove(provider)
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 if editing == id {
@@ -142,13 +270,32 @@ struct AccountManagerView: View {
                     Button("取消") { editing = nil }
                     Button("保存") { Task { await save(provider.providerID, key: member.id) } }
                         .disabled(!alias.isEmpty && AccountText.safe(alias) == nil)
+                } else if confirmingRemove == id {
+                    Text(name).fontWeight(.medium).truncationMode(.middle).help(name)
+                    Spacer(minLength: 2)
+                    Button("确认移除", role: .destructive) {
+                        Task { await remove(provider.providerID, key: member.id) }
+                    }
+                    Button("取消") { confirmingRemove = nil }
                 } else {
                     Text(name).fontWeight(.medium).truncationMode(.middle).help(name)
                     if member.removed { Text("已移除").foregroundStyle(.secondary) }
                     else if member.is_default == true { Text("默认").foregroundStyle(.secondary) }
                     Spacer(minLength: 2)
-                    Button("别名") { alias = member.name.alias ?? ""; editing = id }
-                        .help("本地来源 · " + member.id)
+                    Button("别名") {
+                        confirmingRemove = nil
+                        closeAddForm()
+                        alias = member.name.alias ?? ""
+                        editing = id
+                    }
+                    .help("本地来源 · " + member.id)
+                    if supportsAddRemove && !member.removed {
+                        Button("移除") {
+                            editing = nil
+                            closeAddForm()
+                            confirmingRemove = id
+                        }
+                    }
                 }
             }.lineLimit(1).disabled(busy)
             HStack(spacing: 6) {
@@ -191,6 +338,60 @@ struct AccountManagerView: View {
             providers[index] = updated
             editing = nil
             message = nil
-        } catch { message = "别名未确认保存，请重新读取后检查" }
+            messageIsError = false
+        } catch {
+            message = "别名未确认保存，请重新读取后检查"
+            messageIsError = true
+        }
+    }
+
+    @MainActor private func submitAdd(_ providerID: String) async {
+        guard !busy else { return }
+        busy = true
+        submittingAdd = true
+        message = nil
+        messageIsError = false
+        defer {
+            submittingAdd = false
+            busy = false
+        }
+        let trimmedAlias = newAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let updated = try await loader.addAccount(
+                provider: providerID,
+                directory: newDirectory,
+                alias: trimmedAlias.isEmpty ? nil : trimmedAlias
+            )
+            if let index = providers.firstIndex(where: { $0.providerID == providerID }) {
+                providers[index] = updated
+            }
+            closeAddForm()
+            message = nil
+            messageIsError = false
+        } catch {
+            message = error.localizedDescription
+            messageIsError = true
+        }
+    }
+
+    @MainActor private func remove(_ providerID: String, key: String) async {
+        guard !busy else { return }
+        busy = true
+        message = nil
+        messageIsError = false
+        defer { busy = false }
+        do {
+            let updated = try await loader.removeAccount(provider: providerID, key: key)
+            if let index = providers.firstIndex(where: { $0.providerID == providerID }) {
+                providers[index] = updated
+            }
+            confirmingRemove = nil
+            message = nil
+            messageIsError = false
+        } catch {
+            confirmingRemove = nil
+            message = error.localizedDescription
+            messageIsError = true
+        }
     }
 }
