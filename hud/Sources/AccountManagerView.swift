@@ -60,6 +60,10 @@ struct AccountManagerView: View {
     @State private var addingProvider: String?
     @State private var newDirectory = ""
     @State private var newAlias = ""
+    @State private var showAdvancedImport = false
+    @State private var browserLoginProvider: String?
+    @State private var waitingTerminalProvider: String?
+    @State private var terminalBaselineKeys: Set<String> = []
     @State private var confirmingRemove: String?
     @State private var submittingAdd = false
     @State private var busy = false
@@ -72,6 +76,12 @@ struct AccountManagerView: View {
     private var activeProviders: [DaemonProviderMeta] {
         let ids = Set(loader.widget?.channels.map(\.id) ?? [])
         return registry.filter { $0.detected || !ids.isDisjoint(with: $0.channelIDs) }
+    }
+
+    private var widgetAccountSignature: [String] {
+        (loader.widget?.channels ?? []).flatMap { channel in
+            channel.accounts.map { "\(channel.id):\($0.id):\($0.isDefault)" }
+        }
     }
 
     var body: some View {
@@ -99,6 +109,21 @@ struct AccountManagerView: View {
         }
         .font(.system(size: 12)).controlSize(.small)
         .task(id: activeProviders.map(\.id)) { await reload() }
+        .onChange(of: widgetAccountSignature) { _, _ in
+            Task { await pollAccountsSilently() }
+        }
+        .task(id: waitingTerminalProvider) {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                await pollAccountsSilently()
+            }
+        }
+        .onDisappear {
+            if browserLoginProvider != nil {
+                loader.cancelBrowserLogin()
+            }
+        }
     }
 
     @MainActor private func reload() async {
@@ -139,6 +164,7 @@ struct AccountManagerView: View {
         addingProvider = nil
         newDirectory = ""
         newAlias = ""
+        showAdvancedImport = false
     }
 
     private func chooseDirectory(defaultPath: String) {
@@ -176,37 +202,76 @@ struct AccountManagerView: View {
         let trimmedDir = newDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedAlias = newAlias.trimmingCharacters(in: .whitespacesAndNewlines)
         let aliasInvalid = !trimmedAlias.isEmpty && AccountText.safe(trimmedAlias) == nil
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                TextField(defaultDirectory(for: providerID), text: $newDirectory)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(busy)
-                Button("选择目录…") {
-                    chooseDirectory(defaultPath: trimmedDir.isEmpty ? defaultDirectory(for: providerID) : trimmedDir)
-                }
-                .disabled(busy)
-            }
-            TextField("别名（可选）", text: $newAlias)
+        let loggingInBrowser = browserLoginProvider == providerID
+        return VStack(alignment: .leading, spacing: 7) {
+            TextField("别名（可选，如：工作号 / 个人号）", text: $newAlias)
                 .textFieldStyle(.roundedBorder)
                 .disabled(busy)
             if aliasInvalid {
                 Text("别名仅支持字母、数字、空格及 .()-+/·")
                     .font(.system(size: 10)).foregroundStyle(.red)
             }
-            if submittingAdd {
-                HStack(spacing: 5) {
+            if loggingInBrowser {
+                HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("正在校验并登记账号，首次可能需要约 1 分钟…")
+                    Text("已在浏览器打开登录页，完成授权后自动显示…")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("取消登录") { loader.cancelBrowserLogin() }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Button("网页登录") { Task { await submitBrowserLogin(providerID) } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || aliasInvalid)
+                    Button("终端登录") { Task { await submitTerminalLogin(providerID) } }
+                        .help("适合复制链接到无痕或其他浏览器窗口登录第 2 个账号")
+                        .disabled(busy || aliasInvalid)
+                    Spacer()
+                    Button("取消") { closeAddForm() }.disabled(busy)
                 }
             }
-            HStack(spacing: 6) {
-                Spacer()
-                Button("取消") { closeAddForm() }.disabled(busy)
-                Button("确认添加") { Task { await submitAdd(providerID) } }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || trimmedDir.isEmpty || aliasInvalid)
+            if showAdvancedImport {
+                Divider()
+                HStack(spacing: 6) {
+                    TextField(defaultDirectory(for: providerID), text: $newDirectory)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(busy)
+                    Button("选择目录…") {
+                        chooseDirectory(defaultPath: trimmedDir.isEmpty ? defaultDirectory(for: providerID) : trimmedDir)
+                    }
+                    .disabled(busy)
+                }
+                if submittingAdd {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在校验并登记账号，首次可能需要约 1 分钟…")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Button("收起目录导入") { showAdvancedImport = false }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .disabled(busy)
+                    Spacer()
+                    Button("确认添加") { Task { await submitAdd(providerID) } }
+                        .disabled(busy || trimmedDir.isEmpty || aliasInvalid)
+                }
+            } else {
+                Button("高级：导入已有配置目录…") {
+                    if newDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        newDirectory = defaultDirectory(for: providerID)
+                    }
+                    showAdvancedImport = true
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .disabled(busy)
             }
         }
         .padding(7)
@@ -226,7 +291,7 @@ struct AccountManagerView: View {
                 Spacer(minLength: 4)
                 Text(mode).foregroundStyle(.secondary).font(.system(size: 10)).lineLimit(1)
                 if supportsAddRemove {
-                    Button("+ 添加账号") {
+                    Button("+ 登录账号") {
                         if addingProvider == provider.providerID {
                             closeAddForm()
                         } else {
@@ -235,17 +300,33 @@ struct AccountManagerView: View {
                             message = nil
                             messageIsError = false
                             addingProvider = provider.providerID
-                            newDirectory = defaultDirectory(for: provider.providerID)
+                            newDirectory = ""
                             newAlias = ""
+                            showAdvancedImport = false
                         }
                     }
                     .disabled(busy)
                 }
             }
             Text(supportsAddRemove
-                 ? "支持多账号隔离 · 点击右上「+ 添加账号」登记目录"
+                 ? "支持多账号隔离 · 点击「+ 登录账号」通过网页或终端授权"
                  : "当前仅支持单账号（由本地来源自动读取）")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
+            if supportsAddRemove && waitingTerminalProvider == provider.providerID {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("已打开终端登录窗口，在终端完成授权后此处将自动刷新")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("关闭") {
+                        waitingTerminalProvider = nil
+                        terminalBaselineKeys = []
+                    }
+                }
+                .padding(6)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+            }
             if supportsAddRemove && addingProvider == provider.providerID {
                 addAccountForm(for: provider.providerID)
             }
@@ -341,6 +422,113 @@ struct AccountManagerView: View {
             messageIsError = false
         } catch {
             message = "别名未确认保存，请重新读取后检查"
+            messageIsError = true
+        }
+    }
+
+    @MainActor private func pollAccountsSilently() async {
+        guard !Task.isCancelled, !busy, editing == nil, confirmingRemove == nil else { return }
+        let targets = activeProviders
+        guard !targets.isEmpty else { return }
+        var updated: [AccountDirectory] = []
+        for provider in targets {
+            guard !Task.isCancelled else { return }
+            if let dir = try? await loader.accounts(provider: provider.id) {
+                updated.append(dir)
+            }
+        }
+        guard !Task.isCancelled, !busy, editing == nil, confirmingRemove == nil, !updated.isEmpty else { return }
+        let updatedByProvider = Dictionary(uniqueKeysWithValues: updated.map { ($0.providerID, $0) })
+        let previousByProvider = Dictionary(uniqueKeysWithValues: providers.map { ($0.providerID, $0) })
+        var merged = providers
+        var listChanged = false
+        var refreshedSnapshot = false
+        for dir in updated {
+            let newSig = dir.members.map { "\($0.id):\($0.alias ?? ""):\($0.is_default ?? false):\($0.state ?? "")" }
+            let oldSig = previousByProvider[dir.providerID]?.members.map {
+                "\($0.id):\($0.alias ?? ""):\($0.is_default ?? false):\($0.state ?? "")"
+            }
+            if oldSig != newSig {
+                listChanged = true
+                if let index = merged.firstIndex(where: { $0.providerID == dir.providerID }) {
+                    merged[index] = dir
+                } else {
+                    merged.append(dir)
+                }
+            }
+            let newKeys = Set(dir.members.map(\.id))
+            if waitingTerminalProvider == dir.providerID && newKeys != terminalBaselineKeys {
+                waitingTerminalProvider = nil
+                terminalBaselineKeys = []
+                message = "已检测到新账号并自动刷新"
+                messageIsError = false
+                refreshedSnapshot = true
+            }
+        }
+        // Only drop providers when every active provider responded cleanly.
+        if updated.count == targets.count {
+            let targetIDs = Set(targets.map(\.id))
+            if merged.contains(where: { !targetIDs.contains($0.providerID) }) {
+                merged = targets.compactMap { updatedByProvider[$0.id] }
+                listChanged = true
+            }
+        }
+        if listChanged {
+            providers = merged
+            if refreshedSnapshot || waitingTerminalProvider == nil {
+                loader.refresh()
+            }
+        }
+    }
+
+    @MainActor private func submitBrowserLogin(_ providerID: String) async {
+        guard !busy else { return }
+        busy = true
+        browserLoginProvider = providerID
+        waitingTerminalProvider = nil
+        terminalBaselineKeys = []
+        message = nil
+        messageIsError = false
+        defer {
+            browserLoginProvider = nil
+            busy = false
+        }
+        let trimmedAlias = newAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let updated = try await loader.loginAccountBrowser(
+                provider: providerID,
+                alias: trimmedAlias.isEmpty ? nil : trimmedAlias
+            )
+            if let index = providers.firstIndex(where: { $0.providerID == providerID }) {
+                providers[index] = updated
+            }
+            closeAddForm()
+            message = "账号登录并登记成功"
+            messageIsError = false
+        } catch {
+            message = error.localizedDescription
+            messageIsError = true
+        }
+    }
+
+    @MainActor private func submitTerminalLogin(_ providerID: String) async {
+        guard !busy else { return }
+        busy = true
+        message = nil
+        messageIsError = false
+        defer { busy = false }
+        let trimmedAlias = newAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseline = Set(providers.first(where: { $0.providerID == providerID })?.members.map(\.id) ?? [])
+        do {
+            _ = try await loader.loginAccountTerminal(
+                provider: providerID,
+                alias: trimmedAlias.isEmpty ? nil : trimmedAlias
+            )
+            terminalBaselineKeys = baseline
+            waitingTerminalProvider = providerID
+            closeAddForm()
+        } catch {
+            message = error.localizedDescription
             messageIsError = true
         }
     }

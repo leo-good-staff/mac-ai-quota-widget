@@ -230,6 +230,7 @@ struct AccountTests {
         try await regressions(dir: dir, loader: loader)
         try await refreshTimeoutRegressions(dir: dir, loader: loader)
         try await addRemoveAccountRegressions(dir: dir, session: URLSession(configuration: config))
+        try await loginFlowRegressions(dir: dir, session: URLSession(configuration: config))
         try FileManager.default.removeItem(at: url)
         loader.refresh()
         for _ in 0..<100 where loader.widget != nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -753,6 +754,155 @@ struct AccountTests {
             precondition(error.localizedDescription.contains("不支持"))
         }
         print("Account add/remove arguments, 330s timeout policy, refresh and safe error mapping passed")
+    }
+
+    static func loginFlowRegressions(dir: URL, session: URLSession) async throws {
+        precondition(DataLoader.loginBrowserArguments(provider: "codex", alias: "  工作号  ")
+                     == ["accounts", "login", "--provider", "codex", "--method", "browser", "--alias", "工作号"])
+        precondition(DataLoader.loginBrowserArguments(provider: "codex", alias: nil)
+                     == ["accounts", "login", "--provider", "codex", "--method", "browser"])
+        precondition(DataLoader.loginBrowserArguments(provider: "codex", alias: "   ")
+                     == ["accounts", "login", "--provider", "codex", "--method", "browser"])
+        precondition(DataLoader.loginBrowserArguments(provider: "codex", alias: "bad@example.invalid") == nil)
+        precondition(DataLoader.loginTerminalArguments(provider: "antigravity", alias: "备用")
+                     == ["accounts", "login", "--provider", "antigravity", "--method", "terminal", "--alias", "备用"])
+        precondition(DataLoader.loginTerminalArguments(provider: "kimi", alias: nil) == nil)
+        precondition(DataLoader.loginBrowserArguments(provider: "minimax", alias: nil) == nil)
+
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "login", "--provider", "codex", "--method", "browser"]) == 330)
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "login", "--provider", "codex", "--method", "terminal"]) == 15)
+        precondition(DataLoader.accountCommandTimeout(for: ["accounts", "login", "--provider", "antigravity"]) == 330)
+
+        let root = dir.appendingPathComponent("login-flow")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let snapshotURL = root.appendingPathComponent("quota-snapshot.json")
+        let initialSnapshot = #"""
+        {"schema_version":2,"channels":[
+          {"id":"codex","name":"Codex","provider":"codex","detected":true,"account_key":"acc_a",
+           "gauges":[{"period":"周","remaining_pct":50}],"accounts":[
+             {"account_key":"acc_a","alias":"主号","is_default":true,"gauges":[{"period":"周","remaining_pct":50}]}]}
+        ]}
+        """#
+        let loggedInSnapshot = #"""
+        {"schema_version":2,"channels":[
+          {"id":"codex","name":"Codex","provider":"codex","detected":true,"account_key":"acc_a",
+           "gauges":[{"period":"周","remaining_pct":50}],"accounts":[
+             {"account_key":"acc_a","alias":"主号","is_default":true,"gauges":[{"period":"周","remaining_pct":50}]},
+             {"account_key":"acc_b","alias":"工作号","is_default":false,"gauges":[{"period":"周","remaining_pct":88}]}]}
+        ]}
+        """#
+        try Data(initialSnapshot.utf8).write(to: snapshotURL)
+        try Data(loggedInSnapshot.utf8).write(to: root.appendingPathComponent("logged-in.json"))
+
+        let modeFile = root.appendingPathComponent("mode")
+        let pidFile = root.appendingPathComponent("login.pid")
+        let stub = root.appendingPathComponent("daemon")
+        let stubScript = #"""
+        #!/bin/sh
+        dir="$(dirname "$0")"
+        mode="$(cat "$dir/mode" 2>/dev/null || echo ok)"
+        case "$mode" in
+          ok)
+            case "$*" in
+              "accounts login --provider codex --method browser --alias 工作号 --json")
+                cp "$dir/logged-in.json" "$dir/quota-snapshot.json"
+                echo '{"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,"used_default":false,"quota_refreshed":true,"accounts":[{"account_key":"acc_a","alias":"主号","is_default":true},{"account_key":"acc_b","alias":"工作号","is_default":false}]}'
+                exit 0 ;;
+              "accounts login --provider antigravity --method terminal --alias 备用 --json")
+                echo '{"provider_id":"antigravity","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,"launched":true,"method":"terminal","accounts":[],"accounts_error":null}'
+                exit 0 ;;
+              *)
+                echo '{"accounts":[],"accounts_error":"invalid_request"}'
+                exit 2 ;;
+            esac ;;
+          hang)
+            echo "$$" > "$dir/login.pid"
+            sleep 30 &
+            child=$!
+            trap 'kill "$child" 2>/dev/null || true; echo "{\"provider_id\":\"codex\",\"accounts\":[],\"accounts_error\":\"login_cancelled\"}"; exit 2' TERM
+            wait "$child"
+            exit 143 ;;
+          not_launched)
+            echo '{"provider_id":"antigravity","launched":false,"accounts":[],"accounts_error":null}'
+            exit 0 ;;
+          err:*)
+            code="${mode#err:}"
+            echo '{"provider_id":"codex","accounts":[],"accounts_error":"'"$code"'","message":"leak@example.invalid sk-secret1234567890abcdef"}'
+            exit 2 ;;
+          *)
+            exit 2 ;;
+        esac
+        """#
+        try Data(stubScript.utf8).write(to: stub)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+
+        let loader = DataLoader(quotaURL: snapshotURL, manualSnapshotURL: root.appendingPathComponent("empty"),
+                                pacingConfigURL: root.appendingPathComponent("pacing.json"),
+                                injectedSession: session, accountTool: stub.path)
+        defer { loader.stop() }
+        loader.refresh()
+        for _ in 0..<100 where loader.widget == nil { try await Task.sleep(for: .milliseconds(20)) }
+
+        try Data("ok".utf8).write(to: modeFile)
+        let loggedIn = try await loader.loginAccountBrowser(provider: "codex", alias: "工作号")
+        precondition(loggedIn.providerID == "codex" && loggedIn.members.map(\.id) == ["acc_a", "acc_b"])
+        for _ in 0..<100 where loader.widget?.channels.first?.accounts.contains(where: { $0.id == "acc_b" }) != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(loader.widget?.channels.first?.accounts.map(\.id) == ["acc_a", "acc_b"])
+
+        let launched = try await loader.loginAccountTerminal(provider: "antigravity", alias: "备用")
+        precondition(launched)
+
+        try Data("not_launched".utf8).write(to: modeFile)
+        do {
+            _ = try await loader.loginAccountTerminal(provider: "antigravity", alias: "备用")
+            fatalError("expected launch_failed when launched=false")
+        } catch {
+            precondition(error.localizedDescription.contains("终端"))
+        }
+
+        // Cancel an active browser login and verify SIGTERM terminates the daemon stub cleanly.
+        try Data("hang".utf8).write(to: modeFile)
+        let loginTask = Task {
+            try await loader.loginAccountBrowser(provider: "codex", alias: "取消")
+        }
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: pidFile.path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(FileManager.default.fileExists(atPath: pidFile.path), "browser login stub did not start")
+        loader.cancelBrowserLogin()
+        do {
+            _ = try await loginTask.value
+            fatalError("expected login_cancelled after cancelBrowserLogin")
+        } catch {
+            precondition(error.localizedDescription.contains("取消"), "got \(error.localizedDescription)")
+        }
+
+        for (code, expected) in [
+            ("login_cancelled", "取消"),
+            ("login_failed", "登录"),
+            ("launch_failed", "终端"),
+            ("identity_conflict", "重复"),
+            ("timeout", "超时"),
+            ("source_missing", "不存在"),
+        ] {
+            try Data("err:\(code)".utf8).write(to: modeFile)
+            do {
+                _ = try await loader.loginAccountBrowser(provider: "codex", alias: "工作号")
+                fatalError("expected failure for \(code)")
+            } catch {
+                let text = error.localizedDescription
+                precondition(text.contains(expected), "code \(code) got \(text)")
+                precondition(!text.contains("leak@example.invalid") && !text.contains("sk-secret"), "leaked text for \(code)")
+            }
+        }
+
+        let managerSource = try String(contentsOfFile: "Sources/AccountManagerView.swift", encoding: .utf8)
+        for token in ["+ 登录账号", "网页登录", "终端登录", "取消登录", "高级：导入已有配置目录…"] {
+            precondition(managerSource.contains(token), "AccountManagerView missing \(token)")
+        }
+        print("Account browser/terminal login, cancellation, and UI flow checks passed")
     }
 
     static func preview(_ loader: DataLoader, pools: AOPoolsPayload, prefix: String) async throws {

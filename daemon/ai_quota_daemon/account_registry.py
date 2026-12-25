@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 from typing import Any
 
 from .credentials import (
@@ -58,8 +59,76 @@ _PUBLIC_KEYS: tuple[str, ...] = (
 )
 
 
+_SLOT_NAME_RE = re.compile(r"^slot-[0-9a-f]{12}$")
+
+
 def local_registry_path(home: Path, provider: str) -> Path:
     return get_config_dir(home) / "accounts" / provider / "local-registry.json"
+
+
+def managed_homes_dir(home: Path, provider: str) -> Path:
+    return get_config_dir(home) / "accounts" / provider / "homes"
+
+
+def managed_tmp_dir(home: Path, provider: str) -> Path:
+    return get_config_dir(home) / "accounts" / provider / "tmp"
+
+
+def create_login_slot(home: Path, provider: str) -> Path:
+    homes = managed_homes_dir(home, provider)
+    ensure_private_dir(homes.parent.parent)
+    ensure_private_dir(homes.parent)
+    ensure_private_dir(homes)
+    for _ in range(16):
+        candidate = homes / f"slot-{secrets.token_hex(6)}"
+        try:
+            candidate.mkdir(mode=0o700, exist_ok=False)
+            os.chmod(candidate, 0o700)
+            return candidate
+        except FileExistsError:
+            continue
+    raise OSError("failed to allocate unique login slot directory")
+
+
+def is_managed_slot_path(path: Path | str, home: Path, provider: str) -> bool:
+    """Return True iff path is a direct, non-symlink slot-* child of accounts/<provider>/homes/."""
+    try:
+        raw = Path(path).expanduser()
+        if not raw.is_absolute() or raw.is_symlink():
+            return False
+        homes_root = managed_homes_dir(home, provider).resolve(strict=False)
+        parent_resolved = raw.parent.resolve(strict=False)
+        target = raw.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if is_forbidden_ao_path(target, home):
+        return False
+    return (
+        parent_resolved == homes_root
+        and target.parent == homes_root
+        and _SLOT_NAME_RE.fullmatch(target.name) is not None
+    )
+
+
+def remove_managed_slot(home: Path, provider: str, target: dict[str, Any] | Path | str) -> bool:
+    """Delete a managed homes/slot-* directory safely; never touch external or default dirs."""
+    if isinstance(target, dict):
+        expected_kind = "codex_home" if provider == "codex" else ("gemini_dir" if provider == "antigravity" else None)
+        if expected_kind is None or target.get("kind") != expected_kind:
+            return False
+        raw_path = target.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return False
+    else:
+        raw_path = target
+    if not is_managed_slot_path(raw_path, home, provider):
+        return False
+    resolved = Path(raw_path).expanduser().resolve(strict=False)
+    try:
+        shutil.rmtree(resolved)
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def legacy_registry_path(home: Path, provider: str) -> Path:

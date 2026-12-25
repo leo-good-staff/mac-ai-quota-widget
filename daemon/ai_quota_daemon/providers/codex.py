@@ -26,6 +26,7 @@ from ..account_registry import (
     local_registry_path,
     make_claim_digest,
     new_member_entry,
+    remove_managed_slot,
     resolve_locator_path,
     safe_label,
 )
@@ -605,7 +606,10 @@ class CodexAccountAdapter:
     def remove_account_cache(self, home: Path, locator: dict[str, Any]) -> None:
         codex_home = resolve_locator_path(locator, home)
         if codex_home is not None:
-            shutil.rmtree(self._cache_path(home, codex_home))
+            cache = self._cache_path(home, codex_home)
+            if cache.exists():
+                shutil.rmtree(cache)
+        remove_managed_slot(home, "codex", locator)
 
     def check_isolation_canary(self, timeout: float, home: Path | None = None) -> tuple[bool, str | None]:
         codex_bin = find_executable("codex", home, env_var="CODEX_BIN")
@@ -689,6 +693,21 @@ class CodexAccountAdapter:
                 def_probe = self._probe_with_cache(codex_bin, home, default_path, timeout)
                 if def_probe.get("consistent_identity"):
                     if def_probe["claim_digest"] == probed["claim_digest"]:
+                        if spec.get("collapse_matching_default"):
+                            return [
+                                new_member_entry(
+                                    source_kind="local_native",
+                                    locator={"kind": "codex_default"},
+                                    org_id=def_probe.get("org_id"),
+                                    org_name=def_probe.get("org_name"),
+                                    account_fp8=def_probe["account_fp8"],
+                                    claim_digest=def_probe["claim_digest"],
+                                    identity_verified=True,
+                                    is_default=True,
+                                    alias=str(spec.get("alias") or ""),
+                                    state="active",
+                                )
+                            ], None, True, None
                         return [], "identity_conflict", False, "默认目录与指定目录返回相同规范身份，拒绝重复登记"
                     to_add.append(
                         new_member_entry(

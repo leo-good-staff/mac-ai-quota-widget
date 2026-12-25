@@ -19,6 +19,7 @@ from ..account_registry import (
     local_registry_path,
     make_claim_digest,
     new_member_entry,
+    remove_managed_slot,
     resolve_locator_path,
 )
 from ..base import WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
@@ -260,6 +261,7 @@ def _agy_env(gemini_dir: Path | None) -> dict[str, str]:
     if gemini_dir is not None:
         env.update({
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+            "GEMINI_CLI_HOME": str(gemini_dir),
             "GEMINI_HOME": str(gemini_dir),
         })
     return env
@@ -396,6 +398,9 @@ class AntigravityAccountAdapter:
     def inspect_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
         return self.fetch_account(entry, home, timeout)
 
+    def remove_account_cache(self, home: Path, locator: dict[str, Any]) -> None:
+        remove_managed_slot(home, "antigravity", locator)
+
     def fetch_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
         target_dir = resolve_locator_path(entry["locator"], home)
         if target_dir is None or not target_dir.is_dir():
@@ -442,6 +447,21 @@ class AntigravityAccountAdapter:
                 default_probe = _probe_gemini_dir(agy_bin, default_path, timeout, default_login=True)
                 if default_probe.get("consistent_identity"):
                     if default_probe["claim_digest"] == probed["claim_digest"]:
+                        if spec.get("collapse_matching_default"):
+                            return [
+                                new_member_entry(
+                                    source_kind="local_native",
+                                    locator={"kind": "gemini_default"},
+                                    org_id=None,
+                                    org_name=None,
+                                    account_fp8=default_probe["account_fp8"],
+                                    claim_digest=default_probe["claim_digest"],
+                                    identity_verified=True,
+                                    is_default=True,
+                                    alias=str(spec.get("alias") or ""),
+                                    state="active",
+                                )
+                            ], None, True, None
                         return [], "identity_conflict", False, "默认目录与指定目录返回相同规范身份，拒绝重复登记"
                     to_add.append(new_member_entry(
                         source_kind="local_native", locator={"kind": "gemini_default"},

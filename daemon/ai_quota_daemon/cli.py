@@ -12,6 +12,7 @@ import sys
 import time
 from typing import Any, Sequence
 
+from .account_login import complete_login, login_browser, login_terminal
 from .account_runtime import RevocationError, account_command
 from .config import (
     DaemonConfigError,
@@ -151,7 +152,19 @@ def _cmd_refresh_now(args: argparse.Namespace) -> int:
 def _cmd_accounts(args: argparse.Namespace) -> int:
     try:
         plugin, = filter_plugins(default_plugins(), args.provider)
-        if args.action in ("list", "add"):
+        if args.action == "login":
+            if args.method == "terminal":
+                result = login_terminal(
+                    plugin,
+                    resolve_home(),
+                    resolve_daemon_executable(),
+                    alias=args.alias,
+                )
+            else:
+                result = login_browser(plugin, resolve_home(), alias=args.alias)
+        elif args.action == "complete-login":
+            result = complete_login(plugin, resolve_home(), args.slot, alias=args.alias)
+        elif args.action in ("list", "add"):
             result = account_command(
                 plugin,
                 resolve_home(),
@@ -179,13 +192,19 @@ def _cmd_accounts(args: argparse.Namespace) -> int:
             "registry_invalid", "parse", "revocation_snapshot_failed",
             "revocation_failed", "revocation_registry_failed",
             "isolation_unverified", "identity_conflict", "identity_unknown",
-            "invalid_codex_home", "forbidden_path", "source_missing",
+            "invalid_codex_home", "invalid_gemini_dir", "forbidden_path", "source_missing",
             "source_unavailable", "auth_blocked", "timeout",
             "account_missing", "invalid_alias", "unsupported",
+            "login_cancelled", "login_failed", "launch_failed",
         ) else "invalid_request"
         result = {"accounts": [], "accounts_error": error}
-    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     failed = "provider_id" not in result or (args.action != "list" and result["accounts_error"])
+    if args.action == "complete-login" and not args.json:
+        text = result.get("message") or (result.get("accounts_error") if failed else "账号登录并登记成功")
+        stream = sys.stderr if failed else sys.stdout
+        stream.write(f"{text}\n")
+        return 2 if failed else 0
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     return 2 if failed else 0
 
 
@@ -362,10 +381,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ref.set_defaults(func=_cmd_refresh_now)
 
     accounts = sub.add_parser("accounts", help="Inspect or manage independent local accounts")
-    accounts.add_argument("action", choices=("list", "alias", "add", "remove", "default"))
+    accounts.add_argument("action", choices=("list", "alias", "add", "remove", "default", "login", "complete-login"))
     accounts.add_argument("--provider", required=True)
     accounts.add_argument("--account")
     accounts.add_argument("--alias")
+    accounts.add_argument("--method", choices=("browser", "terminal"), default="browser",
+                          help="Login flow method for `accounts login`")
+    accounts.add_argument("--slot", help="Managed login slot directory for `accounts complete-login`")
     accounts.add_argument("--codex-home", help="Explicit CODEX_HOME directory for isolated Codex account")
     accounts.add_argument("--gemini-dir", help="Explicit Gemini directory for isolated Antigravity account")
     accounts.add_argument("--json", action="store_true")

@@ -351,6 +351,7 @@ def _commit_member_change(plugin, home: Path, path: Path, key: str | None, resul
 def account_command(
     plugin, home: Path, action: str, key: str | None = None, alias: str | None = None,
     *, codex_home: str | None = None, gemini_dir: str | None = None,
+    collapse_matching_default: bool = False,
 ) -> dict[str, Any]:
     """Execute accounts CLI action. Only alias/remove/default callers hold refresh-now.lock.
 
@@ -429,7 +430,12 @@ def account_command(
         add_timeout = active_config.timeout_for(plugin.provider_id, default_timeout=plugin.default_timeout)
         new_entries, add_err, iso_ok, message = adapter.prepare_add(
             home,
-            {"codex_home": codex_home, "gemini_dir": gemini_dir, "alias": alias_val},
+            {
+                "codex_home": codex_home,
+                "gemini_dir": gemini_dir,
+                "alias": alias_val,
+                "collapse_matching_default": bool(collapse_matching_default),
+            },
             existing or [],
             add_timeout,
         )

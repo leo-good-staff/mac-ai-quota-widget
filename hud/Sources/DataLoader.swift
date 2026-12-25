@@ -13,6 +13,12 @@ enum AccountOperationError: LocalizedError, Equatable {
         switch code {
         case "locked":
             text = "正在刷新配额，请稍后再试"
+        case "login_cancelled":
+            text = "已取消登录"
+        case "login_failed":
+            text = "登录未完成或已退出，请重试"
+        case "launch_failed":
+            text = "无法打开终端窗口，请重试"
         case "auth_required", "auth_blocked":
             text = "该目录未登录或登录态已失效，请先完成登录"
         case "duplicate_account", "conflict", "identity_conflict":
@@ -22,7 +28,7 @@ enum AccountOperationError: LocalizedError, Equatable {
         case "identity_unknown":
             text = "无法确认该目录的账号身份，请检查登录态"
         case "timeout":
-            text = "校验超时，请稍后重试"
+            text = "登录或校验超时，请稍后重试"
         case "invalid_path", "invalid_codex_home", "invalid_gemini_dir":
             text = "目录路径无效，请选择有效的账号目录"
         case "forbidden_path":
@@ -94,6 +100,8 @@ final class DataLoader: ObservableObject {
         accountErrors[channel]?[key]
     }
     private let accountTool: String
+    private let activeLoginLock = NSLock()
+    private var activeLoginHandle: ActiveLoginProcess?
     private let accountViews: AccountViewStore
     private let quotaURL: URL
     private let snapshotURL: URL?
@@ -353,13 +361,40 @@ final class DataLoader: ObservableObject {
         return args
     }
 
+    private static func loginArguments(provider: String, method: String, alias: String?) -> [String]? {
+        guard provider == "codex" || provider == "antigravity" else { return nil }
+        var args = ["accounts", "login", "--provider", provider, "--method", method]
+        if let trimmedAlias = alias?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedAlias.isEmpty {
+            guard let safeAlias = AccountText.safe(trimmedAlias) else { return nil }
+            args += ["--alias", safeAlias]
+        }
+        return args
+    }
+
+    static func loginBrowserArguments(provider: String, alias: String?) -> [String]? {
+        loginArguments(provider: provider, method: "browser", alias: alias)
+    }
+
+    static func loginTerminalArguments(provider: String, alias: String?) -> [String]? {
+        loginArguments(provider: provider, method: "terminal", alias: alias)
+    }
+
     static func removeAccountArguments(provider: String, key: String) -> [String] {
         ["accounts", "remove", "--provider", provider, "--account", key]
     }
 
     static func accountCommandTimeout(for arguments: [String]) -> TimeInterval {
-        if arguments.count >= 2 && arguments[0] == "accounts" && arguments[1] == "add" {
-            return 330
+        if arguments.count >= 2 && arguments[0] == "accounts" {
+            if arguments[1] == "add" { return 330 }
+            if arguments[1] == "login" {
+                if let idx = arguments.firstIndex(of: "--method"),
+                   idx + 1 < arguments.count,
+                   arguments[idx + 1] == "terminal" {
+                    return 15
+                }
+                return 330
+            }
         }
         return 60
     }
@@ -428,7 +463,53 @@ final class DataLoader: ObservableObject {
         }
     }
 
-    private func runAccountProcess(_ arguments: [String], timeoutSeconds: TimeInterval) async throws -> ProcessOutput {
+    private final class ActiveLoginProcess: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        func attach(_ proc: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            process = proc
+            return true
+        }
+
+        func cancel() {
+            lock.lock()
+            let proc = process
+            cancelled = true
+            lock.unlock()
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
+        }
+
+        func wasCancelled() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func detach() {
+            lock.lock()
+            process = nil
+            lock.unlock()
+        }
+    }
+
+    private struct TerminalLoginLaunch: Decodable {
+        let provider_id: String
+        let launched: Bool?
+        let accounts_error: String?
+    }
+
+    private func runAccountProcess(
+        _ arguments: [String],
+        timeoutSeconds: TimeInterval,
+        cancelHandle: ActiveLoginProcess? = nil
+    ) async throws -> ProcessOutput {
         let job = Process()
         job.executableURL = URL(fileURLWithPath: accountTool)
         job.arguments = arguments + ["--json"]
@@ -437,6 +518,10 @@ final class DataLoader: ObservableObject {
         job.standardInput = FileHandle.nullDevice
         job.standardOutput = outPipe
         job.standardError = errPipe
+
+        if let cancelHandle, !cancelHandle.attach(job) {
+            return ProcessOutput(status: -1, stdout: Data(), stderr: Data(), timedOut: false)
+        }
 
         let group = DispatchGroup()
         let resultBox = ProcessResultBox()
@@ -453,6 +538,7 @@ final class DataLoader: ObservableObject {
             try job.run()
         } catch {
             job.terminationHandler = nil
+            cancelHandle?.detach()
             group.leave()
             throw error
         }
@@ -478,6 +564,7 @@ final class DataLoader: ObservableObject {
             group.notify(queue: .global(qos: .userInitiated)) {
                 let timedOut = timeoutState.markFinished()
                 timeout.cancel()
+                cancelHandle?.detach()
                 continuation.resume(returning: resultBox.snapshot(timedOut: timedOut))
             }
         }
@@ -509,6 +596,71 @@ final class DataLoader: ObservableObject {
         return try await performAccountMutation(provider: provider, arguments: args, isAdd: true)
     }
 
+    private func acquireActiveLogin(_ handle: ActiveLoginProcess) -> Bool {
+        activeLoginLock.withLock {
+            guard activeLoginHandle == nil else { return false }
+            activeLoginHandle = handle
+            return true
+        }
+    }
+
+    private func releaseActiveLogin(_ handle: ActiveLoginProcess) {
+        activeLoginLock.withLock {
+            if activeLoginHandle === handle { activeLoginHandle = nil }
+        }
+    }
+
+    func cancelBrowserLogin() {
+        let handle = activeLoginLock.withLock { activeLoginHandle }
+        handle?.cancel()
+    }
+
+    func loginAccountBrowser(provider: String, alias: String?) async throws -> AccountDirectory {
+        guard let args = Self.loginBrowserArguments(provider: provider, alias: alias) else {
+            let code = (provider == "codex" || provider == "antigravity") ? "invalid_alias" : "unsupported"
+            throw AccountOperationError.from(code: code, isAdd: true)
+        }
+        let handle = ActiveLoginProcess()
+        guard acquireActiveLogin(handle) else {
+            throw AccountOperationError.from(code: "locked", isAdd: true)
+        }
+        defer { releaseActiveLogin(handle) }
+        return try await performAccountMutation(provider: provider, arguments: args, isAdd: true, cancelHandle: handle)
+    }
+
+    @discardableResult
+    func loginAccountTerminal(provider: String, alias: String?) async throws -> Bool {
+        guard let args = Self.loginTerminalArguments(provider: provider, alias: alias) else {
+            let code = (provider == "codex" || provider == "antigravity") ? "invalid_alias" : "unsupported"
+            throw AccountOperationError.from(code: code, isAdd: true)
+        }
+        let timeoutSeconds = Self.accountCommandTimeout(for: args)
+        let output: ProcessOutput
+        do {
+            output = try await runAccountProcess(args, timeoutSeconds: timeoutSeconds)
+        } catch {
+            throw AccountOperationError.from(code: "source_missing", isAdd: true)
+        }
+        if output.timedOut {
+            throw AccountOperationError.from(code: "timeout", isAdd: true)
+        }
+        if let code = Self.parseAccountErrorCode(stdout: output.stdout, stderr: output.stderr) {
+            throw AccountOperationError.from(code: code, isAdd: true)
+        }
+        guard output.status == 0 else {
+            throw AccountOperationError.from(code: "launch_failed", isAdd: true)
+        }
+        guard let launch = try? JSONDecoder().decode(TerminalLoginLaunch.self, from: output.stdout),
+              launch.provider_id == provider,
+              launch.launched == true else {
+            throw AccountOperationError.from(code: "launch_failed", isAdd: true)
+        }
+        if let error = launch.accounts_error, !error.isEmpty {
+            throw AccountOperationError.from(code: error, isAdd: true)
+        }
+        return true
+    }
+
     func removeAccount(provider: String, key: String) async throws -> AccountDirectory {
         guard AccountText.key(key) != nil else {
             throw AccountOperationError.from(code: "account_missing", isAdd: false)
@@ -517,13 +669,24 @@ final class DataLoader: ObservableObject {
         return try await performAccountMutation(provider: provider, arguments: args, isAdd: false)
     }
 
-    private func performAccountMutation(provider: String, arguments: [String], isAdd: Bool) async throws -> AccountDirectory {
+    private func performAccountMutation(
+        provider: String,
+        arguments: [String],
+        isAdd: Bool,
+        cancelHandle: ActiveLoginProcess? = nil
+    ) async throws -> AccountDirectory {
         let timeoutSeconds = Self.accountCommandTimeout(for: arguments)
         let output: ProcessOutput
         do {
-            output = try await runAccountProcess(arguments, timeoutSeconds: timeoutSeconds)
+            output = try await runAccountProcess(arguments, timeoutSeconds: timeoutSeconds, cancelHandle: cancelHandle)
         } catch {
+            if cancelHandle?.wasCancelled() == true {
+                throw AccountOperationError.from(code: "login_cancelled", isAdd: true)
+            }
             throw AccountOperationError.from(code: "source_missing", isAdd: isAdd)
+        }
+        if cancelHandle?.wasCancelled() == true {
+            throw AccountOperationError.from(code: "login_cancelled", isAdd: true)
         }
         if output.timedOut {
             throw AccountOperationError.from(code: "timeout", isAdd: isAdd)
