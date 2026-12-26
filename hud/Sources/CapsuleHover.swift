@@ -199,7 +199,7 @@ struct CapsuleCard: View {
                 ForEach(ring.channels) { item in
                     HStack(spacing: 5) {
                         if let icons, let icon = item.icon {
-                            ChannelIcon(channelID: item.id, icons: icons, defaultIcon: icon).frame(width: 12, height: 12)
+                            ChannelIcon(channelID: item.id, icons: icons, defaultIcon: icon, size: 12)
                         }
                         marker(item.remaining)
                         Text(verbatim: item.name).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)

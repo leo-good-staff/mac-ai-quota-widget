@@ -97,8 +97,8 @@ enum AccountDirectoryRefresh {
     }
 }
 
-struct AccountDirectory: Decodable {
-    struct Member: Decodable, Identifiable {
+struct AccountDirectory: Decodable, Equatable {
+    struct Member: Decodable, Identifiable, Equatable {
         let account_key: String
         let alias: String?
         let source_kind: String?
@@ -154,6 +154,17 @@ struct AccountDirectory: Decodable {
     var failed: Bool { error != nil && !standalone }
 
     enum CodingKeys: String, CodingKey { case provider_id, accounts, accounts_error }
+
+    /// A snapshot can describe the current quota without identifying any member.
+    init(placeholderFor provider: DaemonProviderMeta) {
+        providerID = provider.id
+        members = []
+        capability = ExecutionCapability(exec_scope: nil, runtime_lock_basis: nil,
+                                         runtime_lock_verified: nil, exec_verified: nil)
+        quota = provider.quota
+        error = nil
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         providerID = try values.decode(String.self, forKey: .provider_id)

@@ -167,6 +167,7 @@ private struct ExpandedHUDSurface: ViewModifier {
 
 struct SpinningRefreshButton: View {
     let isRefreshing: Bool
+    var helpText: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -187,7 +188,7 @@ struct SpinningRefreshButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isRefreshing)
-        .help(isRefreshing ? "刷新中…" : "真实刷新全部渠道")
+        .help(helpText ?? (isRefreshing ? "刷新中…" : "真实刷新全部渠道"))
     }
 }
 
@@ -242,6 +243,7 @@ struct HUDRootView: View {
                 ToolboxView(
                     loader: loader,
                     model: toolboxModel,
+                    overview: state.overview,
                     onBack: { state.activePage = .overview },
                     onOpenTOTP: {
                         state.totpReturnPage = .toolbox
@@ -254,6 +256,7 @@ struct HUDRootView: View {
                     },
                     onLayoutChange: state.onLayoutChange
                 )
+                .environment(\.channelIcons, icons)
                 .modifier(ExpandedHUDSurface())
             } else if state.activePage == .daemonSettings {
                 DaemonSettingsView(
@@ -599,9 +602,8 @@ private struct QuotaCard<Trailing: View, Dials: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                if let icons, let channel, let icon = channel.defaultIcon {
-                    ChannelIcon(channelID: channel.id, icons: icons, defaultIcon: icon)
-                        .frame(width: 12, height: 12)
+                if let icons, let channel {
+                    ChannelIcon(channelID: channel.id, icons: icons, defaultIcon: channel.defaultIcon, size: 12)
                 }
                 Text(title)
                     .font(.system(size: 10.5, weight: .semibold))

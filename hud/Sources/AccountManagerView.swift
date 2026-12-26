@@ -51,6 +51,8 @@ extension View {
 
 struct AccountManagerView: View {
     @ObservedObject var loader: DataLoader
+    var overviewLayout = OverviewLayout()
+    @Environment(\.channelIcons) private var icons
     let onBack: () -> Void
     @State private var providers: [AccountDirectory] = []
     @State private var message: String?
@@ -68,14 +70,38 @@ struct AccountManagerView: View {
     @State private var submittingAdd = false
     @State private var busy = false
 
-    private var registry: [DaemonProviderMeta] {
-        let live = loader.widget?.providerRegistry ?? []
-        return live.isEmpty ? DaemonProviderMeta.builtInDefaults : live
+    private var channelOrder: [CardID] {
+        OverviewLayout.unique(overviewLayout.order + (loader.widget?.channels ?? []).map { .channel($0.id) })
     }
 
     private var activeProviders: [DaemonProviderMeta] {
-        let ids = Set(loader.widget?.channels.map(\.id) ?? [])
-        return registry.filter { $0.detected || !ids.isDisjoint(with: $0.channelIDs) }
+        orderedProviders(loader.activeAccountProviders)
+    }
+
+    private func orderedProviders(_ providers: [DaemonProviderMeta]) -> [DaemonProviderMeta] {
+        let order = channelOrder
+        func rank(_ provider: DaemonProviderMeta) -> Int {
+            provider.channelIDs.compactMap { order.firstIndex(of: .channel($0)) }.min() ?? .max
+        }
+        return providers.sorted { rank($0) < rank($1) }
+    }
+
+    func channels(for provider: DaemonProviderMeta) -> [ChannelQuota] {
+        let cards = OverviewCards(loader.widget, ao: false)
+        return channelOrder.compactMap { card in
+            guard case .channel(let id) = card, provider.channelIDs.contains(id) else { return nil }
+            return cards.channels[id]
+        }
+    }
+
+    var displayedProviders: [AccountDirectory] {
+        if loader.widget == nil {
+            return orderedProviders(loader.activeProviderRegistry).map(AccountDirectory.init(placeholderFor:))
+        }
+        return activeProviders.map { meta in
+            providers.first { $0.providerID == meta.id } ?? loader.cachedAccountDirectories[meta.id]
+                ?? AccountDirectory(placeholderFor: meta)
+        }
     }
 
     private var widgetAccountSignature: [String] {
@@ -91,9 +117,11 @@ struct AccountManagerView: View {
                 Spacer()
                 Text("账号管理").fontWeight(.semibold)
                 Spacer()
-                Button("重新读取") { Task { await reload() } }.disabled(busy)
+                SpinningRefreshButton(isRefreshing: busy, helpText: "重新读取账号列表") {
+                    Task { await reload() }
+                }
+                .accessibilityLabel("重新读取")
             }
-            Text("切看不改变登录、默认账号或派单。").foregroundStyle(.secondary)
             if let message {
                 Text(message)
                     .foregroundStyle(messageIsError ? Color.red : .secondary)
@@ -101,7 +129,9 @@ struct AccountManagerView: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(providers, id: \.providerID) { provider in
+                    let directories = displayedProviders
+                    if directories.isEmpty { Text("暂无已检测到的来源").foregroundStyle(.secondary) }
+                    ForEach(directories, id: \.providerID) { provider in
                         section(provider)
                     }
                 }.padding(.trailing, 4)
@@ -133,21 +163,15 @@ struct AccountManagerView: View {
         messageIsError = false
         editing = nil
         confirmingRemove = nil
-        var results: [AccountDirectory] = []
-        var unavailable: [String] = []
-        for provider in activeProviders {
-            guard !Task.isCancelled else { return }
-            do { results.append(try await loader.accounts(provider: provider.id)) }
-            catch { unavailable.append(provider.displayName) }
-        }
+        let targets = activeProviders
+        let results = await loader.accountDirectories(for: targets)
         guard !Task.isCancelled else { return }
         providers = results
+        let loaded = Set(results.map(\.providerID))
+        let unavailable = targets.filter { !loaded.contains($0.id) }.map(\.displayName)
         if !unavailable.isEmpty {
             message = "暂时无法读取 " + unavailable.joined(separator: "、")
             messageIsError = true
-        } else if results.isEmpty {
-            message = "暂无已检测到的来源"
-            messageIsError = false
         }
     }
 
@@ -279,18 +303,24 @@ struct AccountManagerView: View {
     }
 
     private func section(_ provider: AccountDirectory) -> some View {
-        let meta = registry.first { $0.id == provider.providerID }
-        let channels = loader.widget?.channels.filter { meta?.channelIDs.contains($0.id) == true } ?? []
+        let meta = loader.activeProviderRegistry.first { $0.id == provider.providerID }
+        let channels = meta.map { self.channels(for: $0) } ?? []
+        let iconID = meta?.channelIDs.first ?? provider.providerID
+        let iconChannel = channels.first { $0.id == iconID }
         let registered = provider.members.filter { !$0.readonly }
         let isolationFailed = provider.error == "isolation_unverified" ||
             (!registered.isEmpty && provider.quota.isolation_verified == false)
-        let mode = isolationFailed ? "逐号查看" : (channels.first?.accountModeLabel ?? provider.capability.label)
         let supportsAddRemove = canAddRemove(provider)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
+                if let icons {
+                    ChannelIcon(channelID: iconID, icons: icons, isStale: iconChannel?.isStale ?? false,
+                                defaultIcon: iconChannel?.defaultIcon ?? meta?.channels.first { $0.id == iconID }?.icon,
+                                size: 14)
+                }
                 Text(meta?.displayName ?? provider.providerID).fontWeight(.semibold)
                 Spacer(minLength: 4)
-                Text(mode).foregroundStyle(.secondary).font(.system(size: 10)).lineLimit(1)
+                if isolationFailed { Text("隔离未证").foregroundStyle(.orange).font(.system(size: 10)) }
                 if supportsAddRemove {
                     Button("+ 登录账号") {
                         if addingProvider == provider.providerID {
@@ -306,13 +336,10 @@ struct AccountManagerView: View {
                             showAdvancedImport = false
                         }
                     }
+                    .controlSize(.mini)
                     .disabled(busy)
                 }
             }
-            Text(supportsAddRemove
-                 ? "支持多账号隔离 · 点击「+ 登录账号」通过网页或终端授权"
-                 : "当前仅支持单账号（由本地来源自动读取）")
-                .font(.system(size: 10)).foregroundStyle(.secondary)
             if supportsAddRemove && waitingTerminalProvider == provider.providerID {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -331,9 +358,14 @@ struct AccountManagerView: View {
             if supportsAddRemove && addingProvider == provider.providerID {
                 addAccountForm(for: provider.providerID)
             }
-            if isolationFailed { Text("隔离未证") }
-            else if provider.failed { Text("账号列表异常，请重试") }
-            else if provider.members.isEmpty && !provider.standalone && channels.isEmpty { Text("暂无账号") }
+            if !isolationFailed && provider.failed { Text("账号列表异常，请重试") }
+            if provider.members.isEmpty && !provider.failed {
+                if !channels.isEmpty {
+                    quotaRows(channels, member: nil)
+                } else if loader.widget != nil && !provider.standalone {
+                    Text("暂无账号")
+                }
+            }
             ForEach(provider.members) { member in
                 memberRow(member, provider: provider, channels: channels)
             }
@@ -348,11 +380,10 @@ struct AccountManagerView: View {
     }
 
     private func memberSubtitle(_ member: AccountDirectory.Member) -> String? {
-        guard let source = member.sourceLabel else { return nil }
         if let alias = member.name.alias, !alias.isEmpty, let email = member.email {
-            return email + " · " + source
+            return [email, member.sourceLabel].compactMap { $0 }.joined(separator: " · ")
         }
-        return "来源：" + source
+        return member.sourceLabel
     }
 
     private func planBadge(_ text: String) -> some View {
@@ -369,7 +400,10 @@ struct AccountManagerView: View {
         let peers = provider.members.map(\.name)
         let title = memberTitle(member, peers: peers)
         let supportsAddRemove = canAddRemove(provider)
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 4) {
+            if editing != id {
+                AccountMemberTitle(title: title)
+            }
             HStack(spacing: 5) {
                 if editing == id {
                     TextField("别名", text: $alias)
@@ -377,18 +411,20 @@ struct AccountManagerView: View {
                     Button("保存") { Task { await save(provider.providerID, key: member.id) } }
                         .disabled(!alias.isEmpty && AccountText.safe(alias) == nil)
                 } else if confirmingRemove == id {
-                    Text(title).fontWeight(.medium).truncationMode(.middle).help(title)
                     Spacer(minLength: 2)
                     Button("确认移除", role: .destructive) {
                         Task { await remove(provider.providerID, key: member.id) }
                     }
                     Button("取消") { confirmingRemove = nil }
                 } else {
-                    Text(title).fontWeight(.medium).truncationMode(.middle).help(title)
+                    if let subtitle = memberSubtitle(member) {
+                        Text(verbatim: subtitle).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    }
                     if let plan = member.plan { planBadge(plan) }
                     if let org = member.name.organization { Text(org).foregroundStyle(.secondary) }
                     if member.removed { Text("已移除").foregroundStyle(.secondary) }
-                    else if member.is_default == true { Text("默认").foregroundStyle(.secondary) }
+                    else if member.is_default == true && !member.readonly { Text("默认").foregroundStyle(.secondary) }
                     Spacer(minLength: 2)
                     if member.showsWriteActions {
                         Button("别名") {
@@ -407,47 +443,53 @@ struct AccountManagerView: View {
                         }
                     }
                 }
-            }.lineLimit(1).disabled(busy)
-            if let subtitle = memberSubtitle(member) {
-                Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            HStack(spacing: 6) {
-                ForEach(channels, id: \.id) { channel in
-                    let item = member.removed ? nil : channel.accounts.first { $0.id == member.id }
-                    let fallback = item == nil && channel.showsLiveFallback(for: member.id, removed: member.removed)
-                    let selected = !member.removed && channel.selectedKey == member.id
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text(channel.name).lineLimit(1)
-                            Spacer(minLength: 0)
-                            Text(member.removed ? "已移除"
-                                 : (item?.summary ?? (fallback ? channel.periodSummary : "未知")))
-                                .monospacedDigit()
-                                .help([item?.reading.detailTooltip ?? (fallback ? channel.detailTooltip : nil),
-                                       item?.updatedAt.map { ParserUtil.headerTimestamp($0) },
-                                       item?.round.map { "第 " + String($0) + " 轮" }].compactMap { $0 }.joined(separator: " · "))
-                        }
-                        HStack(spacing: 5) {
-                            if fallback {
-                                Text("当前使用中").foregroundStyle(.secondary)
-                                Button("更新") { loader.refreshNow() }
-                                    .disabled(loader.updatingAccount != nil || loader.manualRefreshing)
-                            } else {
-                                Button(selected ? "正在查看" : "切看") { loader.selectAccount(member.id, channel: channel.id) }
-                                    .disabled(selected || item == nil)
-                                Button("更新") { Task { await loader.refreshAccount(member.id, channel: channel.id) } }
-                                    .disabled(loader.updatingAccount != nil || loader.manualRefreshing)
-                            }
-                        }
-                        .disabled(member.removed)
-                        if let error = loader.accountError(channel: channel.id, key: member.id) { Text(error).foregroundStyle(.secondary) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(5).background((selected ? Color.accentColor : .primary).opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
-                }
-            }.font(.system(size: 10))
+            }.font(.system(size: 10)).controlSize(.mini).lineLimit(1).disabled(busy)
+            quotaRows(channels, member: member)
         }
         .padding(7).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func quotaRows(_ channels: [ChannelQuota], member: AccountDirectory.Member?) -> some View {
+        ForEach(channels, id: \.id) { channel in
+            let removed = member?.removed == true
+            let item = removed ? nil : channel.accounts.first { $0.id == member?.id }
+            let fallback = member.map { channel.showsLiveFallback(for: $0.id, removed: removed) } ?? true
+            let selected = item != nil && channel.selectedKey == member?.id
+            let reading = item?.reading ?? (fallback ? channel : nil)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    if channels.count > 1 {
+                        if let icons {
+                            ChannelIcon(channelID: channel.id, icons: icons, isStale: channel.isStale,
+                                        defaultIcon: channel.defaultIcon, size: 12)
+                        }
+                        Text(channel.name)
+                    }
+                    Text(removed ? "已移除" : (reading?.alert?.badge ?? reading?.periodSummary ?? "未知"))
+                        .monospacedDigit()
+                        .help([reading?.detailTooltip, item?.updatedAt.map { ParserUtil.headerTimestamp($0) },
+                               item?.round.map { "第 " + String($0) + " 轮" }].compactMap { $0 }.joined(separator: " · "))
+                    Spacer(minLength: 0)
+                    if let item, channel.accounts.count > 1 || !selected {
+                        Button(selected ? "正在查看" : "切看") { loader.selectAccount(item.id, channel: channel.id) }
+                            .disabled(selected)
+                    }
+                    SpinningRefreshButton(isRefreshing: fallback ? loader.manualRefreshing : loader.updatingAccount == channel.id,
+                                          helpText: "刷新余量") {
+                        if fallback { loader.refreshNow() }
+                        else if let member { Task { await loader.refreshAccount(member.id, channel: channel.id) } }
+                    }
+                    .disabled(removed || loader.updatingAccount != nil || loader.manualRefreshing)
+                    .accessibilityLabel("更新")
+                }
+                if let member, let error = loader.accountError(channel: channel.id, key: member.id) {
+                    Text(error).foregroundStyle(.secondary)
+                }
+            }
+            .font(.system(size: 10)).controlSize(.mini)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background((selected ? Color.accentColor : .primary).opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+        }
     }
 
     @MainActor private func save(_ provider: String, key: String) async {
@@ -455,10 +497,10 @@ struct AccountManagerView: View {
         defer { busy = false }
         do {
             let updated = try await loader.accounts(provider: provider, alias: (key, alias))
-            guard !updated.failed, let index = providers.firstIndex(where: { $0.providerID == provider }) else {
+            guard !updated.failed else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            providers[index] = updated
+            providers = AccountDirectoryRefresh.merged(providers, fresh: updated, providerID: provider)
             editing = nil
             message = nil
             messageIsError = false
@@ -480,30 +522,12 @@ struct AccountManagerView: View {
         guard !Task.isCancelled, !busy, editing == nil, confirmingRemove == nil else { return }
         let targets = activeProviders
         guard !targets.isEmpty else { return }
-        var updated: [AccountDirectory] = []
-        for provider in targets {
-            guard !Task.isCancelled else { return }
-            if let dir = try? await loader.accounts(provider: provider.id) {
-                updated.append(dir)
-            }
-        }
+        let updated = await loader.accountDirectories(for: targets)
         guard !Task.isCancelled, !busy, editing == nil, confirmingRemove == nil, !updated.isEmpty else { return }
-        let updatedByProvider = Dictionary(uniqueKeysWithValues: updated.map { ($0.providerID, $0) })
-        let previousByProvider = Dictionary(uniqueKeysWithValues: providers.map { ($0.providerID, $0) })
-        var merged = providers
-        var listChanged = false
+        var merged = Dictionary(uniqueKeysWithValues: providers.map { ($0.providerID, $0) })
         var refreshedSnapshot = false
         for dir in updated {
-            let newSig = dir.members.map(\.signature)
-            let oldSig = previousByProvider[dir.providerID]?.members.map(\.signature)
-            if oldSig != newSig {
-                listChanged = true
-                if let index = merged.firstIndex(where: { $0.providerID == dir.providerID }) {
-                    merged[index] = dir
-                } else {
-                    merged.append(dir)
-                }
-            }
+            merged[dir.providerID] = dir
             let newKeys = Set(dir.members.map(\.id))
             if waitingTerminalProvider == dir.providerID && newKeys != terminalBaselineKeys {
                 waitingTerminalProvider = nil
@@ -513,16 +537,9 @@ struct AccountManagerView: View {
                 refreshedSnapshot = true
             }
         }
-        // Only drop providers when every active provider responded cleanly.
-        if updated.count == targets.count {
-            let targetIDs = Set(targets.map(\.id))
-            if merged.contains(where: { !targetIDs.contains($0.providerID) }) {
-                merged = targets.compactMap { updatedByProvider[$0.id] }
-                listChanged = true
-            }
-        }
-        if listChanged {
-            providers = merged
+        let ordered = targets.compactMap { merged[$0.id] }
+        if providers != ordered {
+            providers = ordered
             if refreshedSnapshot || waitingTerminalProvider == nil {
                 loader.refresh()
             }
@@ -632,5 +649,17 @@ struct AccountManagerView: View {
             message = error.localizedDescription
             messageIsError = true
         }
+    }
+}
+
+struct AccountMemberTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(verbatim: title)
+            .font(.system(size: 10.5, weight: .medium))
+            .minimumScaleFactor(0.78)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(title)
     }
 }

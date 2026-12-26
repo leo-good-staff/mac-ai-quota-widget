@@ -70,6 +70,15 @@ final class DataLoader: ObservableObject {
                 lastSnapshotHadAccounts = widget.channels.contains {
                     !$0.accounts.isEmpty || $0.accountIssue != nil || $0.selectedKey != nil
                 }
+                if oldValue == nil {
+                    Task(priority: .utility) { @MainActor in
+                        _ = await self.accountDirectories(for: self.activeAccountProviders)
+                    }
+                }
+            } else {
+                pendingAccountReads.values.forEach { $0.cancel() }
+                pendingAccountReads.removeAll()
+                cachedAccountDirectories.removeAll()
             }
         }
     }
@@ -95,6 +104,8 @@ final class DataLoader: ObservableObject {
     static let bridgePath = NSHomeDirectory() + "/.local/bin/ao-quota-bridge"
     private let snapshotQueue = DispatchQueue(label: "quota.snapshot", qos: .userInitiated)
     @Published private(set) var updatingAccount: String?
+    @Published private(set) var cachedAccountDirectories: [String: AccountDirectory] = [:]
+    private var pendingAccountReads: [String: Task<AccountDirectory, Error>] = [:]
     @Published private var accountErrors: [String: [String: String]] = [:]
     func accountError(channel: String, key: String) -> String? {
         accountErrors[channel]?[key]
@@ -316,9 +327,14 @@ final class DataLoader: ObservableObject {
         return source
     }
 
-    private var activeProviderRegistry: [DaemonProviderMeta] {
+    var activeProviderRegistry: [DaemonProviderMeta] {
         let live = widget?.providerRegistry ?? []
         return live.isEmpty ? DaemonProviderMeta.builtInDefaults : live
+    }
+
+    var activeAccountProviders: [DaemonProviderMeta] {
+        let ids = Set(widget?.channels.map(\.id) ?? [])
+        return activeProviderRegistry.filter { $0.detected || !ids.isDisjoint(with: $0.channelIDs) }
     }
 
     static func manualRefreshTimeout(
@@ -580,12 +596,48 @@ final class DataLoader: ObservableObject {
         return output.stdout
     }
 
-    func accounts(provider: String, alias: (key: String, name: String)? = nil) async throws -> AccountDirectory {
+    @MainActor func accountDirectories(for providers: [DaemonProviderMeta]) async -> [AccountDirectory] {
+        await withTaskGroup(of: AccountDirectory?.self) { group in
+            for provider in providers {
+                group.addTask {
+                    guard !Task.isCancelled else { return nil }
+                    return try? await self.accounts(provider: provider.id)
+                }
+            }
+            var results: [String: AccountDirectory] = [:]
+            for await directory in group {
+                if let directory { results[directory.providerID] = directory }
+            }
+            return providers.compactMap { results[$0.id] }
+        }
+    }
+
+    @MainActor func accounts(provider: String, alias: (key: String, name: String)? = nil) async throws -> AccountDirectory {
+        // Opening the panel during prewarming shares the same list process.
+        if alias == nil, let pending = pendingAccountReads[provider] { return try await pending.value }
         var args = ["accounts", alias == nil ? "list" : "alias", "--provider", provider]
         if let alias { args += ["--account", alias.key, "--alias", alias.name] }
-        let result = try JSONDecoder().decode(AccountDirectory.self, from: await accountJSON(args))
-        guard result.providerID == provider else { throw CocoaError(.fileReadCorruptFile) }
-        return result
+        let read = Task {
+            let result = try JSONDecoder().decode(AccountDirectory.self, from: await self.accountJSON(args))
+            guard result.providerID == provider else { throw CocoaError(.fileReadCorruptFile) }
+            try Task.checkCancellation()
+            self.cacheDirectory(result, afterWrite: alias != nil)
+            return result
+        }
+        if alias == nil { pendingAccountReads[provider] = read }
+        defer {
+            if pendingAccountReads[provider] == read { pendingAccountReads[provider] = nil }
+        }
+        return try await read.value
+    }
+
+    @MainActor private func cacheDirectory(_ directory: AccountDirectory, afterWrite: Bool) {
+        if afterWrite {
+            pendingAccountReads.removeValue(forKey: directory.providerID)?.cancel()
+        }
+        if cachedAccountDirectories[directory.providerID] != directory {
+            cachedAccountDirectories[directory.providerID] = directory
+        }
     }
 
     func addAccount(provider: String, directory: String, alias: String?) async throws -> AccountDirectory {
@@ -704,6 +756,7 @@ final class DataLoader: ObservableObject {
         if let error = result.error, !error.isEmpty {
             throw AccountOperationError.from(code: error, isAdd: isAdd)
         }
+        await cacheDirectory(result, afterWrite: true)
         loadWidgetSnapshot()
         return result
     }

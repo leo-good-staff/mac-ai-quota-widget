@@ -234,6 +234,7 @@ struct ToolboxView: View {
     @ObservedObject var loader: DataLoader
     @State private var showingAccounts = false
     @ObservedObject var model: ToolboxModel
+    @ObservedObject var overview: OverviewSession
     let onBack: () -> Void
     let onOpenTOTP: () -> Void
     let onConnectWorkBuddy: () -> Void
@@ -245,8 +246,9 @@ struct ToolboxView: View {
 
     var body: some View {
         Group {
-            if showingAccounts { AccountManagerView(loader: loader, onBack: { showingAccounts = false }) }
-            else { tools }
+            if showingAccounts {
+                AccountManagerView(loader: loader, overviewLayout: overview.layout, onBack: { showingAccounts = false })
+            } else { tools }
         }.onChange(of: showingAccounts) { _, _ in onLayoutChange() }
     }
 

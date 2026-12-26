@@ -95,6 +95,8 @@ struct AccountTests {
         try Data(#"{"version":1,"account_key":"acc_b","updated_at":"2026-12-20T11:00:00Z"}"#.utf8).write(to: file)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AccountFixture.self]
+        try await accountPresentation(in: dir.appendingPathComponent("presentation"),
+                                      session: URLSession(configuration: config))
         let revokedFailures = try await revokedSnapshots(in: dir, session: URLSession(configuration: config))
         let executable = dir.appendingPathComponent("daemon")
         let script = #"""
@@ -239,6 +241,116 @@ struct AccountTests {
         if independentFailures + revokedFailures + identityFailures > 0 || loader.widget != nil { exit(1) }
         print("independent-accounts passed")
         print("Account directory, targeted refresh, isolated model buckets and pin controls passed")
+    }
+
+    static func accountPresentation(in dir: URL, session: URLSession) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tool = dir.appendingPathComponent("accounts")
+        let snapshot = dir.appendingPathComponent("quota-snapshot.json")
+        let email = "longaccount987654321@privaterelay.example.test"
+        let script = """
+        #!/bin/sh
+        dir="$(dirname "$0")"
+        [ "$1 $2 $3" = "accounts list --provider" ] || exit 2
+        touch "$dir/$4.started"
+        for i in $(seq 1 100); do
+          [ -e "$dir/ready" ] && break
+          sleep 0.05
+        done
+        echo '{"provider_id":"'"$4"'","accounts":[{"account_key":"default","readonly":true,"email":"\(email)","plan":"Pro","source_label":"~/.codex"}]}'
+        """
+        try Data(script.utf8).write(to: tool)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        try Data(#"""
+        {"schema_version":2,"provider_registry":[
+          {"id":"kimi"},{"id":"codex"},{"id":"antigravity"},{"id":"workbuddy"},{"id":"minimax"}],
+         "channels":[{"id":"codex","detected":true,"gauges":[{"period":"周","remaining_pct":87}]},
+          {"id":"agy-gemini","detected":true,"name":"Gemini","gauges":[{"period":"周","remaining_pct":27}]},
+          {"id":"agy-claude","detected":true,"name":"Claude","gauges":[{"period":"周","remaining_pct":53}]},
+          {"id":"workbuddy","detected":true},{"id":"kimi","detected":true}]}
+        """#.utf8).write(to: snapshot)
+        let loader = DataLoader(quotaURL: snapshot, injectedSession: session, accountTool: tool.path)
+        defer { loader.stop() }
+        let layout = OverviewLayout(order: [.plugin("kimi"), .channel("agy-claude"), .channel("codex"),
+                                            .channel("agy-claude"), .channel("agy-gemini")])
+        let manager = AccountManagerView(loader: loader, overviewLayout: layout, onBack: {})
+        precondition(!manager.displayedProviders.isEmpty, "no blank panel before the first snapshot")
+        precondition(manager.displayedProviders.prefix(2).map(\.providerID) == ["antigravity", "codex"],
+                     "use the overview order even before a snapshot arrives")
+        loader.refresh()
+        let ids = ["antigravity", "codex", "workbuddy", "kimi"]
+        func started(_ id: String) -> Bool { files.fileExists(atPath: dir.appendingPathComponent(id + ".started").path) }
+        for _ in 0..<100 where !ids.allSatisfy(started) { try await Task.sleep(for: .milliseconds(20)) }
+        guard ids.allSatisfy(started), !started("minimax") else {
+            print("FAIL expected concurrent prewarm of active account directories")
+            exit(1)
+        }
+        precondition(loader.cachedAccountDirectories.isEmpty)
+        precondition(manager.displayedProviders.map(\.providerID) == ids, "stable order before any list returns")
+        let agy = loader.activeAccountProviders.first { $0.id == "antigravity" }!
+        precondition(manager.channels(for: agy).map(\.id) == ["agy-claude", "agy-gemini"])
+        precondition(manager.channels(for: agy).map(\.periodSummary) == ["周 53%", "周 27%"])
+        let icons = ChannelIconStore(directory: dir.appendingPathComponent("icons"))
+        let sample = manager.environment(\.channelIcons, icons)
+            .padding(12).frame(width: 356).background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.accessibilityEnabled, true)
+        let host = NSHostingView(rootView: sample)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.contentView = host
+        defer { panel.contentView = nil }
+        panel.setContentSize(host.fittingSize)
+        func render(_ name: String) throws -> NSBitmapImageRep {
+            host.layoutSubtreeIfNeeded()
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"] {
+                try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path + name + ".png"))
+            }
+            // Normalize the display profile before colorAt reads the channels as calibrated RGB.
+            return bitmap.converting(to: .sRGB, renderingIntent: .default)!
+        }
+        func containsIcon(_ bitmap: NSBitmapImageRep, matching match: (NSColor) -> Bool) -> Bool {
+            for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+                for x in stride(from: 0, to: bitmap.pixelsWide / 8, by: 2) {
+                    if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), match(color) { return true }
+                }
+            }
+            return false
+        }
+        let cold = try render("directories-cold")
+        precondition(containsIcon(cold) { $0.redComponent > 0.75 && $0.blueComponent < 0.45 },
+                     "Claude vector visible before the directory responds")
+        try Data().write(to: dir.appendingPathComponent("ready"))
+        for _ in 0..<100 where loader.cachedAccountDirectories.count < ids.count {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let warm = AccountManagerView(loader: loader, overviewLayout: layout, onBack: {})
+        precondition(warm.displayedProviders.map(\.providerID) == ids)
+        precondition(warm.displayedProviders.allSatisfy { $0.members.first?.email == email })
+        func titlePixels(_ text: some View) -> Data {
+            let rendered = ImageRenderer(content: text.frame(width: 314, alignment: .leading))
+            rendered.scale = 2
+            return NSBitmapImageRep(cgImage: rendered.cgImage!).representation(using: .png, properties: [:])!
+        }
+        let full = Text(verbatim: email).font(.system(size: 10.5, weight: .medium)).fixedSize()
+        precondition(titlePixels(AccountMemberTitle(title: email)) == titlePixels(full),
+                     "full mailbox at 356pt with panel, scroll and card insets")
+        try await Task.sleep(for: .milliseconds(150))
+        let builtIn = try render("directories-warm")
+        let replacement = dir.appendingPathComponent("custom.png")
+        let image = ImageRenderer(content: Color(red: 0, green: 1, blue: 0).frame(width: 20, height: 20)).cgImage!
+        try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: replacement)
+        try icons.replace("agy-claude", with: replacement)
+        try await Task.sleep(for: .milliseconds(100))
+        let custom = try render("directories-custom")
+        func brightGreen(_ color: NSColor) -> Bool {
+            color.greenComponent > 0.9 && color.redComponent < 0.1 && color.blueComponent < 0.1
+        }
+        precondition(!containsIcon(builtIn, matching: brightGreen) && containsIcon(custom, matching: brightGreen),
+                     "open account panel follows icon changes")
+        print("Account prewarm, first frame, layout order, mailbox and live icon checks passed")
     }
 
     static func revokedSnapshots(in dir: URL, session: URLSession) async throws -> Int {
@@ -492,6 +604,13 @@ struct AccountTests {
         check(empty.minRemaining == nil && empty.accountIssue != nil, "empty membership is not anonymous")
         let source = try String(contentsOfFile: "Sources/AccountManagerView.swift", encoding: .utf8)
         check(!source.contains("Orchestrator") && !source.contains("桌面托管"), "no desktop management requirement")
+        for text in ["切看不改变登录", "支持多账号隔离", "当前仅支持单账号", "本机默认单号", "当前单号",
+                     "当前使用中", "来源：", "Button(\"更新\")", "Button(\"重新读取\")", ".truncationMode(.middle)"] {
+            check(!source.contains(text), "obsolete account presentation: \(text)")
+        }
+        for text in ["隔离未证", "重新读取账号列表", "刷新余量", ".accessibilityLabel(\"更新\")", ".accessibilityLabel(\"重新读取\")"] {
+            check(source.contains(text), "missing account presentation: \(text)")
+        }
         return failures
     }
 
@@ -1051,7 +1170,8 @@ struct AccountTests {
                     }.buttonStyle(.plain).padding().frame(width: 332)
                         .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
                 }
-                AccountManagerView(loader: loader, onBack: {}).padding(12).frame(width: 356)
+                AccountManagerView(loader: loader, overviewLayout: state.overview.layout, onBack: {})
+                    .environment(\.channelIcons, icons).padding(12).frame(width: 356)
                 VStack(spacing: 12) {
                     AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: {})
                     Text("仅启动可观测").font(.headline)

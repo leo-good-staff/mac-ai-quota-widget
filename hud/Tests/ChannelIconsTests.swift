@@ -37,7 +37,29 @@ struct ChannelIconsTests {
         try fixture(jpg, .jpeg, width: 200, height: 400)
         let gem = "agy-gemini", claude = "agy-claude"
         check(store.image(for: gem) == nil && !FileManager.default.fileExists(atPath: folder.path), "read-only defaults")
+        func pixel(_ view: some View) -> NSColor {
+            let content = view.frame(width: 32, height: 32).environment(\.colorScheme, .light)
+            let pixels = NSBitmapImageRep(cgImage: ImageRenderer(content: content).cgImage!)
+            return pixels.colorAt(x: 16, y: 16)!.usingColorSpace(.sRGB)!
+        }
+        func center(_ id: String, stale: Bool = false) -> NSColor {
+            pixel(ChannelIcon(channelID: id, icons: store, isStale: stale,
+                              defaultIcon: "M 0 0;L 16 0;L 16 16;L 0 16;Z"))
+        }
+        for id in ["codex", gem, "antigravity", claude, "kimi", "alibabatokenplan", "minimax", "workbuddy"] {
+            let color = center(id)
+            check(color.saturationComponent > 0.2 && color.alphaComponent > 0.99, "colored vector \(id)")
+            check(abs(center(id, stale: true).alphaComponent - 0.55) < 0.02, "stale vector \(id)")
+        }
+        for id in ["north", "south", "plugin"] {
+            for stale in [false, true] {
+                let reference = pixel(Rectangle().fill(Color.primary.opacity(stale ? 0.55 : 0.82)))
+                check(center(id, stale: stale) == reference, "neutral dynamic channel \(id)")
+            }
+        }
         try store.replace(gem, with: png)
+        let custom = center(gem)
+        check(custom.redComponent > 0.85 && custom.blueComponent < 0.6, "custom image overrides brand fill")
         let original = store.image(for: gem)
         check(original?.width == 64 && original?.height == 32, "bounded PNG, preserve aspect")
         check(store.image(for: claude) == nil, "same provider, independent channel")

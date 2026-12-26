@@ -457,8 +457,7 @@ struct DaemonSettingsView: View {
                 chooseIcon(id)
             } label: {
                 HStack(spacing: 4) {
-                    ChannelIcon(channelID: id, icons: icons, defaultIcon: icon)
-                        .frame(width: 16, height: 16)
+                    ChannelIcon(channelID: id, icons: icons, defaultIcon: icon, size: 16)
                         .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
                     Text(title).font(.system(size: 11, weight: .medium)).lineLimit(1)
@@ -664,7 +663,7 @@ struct PeriodColorSettings: View {
         if !periods.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    ChannelIcon(channelID: id, icons: icons, defaultIcon: info?.icon).frame(width: 14, height: 14)
+                    ChannelIcon(channelID: id, icons: icons, defaultIcon: info?.icon, size: 14)
                     Text(verbatim: info?.name ?? id).fontWeight(.medium).lineLimit(1)
                     if info?.name != id {
                         Text(verbatim: id).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)

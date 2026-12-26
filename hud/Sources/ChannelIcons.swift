@@ -102,14 +102,41 @@ struct ChannelIcon: View {
     @ObservedObject var icons: ChannelIconStore
     var isStale = false
     var defaultIcon: String? = nil
+    var size: CGFloat? = nil
+
+    private static let brandColors: [String: [Color]] = [
+        "codex": ["#10A37F", "#0D8A6A"],
+        "agy-gemini": ["#4285F4", "#9B72CB", "#D96570"],
+        "agy-claude": ["#D97757"],
+        "kimi": ["#2563EB", "#06B6D4"],
+        "alibabatokenplan": ["#6366F1", "#8B5CF6"],
+        "minimax": ["#FF4D6D", "#FF758F"],
+        "workbuddy": ["#10B981", "#0EA5E9"]
+    ].mapValues { $0.compactMap { PeriodRGB(hex: $0)?.color } }
 
     var body: some View {
+        artwork.frame(width: size, height: size)
+    }
+
+    @ViewBuilder private var artwork: some View {
         if let channelID, let image = icons.image(for: channelID) {
             Image(decorative: image, scale: 1).resizable().scaledToFit()
                 .opacity(isStale ? 0.55 : 1)
         } else {
-            CapsuleMark(channelID: channelID, icon: defaultIcon)
-                .fill(Color.primary.opacity(isStale ? 0.55 : 0.82), style: FillStyle(eoFill: true))
+            let id = channelID == "antigravity" ? "agy-gemini" : channelID
+            let mark = CapsuleMark(channelID: id, icon: defaultIcon)
+            let style = FillStyle(eoFill: true)
+            if let id, let colors = Self.brandColors[id] {
+                // Standalone marks specify their size. In quota rings keep the saturated
+                // vector inside the central disc, visually distinct from the period arcs.
+                let side = size ?? 8
+                mark.fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing),
+                          style: style)
+                    .frame(width: side, height: side)
+                    .opacity(isStale ? 0.55 : 1)
+            } else {
+                mark.fill(Color.primary.opacity(isStale ? 0.55 : 0.82), style: style)
+            }
         }
     }
 }
