@@ -31,7 +31,8 @@ struct OverviewToolbar: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: 7) {
+        let compact = session.plan.columns == 2
+        HStack(spacing: compact ? 4 : 7) {
             if let name = session.naming {
                 TextField("组名（1–20 字）", text: Binding(
                     get: { session.naming?.id == name.id ? session.naming?.text ?? "" : "" },
@@ -59,9 +60,20 @@ struct OverviewToolbar: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 92)
+                .frame(width: compact ? 72 : 92)
                 .help(session.plan.columns != session.layout.preferredColumns
                       ? "当前屏幕宽度不足，暂用二列，宽屏恢复三列" : "选择首页列数")
+                Picker("同源卡片", selection: Binding(
+                    get: { session.layout.mergeProviderCards },
+                    set: { merge in session.perform(token) { session.change(.mergeProviderCards(merge)) } }
+                )) {
+                    Text("合卡").tag(true)
+                    Text("单卡").tag(false)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: compact ? 72 : 92)
+                .help("合并或拆分同组的 Antigravity 卡片")
                 Button("新建组") { session.perform(token) { session.startNaming(nil) } }
                 Button("撤销") { session.perform(token) { session.undo() } }
                     .disabled(!session.canUndo)
@@ -71,7 +83,7 @@ struct OverviewToolbar: View {
                     .buttonStyle(.borderedProminent)
             }
         }
-        .controlSize(.small)
+        .controlSize(compact ? .mini : .small)
         .font(.system(size: 11))
         .lineLimit(1)
     }
@@ -111,6 +123,9 @@ struct OverviewContextMenu: View {
                 .disabled(!session.canDrag)
         } else {
             Button("编辑布局") { session.begin() }
+            Button(session.layout.mergeProviderCards ? "拆分为独立单卡" : "合并 Antigravity 双卡") {
+                session.toggleMergeProviderCards()
+            }
         }
     }
 }
@@ -120,6 +135,7 @@ struct OverviewButton: NSViewRepresentable {
     let label: String
     var title = ""
     var help: String?
+    var fontSize: CGFloat = 10
     let action: () -> Void
 
     final class Button: NSButton {
@@ -142,7 +158,6 @@ struct OverviewButton: NSViewRepresentable {
     func makeNSView(context: Context) -> Button {
         let button = Button()
         button.isBordered = false
-        button.font = .systemFont(ofSize: 10, weight: .medium)
         button.contentTintColor = .controlAccentColor
         button.target = button
         button.action = #selector(Button.invoke)
@@ -151,6 +166,7 @@ struct OverviewButton: NSViewRepresentable {
 
     func updateNSView(_ button: Button, context: Context) {
         button.setAccessibilityLabel(label)
+        button.font = .systemFont(ofSize: fontSize, weight: .medium)
         button.title = title
         button.toolTip = help
         button.activate = action
@@ -158,6 +174,23 @@ struct OverviewButton: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Button, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions(by: nsView.intrinsicContentSize)
+    }
+}
+
+struct AccountSwitcher: View {
+    let account: OverviewAccount
+    let cycle: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            OverviewButton(label: "上一个账号", title: "‹", help: "上一个账号", fontSize: 15) { cycle(-1) }
+                .frame(width: 14, height: 16)
+            Text("\((account.index ?? 0) + 1)/\(account.count)")
+                .font(.system(size: 8.5).monospacedDigit()).foregroundStyle(.secondary)
+            OverviewButton(label: "下一个账号", title: "›", help: "下一个账号", fontSize: 15) { cycle(1) }
+                .frame(width: 14, height: 16)
+        }
+        .fixedSize()
     }
 }
 

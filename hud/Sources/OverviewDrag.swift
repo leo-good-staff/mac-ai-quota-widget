@@ -33,7 +33,12 @@ struct OverviewDrag {
     }
 
     mutating func validate(_ visible: [CardID]) {
-        if !visible.contains(source) || (target?.anchor.map { !visible.contains($0) } ?? false) {
+        func missing(_ id: CardID) -> Bool {
+            guard visible.contains(id) else { return true }
+            guard let pair = plan.slots.first(where: { $0.id == id })?.pairedID else { return false }
+            return !visible.contains(pair)
+        }
+        if missing(source) || target?.anchor.map(missing) == true {
             invalid = true
             target = nil
         }

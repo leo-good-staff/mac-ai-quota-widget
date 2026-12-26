@@ -27,6 +27,7 @@ struct OverviewLayout: Codable, Equatable {
 
     enum Action {
         case columns(Int), add(Group), rename(UUID, String), delete(UUID)
+        case mergeProviderCards(Bool)
         case move(CardID, UUID?, Placement)
     }
 
@@ -35,6 +36,18 @@ struct OverviewLayout: Codable, Equatable {
     var order: [CardID] = []
     var groups: [Group] = []
     var membership: [CardID: UUID] = [:]
+    var mergeProviderCards = true
+
+    private func partner(of id: CardID, among visible: [CardID]) -> CardID? {
+        guard mergeProviderCards else { return nil }
+        let other: CardID
+        switch id {
+        case .channel("agy-gemini"): other = .channel("agy-claude")
+        case .channel("agy-claude"): other = .channel("agy-gemini")
+        default: return nil
+        }
+        return membership[id] == membership[other] && visible.contains(other) ? other : nil
+    }
 
     static func unique(_ cards: [CardID]) -> [CardID] {
         var seen = Set<CardID>()
@@ -87,6 +100,8 @@ struct OverviewLayout: Codable, Equatable {
     func apply(_ action: Action, visible: [CardID]) -> Self {
         var next = self
         switch action {
+        case .mergeProviderCards(let enabled):
+            next.mergeProviderCards = enabled
         case .columns(let count):
             guard [2,3].contains(count) else { return self }
             next.preferredColumns = count
@@ -103,22 +118,55 @@ struct OverviewLayout: Codable, Equatable {
         case .move(let source, let target, let placement):
             guard visible.contains(source), target == nil || groups.contains(where: { $0.id == target }) else { return self }
             var sequence = Self.unique(order + visible)
-            sequence.removeAll { $0 == source }
+            let paired = partner(of: source, among: visible)
+            let moving = sequence.filter { $0 == source || $0 == paired }
+            sequence.removeAll { moving.contains($0) }
             let index: Int
             switch placement {
             case .before(let anchor), .after(let anchor):
                 guard visible.contains(anchor), membership[anchor] == target,
                       let i = sequence.firstIndex(of: anchor) else { return self }
-                index = placement == .before(anchor) ? i : i + 1
+                if placement == .before(anchor) {
+                    index = i
+                } else {
+                    let partner = partner(of: anchor, among: visible)
+                    index = i + 1 < sequence.count && sequence[i + 1] == partner ? i + 2 : i + 1
+                }
             case .end:
                 index = sequence.lastIndex(where: { membership[$0] == target }).map { $0 + 1 } ?? sequence.endIndex
             }
-            sequence.insert(source, at: index)
+            sequence.insert(contentsOf: moving, at: index)
             next.order = sequence
-            next.membership[source] = target
+            for id in moving { next.membership[id] = target }
             if next.project(visible) == project(visible) { return self }
         }
         return next
+    }
+}
+
+extension OverviewLayout {
+    private enum CodingKeys: String, CodingKey {
+        case version, preferredColumns, order, groups, membership, mergeProviderCards
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        version = try fields.decode(Int.self, forKey: .version)
+        preferredColumns = try fields.decode(Int.self, forKey: .preferredColumns)
+        order = try fields.decode([CardID].self, forKey: .order)
+        groups = try fields.decode([Group].self, forKey: .groups)
+        membership = try fields.decode([CardID: UUID].self, forKey: .membership)
+        mergeProviderCards = try fields.decodeIfPresent(Bool.self, forKey: .mergeProviderCards) ?? true
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(version, forKey: .version)
+        try fields.encode(preferredColumns, forKey: .preferredColumns)
+        try fields.encode(order, forKey: .order)
+        try fields.encode(groups, forKey: .groups)
+        try fields.encode(membership, forKey: .membership)
+        try fields.encode(mergeProviderCards, forKey: .mergeProviderCards)
     }
 }
 
@@ -145,6 +193,7 @@ struct OverviewPlan: Equatable {
         let id: CardID
         let group: UUID?
         let frame: CGRect
+        var pairedID: CardID? = nil
     }
 
     struct Heading: Equatable, Identifiable {
@@ -203,18 +252,28 @@ extension OverviewLayout {
                                         frame: CGRect(x: 0, y: y, width: width, height: Metrics.emptyHeight), empty: true))
                 y += Metrics.emptyHeight + gap
             }
-            for (index, id) in section.cards.enumerated() {
-                let col = index % columns
-                let x = CGFloat(col) * stride
-                let frame = CGRect(origin: CGPoint(x: x, y: y), size: card)
-                plan.slots.append(.init(id: id, group: section.group, frame: frame))
-                let last = index == section.cards.count - 1
-                if editing && last && col + 1 < columns {
-                    plan.tails.append(.init(group: section.group,
-                                            frame: CGRect(x: x + stride, y: y, width: width - x - stride, height: card.height),
-                                            empty: false))
+            var col = 0
+            var pairedID: CardID?
+            for id in section.cards where id != pairedID {
+                let paired = partner(of: id, among: section.cards)
+                if let paired { pairedID = paired }
+                let span = paired == nil ? 1 : 2
+                if col + span > columns {
+                    y += card.height + gap
+                    col = 0
                 }
-                if last || col + 1 == columns { y += card.height + gap }
+                let x = CGFloat(col) * stride
+                let frame = CGRect(x: x, y: y, width: CGFloat(span) * stride - gap, height: card.height)
+                plan.slots.append(.init(id: id, group: section.group, frame: frame, pairedID: paired))
+                col += span
+            }
+            if col > 0 {
+                if editing && col < columns {
+                    let x = CGFloat(col) * stride
+                    plan.tails.append(.init(group: section.group,
+                                            frame: CGRect(x: x, y: y, width: width - x, height: card.height), empty: false))
+                }
+                y += card.height + gap
             }
         }
         plan.contentHeight = max(0, y - gap)

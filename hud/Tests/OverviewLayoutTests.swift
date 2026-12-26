@@ -46,7 +46,7 @@ struct OverviewLayoutTests {
         if !ok { print("FAIL: \(message)"); failures += 1 }
     }
 
-    static func fixture(_ directory: URL) async throws -> DataLoader {
+    static func fixture(_ directory: URL, multipleAccounts: Bool = false) async throws -> DataLoader {
         let url = directory.appendingPathComponent("quota.json")
         let ids = ["codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy"]
         let names = ["Codex", "Gemini", "Claude", "Kimi", "百炼", "MiniMax", "WorkBuddy"]
@@ -58,6 +58,15 @@ struct OverviewLayoutTests {
                 return ["period": period, "remaining_pct": pct, "resets_at": ISO8601DateFormatter().string(from: date)]
             }
             var row: [String: Any] = ["id": ids[i], "name": names[i], "gauges": gauges, "detected": true]
+            if multipleAccounts && i < 3 {
+                row["account_key"] = "acc_a"
+                row["accounts"] = [
+                    ["account_key": "acc_a", "alias": "usr100429912345", "gauges": gauges],
+                    ["account_key": "acc_old", "state": "account_missing"],
+                    ["account_key": "acc_b", "alias": "团队", "gauges": [["period": "周", "remaining_pct": 41]]],
+                    ["account_key": "acc_c", "alias": "工作室", "gauges": [["period": "周", "remaining_pct": 23]]]
+                ] as [[String: Any]]
+            }
             if i == 4 || i == 6 { row["credits"] = ["remaining": 0, "total": i == 4 ? 171200 : 52800] }
             if i == 6 { row["status"] = "auth_required" }
             return row
@@ -196,6 +205,108 @@ struct OverviewLayoutTests {
 
     static func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
+    }
+
+    static func switcherTests(in directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let loader = try await fixture(directory, multipleAccounts: true)
+        defer { loader.stop() }
+        let state = HUDState(defaults: LayoutDefaults())
+        state.observeOverview(loader)
+        let session = state.overview
+        let panel = HUDPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        panel.isMovableByWindowBackground = true
+        panel.becomesKeyOnlyIfNeeded = true
+        OverviewInput(session: session, viewport: state.viewport).attach(to: panel)
+        let host = DraggableHostingView(rootView: ExpandedCard(loader: loader, state: state)
+            .environment(\.channelIcons, ChannelIconStore(directory: directory.appendingPathComponent("icons")))
+            .environment(\.accessibilityEnabled, true).fixedSize())
+        panel.contentView = host
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.setFrameOrigin(CGPoint(x: -50000, y: -50000))
+        panel.order(.below, relativeTo: 0)
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(80))
+            panel.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+        }
+        func arrows(_ title: String) -> [OverviewButton.Button] {
+            descendants(host).compactMap { $0 as? OverviewButton.Button }.filter { $0.title == title }
+                .sorted { $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX }
+        }
+        for columns in [2, 3] {
+            session.setSafe(CGRect(x: 0, y: 0, width: columns == 2 ? 400 : 900, height: 900))
+            try await settle()
+            let texts = (host.accessibilityChildren() ?? []).compactMap { item -> (String, CGRect)? in
+                let node = item as AnyObject
+                guard let text = node.accessibilityValue?() as String?, let frame = node.accessibilityFrame?() else { return nil }
+                let rect = panel.convertFromScreen(frame)
+                return (text, CGRect(x: rect.minX, y: host.bounds.height - rect.maxY, width: rect.width, height: rect.height))
+            }
+            let plan = session.plan
+            let slot = plan.slots.first { $0.pairedID != nil }!
+            let box = slot.frame.offsetBy(dx: plan.bodyOrigin.x, dy: plan.bodyOrigin.y)
+            for (side, labels) in [["Gemini", "15%", "95%"], ["Claude", "4.5%", "100%"]].enumerated() {
+                let half = CGRect(x: box.minX + CGFloat(side) * 166, y: box.minY, width: 166, height: 94)
+                let inside = texts.filter { half.contains($0.1) }.map(\.0)
+                check(labels.allSatisfy(inside.contains) && inside.contains("周") && inside.contains("5h"),
+                      "\(columns) columns: \(labels) in bounds \(inside)")
+            }
+            check(texts.contains { $0.0 == "Codex · usr10042..." } &&
+                  texts.contains { $0.0 == "Antigravity · usr100429912..." }, "compact titles")
+            check(!texts.contains { $0.0.contains("acc_") }, "no internal key in titles")
+            check(arrows("‹").count == 2 && arrows("›").count == 2, "one switcher per multi-account card")
+            if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"],
+               let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: image)
+                try image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path + ".merged-\(columns).png"))
+            }
+        }
+        func click(_ title: String, at index: Int, expected: [String]) async throws {
+            let buttons = arrows(title)
+            guard buttons.indices.contains(index), let parent = host.superview else {
+                check(false, "missing arrow \(title)")
+                return
+            }
+            let button = buttons[index]
+            let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            let frame = panel.frame
+            guard host.hitTest(parent.convert(point, from: nil)) === button else {
+                check(false, "arrow hit by another view")
+                return
+            }
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: panel.windowNumber, context: nil, eventNumber: 1,
+                                   clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            }
+            let down = event(.leftMouseDown)
+            check(!panel.isKeyWindow && !NSApp.isActive && button.acceptsFirstMouse(for: down) &&
+                  !button.mouseDownCanMoveWindow, "inactive click does not start a drag")
+            NSApp.postEvent(event(.leftMouseUp), atStart: true)
+            panel.sendEvent(down)
+            _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+            for _ in 0..<100 where loader.widget?.channels.prefix(3).compactMap(\.selectedKey) != expected {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await settle()
+            check(loader.widget?.channels.prefix(3).compactMap(\.selectedKey) == expected &&
+                  frame == panel.frame && !session.pressed, "first \(title) selects \(expected) without dragging")
+        }
+        try await click("‹", at: 1, expected: ["acc_a", "acc_c", "acc_c"])
+        try await click("›", at: 1, expected: ["acc_a", "acc_a", "acc_a"])
+        try await click("›", at: 0, expected: ["acc_b", "acc_a", "acc_a"])
+        session.begin()
+        try await settle()
+        check(arrows("‹").isEmpty && arrows("›").isEmpty, "no arrows while editing")
+        session.change(.mergeProviderCards(false))
+        session.finish()
+        try await settle()
+        check(arrows("‹").count == 3 && arrows("›").count == 3, "independent switchers")
+        try await click("›", at: 2, expected: ["acc_b", "acc_a", "acc_b"])
     }
 
     static func buttonTests() {
@@ -453,6 +564,76 @@ struct OverviewLayoutTests {
         check(healed.preferredColumns == 3 && healed.order == [a,b] && healed.membership.isEmpty, "repair fields")
     }
 
+    static func mergedLayoutTests() throws {
+        let gemini = CardID.channel("agy-gemini"), claude = CardID.channel("agy-claude")
+        let codex = CardID.channel("codex"), kimi = CardID.channel("kimi")
+        let group = OverviewLayout.Group(id: UUID(), name: "御三家")
+        let ids = [codex, claude, kimi, gemini, .ao]
+        let area = CGRect(x: 0, y: 0, width: 900, height: 900)
+        let original = OverviewLayout(preferredColumns: 2, order: ids, groups: [group],
+                                      membership: [codex: group.id, claude: group.id, gemini: group.id])
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as! [String: Any]
+        legacy.removeValue(forKey: "mergeProviderCards")
+        let store = LayoutDefaults()
+        store.raw = try JSONSerialization.data(withJSONObject: legacy)
+        let session = OverviewSession(defaults: store)
+        session.receive(ids, loaded: true)
+        session.setSafe(area)
+        check(session.layout == original && store.writes == 0, "legacy group and order restored without rewriting")
+        check(session.plan.slots.count == 4 && session.plan.slots[1].frame == CGRect(x: 0, y: 132, width: 332, height: 94),
+              "legacy layout merges by default and wraps")
+        check(session.plan.slots.first { $0.id == claude }?.pairedID == gemini, "reverse order preserved")
+        session.begin()
+        session.change(.mergeProviderCards(false))
+        check(session.plan.slots.count == 5 && session.canUndo && store.writes == 0, "split draft")
+        session.undo()
+        check(session.layout == original && session.plan.slots.count == 4, "undo split")
+        let paired = session.plan.slots[1].frame
+        let start = CGPoint(x: paired.maxX - 10, y: paired.midY)
+        let target = session.plan.slots.last!.frame
+        let end = CGPoint(x: target.maxX - 10, y: target.midY)
+        check(session.press(start), "press right half")
+        session.release(end)
+        check(session.layout.order == [codex, kimi, .ao, claude, gemini] &&
+              session.sections.last?.cards == [kimi, .ao, claude, gemini], "move both to another group")
+        session.undo()
+        check(session.press(start), "press pair again")
+        session.drag(end)
+        session.receive(ids.filter { $0 != gemini }, loaded: true)
+        session.release(end)
+        check(session.layout == original && session.plan.slots.allSatisfy { $0.pairedID == nil }, "lost partner cancels drop")
+        session.receive(ids, loaded: true)
+        session.change(.mergeProviderCards(false))
+        session.finish()
+        check(!OverviewSession(defaults: store).layout.mergeProviderCards && store.writes == 1, "split persisted")
+        session.toggleMergeProviderCards()
+        check(!session.editing && OverviewSession(defaults: store).layout == original && store.writes == 2,
+              "menu toggle preserves layout")
+        var separate = original
+        separate.membership[gemini] = nil
+        let split = separate.measure(sections: separate.project(ids), empty: false, editing: false, safe: area)
+        check(split.slots.count == 5 && split.slots.allSatisfy { $0.frame.size == OverviewPlan.card }, "different groups")
+        for columns in [2, 3] {
+            for prefix in [[], [codex], [codex, kimi]] {
+                let cards = prefix + [claude, .ao, gemini]
+                let layout = OverviewLayout(preferredColumns: columns)
+                let plan = layout.measure(sections: layout.project(cards), empty: false, editing: true, safe: area)
+                check(plan.size.width == (columns == 2 ? 356 : 526), "panel width")
+                check(plan.slots.map(\.id) == prefix + [claude, .ao], "one slot in source order")
+                let wide = plan.slots[prefix.count]
+                let wrap = prefix.count + 2 > columns
+                let x = wrap ? CGFloat(0) : CGFloat(prefix.count) * 170
+                check(wide.frame == CGRect(x: x, y: wrap ? 102 : 0, width: 332, height: 94), "double span and wrap")
+                for slot in plan.slots {
+                    check(slot.frame.height == 94 && slot.frame.maxX <= plan.contentWidth &&
+                          slot.frame.maxY <= plan.contentHeight, "slot within content")
+                    check(!plan.slots.contains { $0.id != slot.id && $0.frame.intersects(slot.frame) }, "no overlap")
+                    check(!plan.tails.contains { $0.frame.intersects(slot.frame) }, "drop targets clear")
+                }
+            }
+        }
+    }
+
     static func geometryTests() {
         let ids = (0..<8).map { CardID.channel(String($0)) }
         let main = CGRect(x: 0, y: 52, width: 1470, height: 871)
@@ -614,6 +795,7 @@ struct OverviewLayoutTests {
     // The login page is intentionally excluded because creating its web view navigates.
     static func rootTests(loader: DataLoader, directory: URL) async throws {
         let store = LayoutDefaults()
+        store.raw = try JSONEncoder().encode(OverviewLayout(mergeProviderCards: false))
         let state = HUDState(defaults: store)
         state.observeOverview(loader)
         let root = HUDRootView(loader: loader, state: state,
@@ -685,12 +867,29 @@ struct OverviewLayoutTests {
         check(!panel.isVisible && !NSApp.isActive && store.writes == 0, "isolated root")
     }
 
-    static func main() async throws {
+    static func main() {
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--read-layout" {
             exit(readBack(CommandLine.arguments[2]) ? 0 : 1)
         }
         NSApplication.shared.setActivationPolicy(.prohibited)
+        // Native button tracking runs a nested event loop. Keep processing the async
+        // snapshot reload and the rest of the suite after the first mouse-up.
+        Task { @MainActor in
+            do {
+                try await runTests()
+                exit(0)
+            } catch {
+                print("Overview tests failed:", error)
+                exit(1)
+            }
+        }
+        NSApp.run()
+        exit(1)
+    }
+
+    static func runTests() async throws {
         try restartTest()
+        try mergedLayoutTests()
         dragTests()
         geometryTests()
         try preferenceTests()
@@ -702,7 +901,10 @@ struct OverviewLayoutTests {
         defer { loader.stop() }
         try await cardAlignmentTests(loader: loader)
         try await rootTests(loader: loader, directory: dir)
-        let state = HUDState(defaults: LayoutDefaults())
+        try await switcherTests(in: dir.appendingPathComponent("switching"))
+        let store = LayoutDefaults()
+        store.raw = try JSONEncoder().encode(OverviewLayout(mergeProviderCards: false))
+        let state = HUDState(defaults: store)
         state.observeOverview(loader)
         let panel = HUDPanel(contentRect: CGRect(x: 0, y: 0, width: 526, height: 344),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

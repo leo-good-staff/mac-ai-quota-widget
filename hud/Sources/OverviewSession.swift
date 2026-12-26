@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import Combine
 
-/// All changes arrive on the main thread. Only finish() can write the layout key.
+/// All changes arrive on the main thread. Draft edits are persisted only by finish().
 final class OverviewSession: ObservableObject {
 
     private struct Draft: Equatable {
@@ -85,6 +85,19 @@ final class OverviewSession: ObservableObject {
             next.layout.order = []
         }
         replace(with: next)
+    }
+
+    func toggleMergeProviderCards() {
+        guard !editing, !protectedValue else { return }
+        let next = saved.apply(.mergeProviderCards(!saved.mergeProviderCards), visible: visible)
+        objectWillChange.send()
+        if store.write(next) {
+            saved = next
+            warning = nil
+        } else {
+            warning = "布局未保存，请重试"
+        }
+        onLayout()
     }
 
     func reset() {

@@ -70,7 +70,7 @@ final class DataLoader: ObservableObject {
                 lastSnapshotHadAccounts = widget.channels.contains {
                     !$0.accounts.isEmpty || $0.accountIssue != nil || $0.selectedKey != nil
                 }
-                if oldValue == nil {
+                if needsDirectoryRefresh(widget, previous: oldValue) {
                     Task(priority: .utility) { @MainActor in
                         _ = await self.accountDirectories(for: self.activeAccountProviders)
                     }
@@ -335,6 +335,37 @@ final class DataLoader: ObservableObject {
     var activeAccountProviders: [DaemonProviderMeta] {
         let ids = Set(widget?.channels.map(\.id) ?? [])
         return activeProviderRegistry.filter { $0.detected || !ids.isDisjoint(with: $0.channelIDs) }
+    }
+
+    private func providerID(for channel: ChannelQuota) -> String? {
+        guard let key = DaemonProviderMeta.key(channel.id) else { return nil }
+        return DaemonProviderMeta.canonical(key, in: activeProviderRegistry)
+    }
+
+    private func needsDirectoryRefresh(_ snapshot: WidgetSnapshot, previous: WidgetSnapshot?) -> Bool {
+        guard let previous else { return true }
+        var refresh = false
+        for channel in snapshot.channels {
+            guard let provider = providerID(for: channel) else { continue }
+            let old = previous.channels.first { $0.id == channel.id }
+            let unchanged = old?.accounts.elementsEqual(channel.accounts) {
+                $0.id == $1.id && $0.name.alias == $1.name.alias
+            }
+            if unchanged != true {
+                // A list started before a rename or membership change can no longer satisfy this read.
+                pendingAccountReads.removeValue(forKey: provider)?.cancel()
+                refresh = true
+            } else if let key = channel.selectedKey,
+                      cachedAccountDirectories[provider]?.members.contains(where: { $0.id == key && !$0.removed }) != true {
+                refresh = true
+            }
+        }
+        return refresh
+    }
+
+    func overviewAccount(for channel: ChannelQuota) -> OverviewAccount {
+        let directory = providerID(for: channel).flatMap { cachedAccountDirectories[$0] }
+        return OverviewAccount(channel: channel, directory: directory)
     }
 
     static func manualRefreshTimeout(
@@ -763,11 +794,27 @@ final class DataLoader: ObservableObject {
 
     @MainActor func selectAccount(_ key: String, channel: String) {
         guard widget?.channels.first(where: { $0.id == channel })?.accounts.contains(where: { $0.id == key && !$0.removed }) == true else { return }
-        do {
-            try accountViews.select(key, channel: channel)
-            accountErrors[channel, default: [:]][key] = nil
-            loadWidgetSnapshot()
-        } catch { accountErrors[channel, default: [:]][key] = "保存账号选择失败" }
+        selectAccount(key, channels: [channel])
+    }
+
+    @MainActor func cycleAccount(channels channelIDs: [String], step: Int) {
+        guard let first = channelIDs.first, let channel = widget?.channels.first(where: { $0.id == first }) else { return }
+        let accounts = channel.accounts.filter { !$0.removed }
+        let count = accounts.count
+        guard count > 1 else { return }
+        let index = accounts.firstIndex { $0.id == channel.selectedKey } ?? 0
+        let next = accounts[(index + step % count + count) % count].id
+        selectAccount(next, channels: channelIDs)
+    }
+
+    @MainActor private func selectAccount(_ key: String, channels: [String]) {
+        for channel in channels {
+            do {
+                try accountViews.select(key, channel: channel)
+                accountErrors[channel, default: [:]][key] = nil
+            } catch { accountErrors[channel, default: [:]][key] = "保存账号选择失败" }
+        }
+        loadWidgetSnapshot()
     }
 
     @MainActor func refreshAccount(_ key: String, channel: String) async {

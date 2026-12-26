@@ -83,6 +83,7 @@ struct AccountTests {
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         candidateAccountLabelRegressions()
+        try overviewLabels()
         let identityFailures = existingAccountRows()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let views = dir.appendingPathComponent("view-selection/local")
@@ -95,6 +96,7 @@ struct AccountTests {
         try Data(#"{"version":1,"account_key":"acc_b","updated_at":"2026-12-20T11:00:00Z"}"#.utf8).write(to: file)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AccountFixture.self]
+        try await directoryUpdates(in: dir.appendingPathComponent("updates"), session: URLSession(configuration: config))
         try await accountPresentation(in: dir.appendingPathComponent("presentation"),
                                       session: URLSession(configuration: config))
         let revokedFailures = try await revokedSnapshots(in: dir, session: URLSession(configuration: config))
@@ -243,6 +245,93 @@ struct AccountTests {
         print("Account directory, targeted refresh, isolated model buckets and pin controls passed")
     }
 
+    static func overviewLabels() throws {
+        typealias Row = [String: Any]
+        let email = "usr10042991234" + "@" + "example.com"
+        let first: Row = ["account_key": "acc_a"]
+        let second: Row = ["account_key": "acc_b"]
+        let named: Row = ["account_key": "acc_b", "email": email, "org_name": "组织"]
+        func account(_ rows: [Row], _ members: [Row] = [], key: String = "acc_b") throws -> OverviewAccount {
+            var row: Row = ["id": "codex", "detected": true]
+            if !rows.isEmpty { row["accounts"] = rows; row["account_key"] = key }
+            let card = QuotaSnapshotV2Parser.parse(["channels": [row]]).channels[0]
+            let data = try JSONSerialization.data(withJSONObject: ["provider_id": "codex", "accounts": members])
+            return OverviewAccount(channel: card, directory: try JSONDecoder().decode(AccountDirectory.self, from: data))
+        }
+        let multi = try account([first, second], [first, named])
+        precondition(multi.compactAccountLabel(maxPrefix: 8) == "usr10042..." && multi.email == email)
+        precondition(multi.compactAccountLabel(maxPrefix: 12) == "usr100429912...")
+        let single = try account([], [["account_key": "default", "email": email, "readonly": true],
+                                      ["account_key": "acc_old", "state": "account_missing"]])
+        precondition(single.compactAccountLabel(maxPrefix: 8) == "usr10042...")
+        let snapshotAlias: Row = ["account_key": "acc_b", "alias": "别名"]
+        let cases: [(OverviewAccount, String?)] = try [
+            (account([second], [named]), "usr10042..."),
+            (account([snapshotAlias], [named]), "别名"),
+            (account([second], [["account_key": "acc_b", "alias": "abcdefghij", "email": email]]), "abcdefgh..."),
+            (account([first, second], [["account_key": "acc_b", "org_name": "组织"]]), "组织"),
+            (account([first, second], key: "acc_a"), "账号1"),
+            (account([first, second]), "账号2"),
+            (account([first, second], [["account_key": "acc_b", "alias": "acc_b"]]), "账号2"),
+            (account([second], [first]), nil), (account([], [first, named]), nil), (account([]), nil)
+        ]
+        for (item, expected) in cases {
+            let label = item.compactAccountLabel(maxPrefix: 8)
+            precondition(label == expected && label?.hasPrefix("acc_") != true)
+        }
+    }
+
+    static func directoryUpdates(in dir: URL, session: URLSession) async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tool = dir.appendingPathComponent("list")
+        let snapshot = dir.appendingPathComponent("quota.json")
+        let listing = dir.appendingPathComponent("directory.json")
+        try Data("""
+        #!/bin/sh
+        [ "$1 $2 $3 $4" = "accounts list --provider codex" ] || exit 2
+        dir="$(dirname "$0")"
+        cat "$dir/directory.json"
+        if [ -f "$dir/delay" ]; then
+          mv "$dir/delay" "$dir/reading"
+          sleep 0.5
+        fi
+        """.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let loader = DataLoader(quotaURL: snapshot, injectedSession: session, accountTool: tool.path)
+        defer { loader.stop() }
+        func update(_ key: String, _ alias: String, listed: String) async throws {
+            let row = ["account_key": key, "alias": alias]
+            try JSONSerialization.data(withJSONObject: ["provider_id": "codex", "accounts": [
+                ["account_key": listed, "alias": alias]
+            ]]).write(to: listing, options: .atomic)
+            try JSONSerialization.data(withJSONObject: ["schema_version": 2, "provider_registry": [["id": "codex"]],
+                "channels": [["id": "codex", "detected": true, "account_key": key, "accounts": [row]]]
+            ]).write(to: snapshot, options: .atomic)
+            loader.refresh()
+            for _ in 0..<100 {
+                let member = loader.cachedAccountDirectories["codex"]?.members.first
+                if member?.id == listed && member?.alias == alias { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            print("FAIL directory did not follow snapshot", alias)
+            exit(1)
+        }
+        try await update("acc_a", "原名", listed: "acc_a")
+        try await update("acc_a", "新名", listed: "acc_a")
+        try await update("acc_b", "待补齐", listed: "acc_a")
+        try await update("acc_b", "待补齐", listed: "acc_b")
+        try Data().write(to: dir.appendingPathComponent("delay"))
+        let stale = Task { try? await loader.accounts(provider: "codex") }
+        let reading = dir.appendingPathComponent("reading")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: reading.path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(FileManager.default.fileExists(atPath: reading.path))
+        try await update("acc_b", "最终名", listed: "acc_b")
+        _ = await stale.value
+        precondition(loader.cachedAccountDirectories["codex"]?.members.first?.alias == "最终名")
+    }
+
     static func accountPresentation(in dir: URL, session: URLSession) async throws {
         let files = FileManager.default
         try files.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -329,6 +418,7 @@ struct AccountTests {
         let warm = AccountManagerView(loader: loader, overviewLayout: layout, onBack: {})
         precondition(warm.displayedProviders.map(\.providerID) == ids)
         precondition(warm.displayedProviders.allSatisfy { $0.members.first?.email == email })
+        precondition(manager.channels(for: agy).allSatisfy { loader.overviewAccount(for: $0).email == email })
         func titlePixels(_ text: some View) -> Data {
             let rendered = ImageRenderer(content: text.frame(width: 314, alignment: .leading))
             rendered.scale = 2

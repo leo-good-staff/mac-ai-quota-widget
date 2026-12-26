@@ -412,7 +412,8 @@ struct ExpandedCard: View {
                     .position(x: heading.frame.midX, y: heading.frame.midY)
             }
             ForEach(plan.slots) { slot in
-                OverviewCard(id: slot.id, channels: cards.channels, loader: loader, state: state, editing: session.editing)
+                OverviewCard(id: slot.id, pairedID: slot.pairedID, channels: cards.channels,
+                             loader: loader, state: state, editing: session.editing)
                     .frame(width: slot.frame.width, height: slot.frame.height)
                     .overlay {
                         if session.editing {
@@ -595,20 +596,23 @@ private struct QuotaCard<Trailing: View, Dials: View>: View {
     let title: String
     var credits: String? = nil
     var channel: ChannelQuota? = nil
+    var merged = false
     @Environment(\.channelIcons) var icons
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let dials: () -> Dials
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 if let icons, let channel {
-                    ChannelIcon(channelID: channel.id, icons: icons, defaultIcon: channel.defaultIcon, size: 12)
+                    ChannelIcon(channelID: merged ? "antigravity" : channel.id, icons: icons,
+                                defaultIcon: merged ? nil : channel.defaultIcon, size: 12)
                 }
                 Text(title)
                     .font(.system(size: 10.5, weight: .semibold))
+                    .minimumScaleFactor(0.75)
                     .layoutPriority(1)
-                Spacer(minLength: 2)
+                Spacer(minLength: 0)
                 trailing()
             }
             .frame(height: 16)
@@ -636,6 +640,7 @@ struct GaugeView: View {
     let remaining: Double?   // nil = unknown ("--")
     let period: String       // 周 / 5h / 月 / AO
     var caption: Text? = nil
+    var compact = false
 
     var body: some View {
         let reading = QuotaDisplay(remaining)
@@ -644,39 +649,54 @@ struct GaugeView: View {
                 QuotaArc(reading: reading, sweep: 0.75, line: 4)
                     .rotationEffect(.degrees(135))
                 Text(reading.percent ?? "--")
-                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    .font(.system(size: compact ? 9.5 : 10.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(reading.isUnknown ? Color.secondary : .primary)
                     .offset(y: -3)
                 Text(period)
                     .font(.system(size: 8, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .offset(y: 14)
+                    .offset(y: compact ? 12 : 14)
             }
-            .frame(width: 44, height: 44)
+            .frame(width: compact ? 40 : 44, height: compact ? 40 : 44)
             caption
         }
-        .frame(height: 55, alignment: .top) // Reserve the reset line even without a caption.
+        .frame(height: compact ? 52 : 55, alignment: .top) // Reserve the reset line even without a caption.
     }
 }
 
-/// One provider sub-card (~162 x 94pt): channel name on the top left, rings centered
-/// with each period's reset time directly under its ring.
+/// A single channel or two Antigravity channels sharing a header.
 struct ProviderCard: View {
     let channel: ChannelQuota
     var subTextOverride: String?
     var tooltipOverride: String?
     var isRefreshing: Bool = false
     var alert: ChannelAlert? = nil
+    var account: OverviewAccount?
+    var paired: OverviewCards.Reading?
+    var pairedAccount: OverviewAccount?
+    var onCycle: ((Int) -> Void)?
+    @Environment(\.channelIcons) private var icons
 
     private var subText: String? { subTextOverride ?? channel.subText }
+    private var separateAccounts: Bool {
+        guard let paired else { return false }
+        return paired.channel.selectedKey != channel.selectedKey
+    }
+    private var title: String {
+        let name = paired == nil ? channel.name : "Antigravity"
+        guard !separateAccounts, let label = account?.compactAccountLabel(maxPrefix: paired == nil ? 8 : 12)
+        else { return name }
+        return "\(name) · \(label)"
+    }
+
     private var tooltip: String? {
-        let details = tooltipOverride ?? channel.detailTooltip
-        guard channel.displayName != channel.name else { return details }
-        return [channel.displayName, details].compactMap { $0 }.joined(separator: "\n")
+        let parts = [account?.email, separateAccounts ? pairedAccount?.email : nil,
+                     tooltipOverride ?? channel.detailTooltip, paired?.channel.detailTooltip, paired?.alert?.detail]
+        return ChannelAlert.mergedTooltip(base: parts.compactMap { $0 }.joined(separator: "\n"), detail: alert?.detail)
     }
 
     var body: some View {
-        if let help = ChannelAlert.mergedTooltip(base: tooltip, detail: alert?.detail) {
+        if let help = tooltip {
             cardContent.help(help)
         } else {
             cardContent
@@ -684,38 +704,82 @@ struct ProviderCard: View {
     }
 
     private var cardContent: some View {
-        QuotaCard(title: channel.displayName, credits: channel.gauges.count <= 1 ? subText : nil, channel: channel) {
+        QuotaCard(title: title, credits: paired == nil && channel.gauges.count <= 1 ? subText : nil,
+                  channel: channel, merged: paired != nil) {
             if isRefreshing {
                 BreathingDot()
                     .transition(.identity)
-            } else if let alert {
-                Text(alert.badge)
+            } else if let alert = alert ?? paired?.alert {
+                let compact = paired == nil && (account?.count ?? 0) > 1 && onCycle != nil
+                Text(compact ? "!" : alert.badge)
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundStyle(QuotaColors.alertColor(alert))
                     .fixedSize()
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
+                    .help(alert.detail)
+            }
+            if let account, account.count > 1, let onCycle {
+                AccountSwitcher(account: account, cycle: onCycle)
             }
         } dials: {
-            if channel.gauges.isEmpty && (channel.hasAccountMenu || channel.selectedKey != nil) {
-                Text(channel.accountIssue ?? alert?.detail ?? "暂无额度窗口")
-                    .foregroundStyle(.secondary).frame(height: 55)
-            } else if channel.gauges.count > 3 {
-                ScrollView(.horizontal, showsIndicators: false) { dials }
-                    .frame(width: 144, height: 55)
+            if let paired {
+                HStack(spacing: 0) {
+                    column(channel, account: account, alert: alert)
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1, height: 62)
+                    column(paired.channel, account: pairedAccount, alert: paired.alert)
+                }
             } else {
-                dials
+                ProviderDials(channel: channel, alert: alert)
             }
         }
-        .opacity(channel.isStale ? 0.45 : 1)
+        .opacity(paired == nil && channel.isStale ? 0.45 : 1)
+    }
+
+    private func column(_ card: ChannelQuota, account: OverviewAccount?, alert: ChannelAlert?) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                if let icons {
+                    ChannelIcon(channelID: card.id, icons: icons, defaultIcon: card.defaultIcon, size: 10)
+                }
+                Text(card.name)
+                if separateAccounts, let label = account?.compactAccountLabel(maxPrefix: 8) {
+                    Text("· " + label)
+                }
+            }
+            .font(.system(size: 9, weight: .semibold))
+            .frame(height: 12)
+            ProviderDials(channel: card, alert: alert, compact: true)
+        }
+        .frame(maxWidth: .infinity)
+        .opacity(card.isStale ? 0.45 : 1)
+    }
+}
+
+private struct ProviderDials: View {
+    let channel: ChannelQuota
+    let alert: ChannelAlert?
+    var compact = false
+
+    var body: some View {
+        if channel.gauges.isEmpty && (channel.hasAccountMenu || channel.selectedKey != nil || compact) {
+            Text(channel.accountIssue ?? alert?.detail ?? "暂无额度窗口")
+                .foregroundStyle(.secondary).frame(height: compact ? 52 : 55)
+        } else if channel.gauges.count > 3 {
+            ScrollView(.horizontal, showsIndicators: false) { dials }
+                .frame(width: 144, height: compact ? 52 : 55)
+        } else {
+            dials
+        }
     }
 
     private var dials: some View {
         HStack(spacing: channel.gauges.count >= 3 ? 6 : 10) {
             ForEach(Array(channel.gauges.enumerated()), id: \.offset) { _, g in
                 GaugeView(remaining: g.remaining, period: g.period,
-                          caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) })
+                          caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) },
+                          compact: compact)
             }
         }
     }
