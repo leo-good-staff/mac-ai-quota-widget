@@ -975,6 +975,108 @@ def _register_agy_ab(agy_env, capsys):
     return key_a, key_b
 
 
+def _agy_isolation_verified(home):
+    snapshot = json.loads(snapshot_path(home).read_text())
+    return next(p["isolation_verified"] for p in snapshot["provider_registry"] if p["id"] == "antigravity")
+
+
+@pytest.fixture
+def verified_agy(agy_env, capsys):
+    keys = _register_agy_ab(agy_env, capsys)
+    snapshot = _cli(capsys, "refresh-now", "--provider", "antigravity")
+    assert _agy_isolation_verified(agy_env["home"]) is True
+    channels = {c["id"]: c for c in snapshot["channels"] if c["provider"] == "antigravity"}
+    assert set(channels) == {"agy-gemini", "agy-claude"}
+    for channel in channels.values():
+        assert channel["status"] == "ok"
+        assert {a["account_key"] for a in channel["accounts"] if a["gauges"]} == set(keys)
+    return channels
+
+
+class _FastCodex(CodexProvider):
+    def detect(self, home):
+        return True
+
+    def fetch(self, home, timeout):
+        time.sleep(0.05)
+        return [ChannelResult.ok("codex", [GaugeWindow("周", 10080, 55.0)])]
+
+
+def test_agy_isolation_survives_fast_poll(agy_env, verified_agy):
+    home = agy_env["home"]
+    fast = _FastCodex()
+    result = run_refresh(home, plugins=[fast], registry_plugins=[fast, AntigravityProvider()],
+                         scheduled=True, lock_checker=lambda: False)
+    assert next(c for c in result.channels if c.id == "codex").status == "ok"
+    assert _agy_isolation_verified(home) is True
+    channels = load_snapshot(home).to_dict()["channels"]
+    assert {c["id"]: c for c in channels if c["provider"] == "antigravity"} == verified_agy
+
+
+def test_agy_isolation_survives_stream_while_canary_pending(agy_env, verified_agy):
+    import io
+    from ai_quota_daemon.providers.kimi import KimiProvider
+
+    home = agy_env["home"]
+    agy_env["state"]["canary"]["sleep_sec"] = 0.3
+    agy_env["save_state"]()
+    observed = []
+
+    class Progress(io.StringIO):
+        def write(self, line):
+            event = json.loads(line)
+            observed.append((event.get("provider", event["event"]), _agy_isolation_verified(home)))
+            return super().write(line)
+
+    # Unconfigured Kimi triggers the initial write before either fetch completes.
+    run_refresh(home, plugins=[_FastCodex(), AntigravityProvider(), KimiProvider()], stream=True,
+                out_stream=Progress(), lock_checker=lambda: False)
+    assert observed == [("start", True), ("codex", True), ("antigravity", True), ("done", True)]
+
+
+def test_agy_isolation_requires_prior_snapshot_verification(agy_env, capsys):
+    home = agy_env["home"]
+    _register_agy_ab(agy_env, capsys)
+    run_refresh(home, provider_filter="codex", lock_checker=lambda: False)
+    assert _agy_isolation_verified(home) is False
+
+
+@pytest.mark.parametrize("case", ["corrupt", "empty", "all_missing", "one_unverified"])
+def test_agy_isolation_rejects_stale_verification_after_registry_change(agy_env, verified_agy, case):
+    from ai_quota_daemon.account_registry import edit_local_members, local_registry_path
+
+    home = agy_env["home"]
+    path = local_registry_path(home, "antigravity")
+    if case == "corrupt":
+        path.write_text("{")
+    else:
+        with edit_local_members(path, home=home) as members:
+            if case == "empty":
+                members.clear()
+            elif case == "all_missing":
+                for member in members:
+                    member["state"] = "account_missing"
+            else:
+                members[0]["state"] = "isolation_unverified"
+
+    run_refresh(home, provider_filter="codex", lock_checker=lambda: False)
+    assert _agy_isolation_verified(home) is False
+
+
+def test_agy_isolation_failed_canary_stays_unverified_after_partial_poll(agy_env, verified_agy):
+    home = agy_env["home"]
+    agy_env["state"]["canary"] = {"returncode": 0, "payload": _agy_payload()}
+    agy_env["save_state"]()
+    run_refresh(home, provider_filter="antigravity", lock_checker=lambda: False)
+    assert _agy_isolation_verified(home) is False
+    run_refresh(home, provider_filter="codex", lock_checker=lambda: False)
+    assert _agy_isolation_verified(home) is False
+    for channel in load_snapshot(home).channels:
+        if channel.id in verified_agy:
+            assert channel.accounts_error == "isolation_unverified"
+            assert not channel.gauges and all(not a.gauges for a in channel.accounts)
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_agy_quota_probes_never_open_browser(agy_env, tmp_path, monkeypatch, capsys, legacy):
     opened = tmp_path / "opened"

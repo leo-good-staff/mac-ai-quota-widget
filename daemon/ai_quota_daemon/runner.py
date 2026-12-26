@@ -256,7 +256,7 @@ def run_refresh(
                         out[p.provider_id] = active_index(members)
             return out
 
-        def _build_registry_entries() -> list[dict[str, object]]:
+        def _build_registry_entries(existing_snap: SnapshotV2 | None) -> list[dict[str, object]]:
             entries: list[dict[str, object]] = []
             for plugin in all_registered:
                 if plugin.provider_id in detected_map:
@@ -268,16 +268,14 @@ def run_refresh(
                         is_det = False
                 if plugin.channels:
                     caps = (
-                        batch.capabilities_for(plugin)
-                        if plugin.provider_id in managed
+                        batch.capabilities_for(plugin, existing_snapshot=existing_snap)
+                        if batch.enabled(plugin)
                         else plugin.account_capabilities(resolved_home)
                     )
                     entries.append(plugin.to_registry_entry(is_det, capabilities_override=caps))
                 else:
                     entries.append(plugin.to_registry_entry(is_det))
             return entries
-
-        registry_entries = _build_registry_entries()
 
         pending = [p.provider_id for p in detected_plugins]
 
@@ -303,6 +301,7 @@ def run_refresh(
                 if batch.revocation_error is not None:
                     raise batch.revocation_error
                 existing = load_snapshot(home)
+                registry_entries = _build_registry_entries(existing)
                 snap = merge_channel_results(
                     existing,
                     undetected_results,
@@ -371,8 +370,8 @@ def run_refresh(
                         with write_lock:
                             if batch.revocation_error is not None:
                                 raise batch.revocation_error
-                            registry_entries = _build_registry_entries()
                             existing = load_snapshot(home)
+                            registry_entries = _build_registry_entries(existing)
                             snap = merge_channel_results(
                                 existing,
                                 res_list,
@@ -398,8 +397,8 @@ def run_refresh(
         with write_lock:
             if batch.revocation_error is not None:
                 raise batch.revocation_error
-            registry_entries = _build_registry_entries()
             existing = load_snapshot(home)
+            registry_entries = _build_registry_entries(existing)
             final_snap = merge_channel_results(
                 existing,
                 all_results if not stream else [],

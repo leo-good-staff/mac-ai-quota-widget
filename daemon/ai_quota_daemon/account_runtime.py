@@ -641,9 +641,9 @@ class AccountBatch:
         self.home, self.account, self.refresh = home, account, refresh
         self._snapshot_lock = snapshot_lock or threading.Lock()
         self.revocation_error: RevocationError | None = None
-        existing = load_snapshot(home)
+        self._initial_snapshot = load_snapshot(home)
         self.bound = {
-            c.provider for c in (existing.channels if existing else ())
+            c.provider for c in (self._initial_snapshot.channels if self._initial_snapshot else ())
             if c.accounts and any(a.source_kind != "ao_managed" for a in c.accounts)
         }
         self.isolation_state: dict[str, bool] = {}
@@ -665,10 +665,26 @@ class AccountBatch:
             return bool(members)
         return plugin.provider_id in self.bound
 
-    def capabilities_for(self, plugin) -> dict[str, Any]:
+    def capabilities_for(self, plugin, existing_snapshot: SnapshotV2 | None = None) -> dict[str, Any]:
         caps = dict(plugin.account_capabilities(self.home))
-        if plugin.provider_id in self.isolation_state:
-            caps["isolation_verified"] = bool(self.isolation_state[plugin.provider_id])
+        provider_id = plugin.provider_id
+        if provider_id in self.isolation_state:
+            caps["isolation_verified"] = bool(self.isolation_state[provider_id])
+            return caps
+
+        # A skipped or still pending provider can only retain a non-revoked verification.
+        members, err = read_local_members(self.home, provider_id)
+        previous = existing_snapshot or self._initial_snapshot
+        caps["isolation_verified"] = (
+            err is None and bool(members)
+            and any(m.get("state") != "account_missing" for m in members)
+            and not any(m.get("state") == "isolation_unverified" for m in members)
+            and previous is not None
+            and any(p.get("id") == provider_id and p.get("isolation_verified") is True
+                    for p in previous.provider_registry)
+            and not any(c.provider == provider_id and c.accounts_error == "isolation_unverified"
+                        for c in previous.channels)
+        )
         return caps
 
     def select(self, plugins, config):
