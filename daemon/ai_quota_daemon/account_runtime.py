@@ -435,6 +435,8 @@ def account_command(
     plugin, home: Path, action: str, key: str | None = None, alias: str | None = None,
     *, codex_home: str | None = None, gemini_dir: str | None = None,
     collapse_matching_default: bool = False,
+    adopt_isolated_slot: bool = False,
+    _commit_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute accounts CLI action. Only alias/remove/default callers hold refresh-now.lock.
 
@@ -500,6 +502,8 @@ def account_command(
         return _commit_member_change(plugin, home, path, key, result, remove=(action == "remove"))
 
     if action == "add":
+        if _commit_meta is not None:
+            _commit_meta.clear()
         alias_val = "" if alias is None else alias
         if alias_val != "" and not safe_label(alias_val):
             result["accounts_error"] = "invalid_alias"
@@ -526,6 +530,7 @@ def account_command(
                 "gemini_dir": gemini_dir,
                 "alias": alias_val,
                 "collapse_matching_default": bool(collapse_matching_default),
+                "adopt_isolated_slot": bool(adopt_isolated_slot),
             },
             existing or [],
             add_timeout,
@@ -547,18 +552,76 @@ def account_command(
             with acquire_refresh_lock(home):
                 with edit_local_members(path, home=home) as members:
                     active = [m for m in members if m.get("state") != "account_missing"]
-                    active_claims = {m["claim_digest"] for m in active if m.get("claim_digest")}
                     active_paths = {resolve_locator_path(m["locator"], home) for m in active}
+                    default_kind = "codex_default" if plugin.provider_id == "codex" else "gemini_default"
+                    isolated_kind = "codex_home" if plugin.provider_id == "codex" else "gemini_dir"
+                    adoptions: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                    pending_entries: list[dict[str, Any]] = []
                     for entry in new_entries:
+                        adopt_target_key = entry.pop("_adopt_target_key", None)
+                        implicit_default = entry.pop("_implicit_default_backfill", False)
                         resolved = resolve_locator_path(entry["locator"], home)
                         if resolved is None:
                             result["accounts_error"] = "forbidden_path"
                             return result
-                        if entry.get("claim_digest") in active_claims or resolved in active_paths:
+                        if implicit_default and active:
+                            continue
+                        if adopt_target_key is not None:
+                            matched = next(
+                                (m for m in active if m["account_key"] == adopt_target_key),
+                                None,
+                            )
+                            if matched is None:
+                                result["accounts_error"] = "account_missing"
+                                result["accounts"] = [public_member(m) for m in members]
+                                return result
+                            can_adopt = (
+                                adopt_isolated_slot
+                                and matched["locator"].get("kind") == default_kind
+                                and matched.get("claim_digest") == entry.get("claim_digest")
+                                and entry["locator"].get("kind") == isolated_kind
+                                and resolved != resolve_locator_path({"kind": default_kind}, home)
+                                and resolved not in active_paths
+                            )
+                            if not can_adopt:
+                                result["accounts_error"] = "identity_conflict"
+                                result["accounts"] = [public_member(m) for m in members]
+                                return result
+                            adoptions.append((matched, entry))
+                            continue
+                        matched = next(
+                            (m for m in active if m.get("claim_digest") == entry.get("claim_digest")),
+                            None,
+                        )
+                        if matched is not None or resolved in active_paths:
                             result["accounts_error"] = "identity_conflict"
+                            if matched is not None and matched["locator"].get("kind") != default_kind:
+                                result["message"] = "该账号已独立登记，无需重复添加"
                             result["accounts"] = [public_member(m) for m in members]
                             return result
-                    members.extend(new_entries)
+                        pending_entries.append(entry)
+                    has_default = any(m.get("is_default") for m in active)
+                    for index, entry in enumerate(pending_entries):
+                        entry["is_default"] = not has_default and index == 0
+                    for matched, entry in adoptions:
+                        for field in (
+                            "source_kind", "locator", "org_id", "org_name", "account_fp8",
+                            "claim_digest", "identity_verified", "state",
+                        ):
+                            matched[field] = entry[field]
+                        if alias_val:
+                            matched["alias"] = alias_val
+                    members.extend(pending_entries)
+                    if _commit_meta is not None:
+                        _commit_meta.update({
+                            "added_keys": [m["account_key"] for m in pending_entries],
+                            "adopted_keys": [m["account_key"] for m, _entry in adoptions],
+                            "used_default": (
+                                not adoptions
+                                and len(pending_entries) == 1
+                                and pending_entries[0]["locator"].get("kind") == default_kind
+                            ),
+                        })
                     result["accounts"] = [public_member(m) for m in members]
         except ValueError:
             result["accounts_error"] = "registry_invalid"

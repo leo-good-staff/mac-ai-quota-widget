@@ -12,7 +12,7 @@ import sys
 import time
 from typing import Any, Sequence
 
-from .account_login import complete_login, login_browser, login_terminal
+from .account_login import cleanup_unregistered_login_slot, complete_login, login_browser, login_terminal
 from .account_runtime import RevocationError, account_command
 from .config import (
     DaemonConfigError,
@@ -162,6 +162,16 @@ def _cmd_accounts(args: argparse.Namespace) -> int:
                 )
             else:
                 result = login_browser(plugin, resolve_home(), alias=args.alias)
+        elif args.action == "complete-login" and args.cleanup_unregistered:
+            cleaned = cleanup_unregistered_login_slot(
+                resolve_home(), plugin.provider_id, Path(args.slot or "").expanduser(),
+            )
+            result = {
+                "provider_id": plugin.provider_id,
+                "accounts": [],
+                "accounts_error": None,
+                "cleanup_unregistered": cleaned,
+            }
         elif args.action == "complete-login":
             result = complete_login(plugin, resolve_home(), args.slot, alias=args.alias)
         elif args.action in ("list", "add"):
@@ -388,6 +398,8 @@ def build_parser() -> argparse.ArgumentParser:
     accounts.add_argument("--method", choices=("browser", "terminal"), default="browser",
                           help="Login flow method for `accounts login`")
     accounts.add_argument("--slot", help="Managed login slot directory for `accounts complete-login`")
+    accounts.add_argument("--cleanup-unregistered", action="store_true",
+                          help="Safely clean a complete-login slot only when no active registration references it")
     accounts.add_argument("--codex-home", help="Explicit CODEX_HOME directory for isolated Codex account")
     accounts.add_argument("--gemini-dir", help="Explicit Gemini directory for isolated Antigravity account")
     accounts.add_argument("--json", action="store_true")

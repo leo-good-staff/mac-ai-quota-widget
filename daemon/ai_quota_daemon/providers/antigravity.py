@@ -436,10 +436,27 @@ class AntigravityAccountAdapter:
 
         default_path = (home / ".gemini").resolve(strict=False)
         existing_active = [m for m in members if m.get("state") != "account_missing"]
-        existing_claims = {m.get("claim_digest") for m in existing_active if m.get("claim_digest")}
         existing_paths = {resolve_locator_path(m["locator"], home) for m in existing_active}
-        if probed["claim_digest"] in existing_claims or target_path in existing_paths:
-            return [], "identity_conflict", True, "该账号或目录已登记"
+        matched = next(
+            (m for m in existing_active if m.get("claim_digest") == probed["claim_digest"]),
+            None,
+        )
+        adopt_existing = (
+            matched
+            if spec.get("adopt_isolated_slot")
+            and target_path != default_path
+            and matched is not None
+            and matched["locator"].get("kind") == "gemini_default"
+            else None
+        )
+        if (matched is not None and adopt_existing is None) or target_path in existing_paths:
+            message = (
+                "该账号已独立登记，无需重复添加"
+                if spec.get("adopt_isolated_slot") and matched is not None
+                and matched["locator"].get("kind") != "gemini_default"
+                else "该账号或目录已登记"
+            )
+            return [], "identity_conflict", True, message
 
         to_add: list[dict[str, Any]] = []
         if not existing_active and target_path != default_path and default_path.is_dir():
@@ -447,7 +464,9 @@ class AntigravityAccountAdapter:
                 default_probe = _probe_gemini_dir(agy_bin, default_path, timeout, default_login=True)
                 if default_probe.get("consistent_identity"):
                     if default_probe["claim_digest"] == probed["claim_digest"]:
-                        if spec.get("collapse_matching_default"):
+                        if spec.get("adopt_isolated_slot"):
+                            pass
+                        elif spec.get("collapse_matching_default"):
                             return [
                                 new_member_entry(
                                     source_kind="local_native",
@@ -462,20 +481,26 @@ class AntigravityAccountAdapter:
                                     state="active",
                                 )
                             ], None, True, None
-                        return [], "identity_conflict", False, "默认目录与指定目录返回相同规范身份，拒绝重复登记"
-                    to_add.append(new_member_entry(
-                        source_kind="local_native", locator={"kind": "gemini_default"},
-                        org_id=None, org_name=None, account_fp8=default_probe["account_fp8"],
-                        claim_digest=default_probe["claim_digest"], identity_verified=True,
-                        is_default=True, alias="", state="active",
-                    ))
+                        else:
+                            return [], "identity_conflict", False, "默认目录与指定目录返回相同规范身份，拒绝重复登记"
+                    if default_probe["claim_digest"] != probed["claim_digest"]:
+                        to_add.append(new_member_entry(
+                            source_kind="local_native", locator={"kind": "gemini_default"},
+                            org_id=None, org_name=None, account_fp8=default_probe["account_fp8"],
+                            claim_digest=default_probe["claim_digest"], identity_verified=True,
+                            is_default=True, alias="", state="active",
+                        ))
+                        to_add[-1]["_implicit_default_backfill"] = True
         locator = {"kind": "gemini_default"} if target_path == default_path else {"kind": "gemini_dir", "path": str(target_path)}
+        is_default = bool(adopt_existing["is_default"]) if adopt_existing is not None else not existing_active and not to_add
         to_add.append(new_member_entry(
             source_kind="local_native", locator=locator, org_id=None, org_name=None,
             account_fp8=probed["account_fp8"], claim_digest=probed["claim_digest"],
-            identity_verified=True, is_default=not existing_active and not to_add,
+            identity_verified=True, is_default=is_default,
             alias=str(spec.get("alias") or ""), state="active",
         ))
+        if adopt_existing is not None:
+            to_add[-1]["_adopt_target_key"] = adopt_existing["account_key"]
         return to_add, None, True, None
 
 

@@ -18,6 +18,9 @@ from .account_registry import (
     create_login_slot,
     is_forbidden_ao_path,
     is_managed_slot_path,
+    load_local_members_locked,
+    local_registry_lock,
+    local_registry_path,
     managed_tmp_dir,
     public_member,
     read_local_members,
@@ -211,6 +214,7 @@ def build_terminal_login_script(
     if alias:
         complete_parts.extend(["--alias", shlex.quote(alias)])
     complete_line = " ".join(complete_parts)
+    safe_cleanup_line = " ".join([*complete_parts, "--cleanup-unregistered", ">/dev/null", "2>&1", "||", "true"])
 
     intro = f"正在为 AIQuotaHUD 登录新的 {display_name} 隔离账号。"
     hint = "可将下方链接复制到任意浏览器或无痕窗口完成登录，授权完成后将自动校验登记。"
@@ -241,11 +245,15 @@ def build_terminal_login_script(
         '  rm -f "$SCRIPT"',
         '  exit "$STATUS"',
         "fi",
+        "safe_cleanup_slot() {",
+        f"  {safe_cleanup_line}",
+        "}",
+        'trap \'trap "" HUP INT TERM; safe_cleanup_slot; rm -f "$SCRIPT"; exit 130\' HUP INT TERM',
         "printf '\\n%s\\n' '登录完成，正在校验并登记账号，请稍候…'",
         complete_line,
         "REG_STATUS=$?",
         'if [ "$REG_STATUS" -ne 0 ]; then',
-        "  cleanup_slot",
+        "  safe_cleanup_slot",
         "  printf '\\n%s\\n' '账号校验或登记失败，已清理临时目录。按回车键关闭窗口…'",
         "  pause_if_tty",
         '  rm -f "$SCRIPT"',
@@ -314,13 +322,34 @@ def _refresh_new_accounts(home: Path, provider_id: str, account_keys: list[str])
     return all_ok
 
 
+def cleanup_unregistered_login_slot(home: Path, provider: str, slot_path: Path) -> bool:
+    resolved_home = resolve_home(home)
+    if is_forbidden_ao_path(slot_path, resolved_home) or not is_managed_slot_path(slot_path, resolved_home, provider):
+        return False
+    slot_resolved = slot_path.expanduser().resolve(strict=False)
+    registry_path = local_registry_path(resolved_home, provider)
+    try:
+        with local_registry_lock(registry_path):
+            if registry_path.exists() or registry_path.is_symlink():
+                _data, members = load_local_members_locked(registry_path, home=resolved_home)
+                if any(
+                    m.get("state") != "account_missing"
+                    and resolve_locator_path(m.get("locator"), resolved_home) == slot_resolved
+                    for m in members
+                ):
+                    return False
+            return remove_managed_slot(resolved_home, provider, slot_path)
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def complete_login(
     plugin,
     home: Path,
     slot: str | None,
     *,
     alias: str | None = None,
-    collapse_default: bool = True,
+    adopt_isolated_slot: bool = True,
 ) -> dict[str, Any]:
     """Validate and register a completed managed login slot, then immediately refresh its quota."""
     resolved_home = resolve_home(home)
@@ -348,12 +377,9 @@ def complete_login(
         return result
 
     slot_resolved = slot_path.resolve(strict=False)
-    existing_active = [m for m in (existing or []) if m.get("state") != "account_missing"]
-    already_registered = any(resolve_locator_path(m["locator"], resolved_home) == slot_resolved for m in existing_active)
 
     def _cleanup_if_unregistered() -> None:
-        if not already_registered:
-            remove_managed_slot(resolved_home, provider, slot_path)
+        cleanup_unregistered_login_slot(resolved_home, provider, slot_path)
 
     if alias_val != "" and not safe_label(alias_val):
         _cleanup_if_unregistered()
@@ -373,51 +399,60 @@ def complete_login(
     if provider == "antigravity":
         share_agy_signin_with_acp(slot_resolved)
 
-    before_keys = {m["account_key"] for m in (existing or [])}
-    add_kwargs: dict[str, Any] = {"collapse_matching_default": bool(collapse_default)}
+    commit_meta: dict[str, Any] = {}
+    add_kwargs: dict[str, Any] = {
+        "adopt_isolated_slot": bool(adopt_isolated_slot),
+        "_commit_meta": commit_meta,
+    }
     if provider == "codex":
         add_kwargs["codex_home"] = str(slot_resolved)
     else:
         add_kwargs["gemini_dir"] = str(slot_resolved)
 
+    pending_signals: list[int] = []
+    previous_handlers: dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+
+    def _defer_signal(signum: int, _frame: object) -> None:
+        pending_signals.append(signum)
+
+    if is_main:
+        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(signum, _defer_signal)
     try:
-        add_result = account_command(plugin, resolved_home, "add", None, alias_val, **add_kwargs)
-    except RefreshLockedError:
+        try:
+            add_result = account_command(plugin, resolved_home, "add", None, alias_val, **add_kwargs)
+        except RefreshLockedError:
+            result["accounts_error"] = "locked"
+            result["message"] = "正在刷新配额，请稍后再试"
+            return result
+    finally:
         _cleanup_if_unregistered()
-        result["accounts_error"] = "locked"
-        result["message"] = "正在刷新配额，请稍后再试"
-        return result
+        if is_main:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+        if pending_signals:
+            raise SystemExit(128 + pending_signals[0])
+
     if add_result.get("accounts_error"):
         _cleanup_if_unregistered()
         if add_result["accounts_error"] == "identity_conflict" and not add_result.get("message"):
             add_result["message"] = "该账号已登记，无需重复添加"
         return add_result
 
-    after_members, after_err = read_local_members(resolved_home, provider)
-    registered_paths = (
-        {
-            resolve_locator_path(m["locator"], resolved_home)
-            for m in after_members
-            if m.get("state") != "account_missing"
-        }
-        if not after_err and after_members is not None
-        else set()
-    )
-    used_default = slot_resolved not in registered_paths
+    used_default = bool(commit_meta.get("used_default"))
     if used_default:
         _cleanup_if_unregistered()
-
-    added_keys = [
-        m["account_key"]
-        for m in (add_result.get("accounts") or [])
-        if m.get("account_key") and m["account_key"] not in before_keys
-    ]
-    refreshed = _refresh_new_accounts(resolved_home, provider, added_keys)
+    added_keys = list(commit_meta.get("added_keys") or [])
+    adopted_keys = list(commit_meta.get("adopted_keys") or [])
+    refreshed = _refresh_new_accounts(resolved_home, provider, [*added_keys, *adopted_keys])
     add_result["used_default"] = used_default
     add_result["quota_refreshed"] = refreshed
     add_result["message"] = (
         "已识别为当前默认账号并完成登记"
         if used_default
+        else "账号已切换为独立登录凭证，桌面端退出不再影响小窗"
+        if adopted_keys
         else "账号登录并登记成功"
     )
     return add_result
@@ -514,7 +549,7 @@ def login_browser(
             return result
 
         handed_off = True
-        return complete_login(plugin, resolved_home, str(slot_dir), alias=alias_val, collapse_default=True)
+        return complete_login(plugin, resolved_home, str(slot_dir), alias=alias_val, adopt_isolated_slot=True)
     except OSError:
         result["accounts_error"] = "source_unavailable"
         result["message"] = f"{display_name} CLI 无法启动，请重试"

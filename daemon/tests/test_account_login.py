@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -24,7 +25,11 @@ from ai_quota_daemon.account_login import (
 )
 from ai_quota_daemon.account_registry import (
     create_login_slot,
+    edit_local_members,
+    fingerprint,
     is_managed_slot_path,
+    local_registry_path,
+    make_claim_digest,
     managed_homes_dir,
     managed_tmp_dir,
     read_local_members,
@@ -362,6 +367,131 @@ def _slot_dirs(home: Path, provider: str) -> list[Path]:
     return sorted(homes.iterdir())
 
 
+def _provider_profile(provider: str, label: str) -> dict:
+    if provider == "codex":
+        return _codex_profile(f"acct-{label}", f"ws-{label}", week_used=35, h5_used=15)
+    return {
+        "email": label + "@example.test",
+        "subject": f"subj-{label}",
+        "payload": _agy_payload(0.7, 0.5),
+    }
+
+
+def _daemon_env(provider: str, ctx: dict, tmp_path: Path, stub: Path) -> dict[str, str]:
+    env = {
+        "HOME": str(ctx["home"]),
+        "USER": "tester",
+        "TMPDIR": str(tmp_path),
+        "LANG": "en_US.UTF-8",
+        "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    env["CODEX_BIN" if provider == "codex" else "AGY_BIN"] = str(stub)
+    return env
+
+
+def _set_login_profile(ctx: dict, profile: dict) -> None:
+    current = json.loads(ctx["state_file"].read_text(encoding="utf-8"))
+    ctx["state"]["profiles"] = current["profiles"]
+    ctx["state"]["login_profile"] = profile
+    ctx["save_state"]()
+
+
+def _setup_default_and_slot(provider: str, tmp_path: Path, monkeypatch, capsys) -> tuple[dict, dict, dict]:
+    default_profile = _provider_profile(provider, "default")
+    setup = _setup_codex if provider == "codex" else _setup_agy
+    ctx = setup(tmp_path, monkeypatch, default_profile=default_profile)
+    first = _cli(capsys, "accounts", "login", "--provider", provider, "--alias", "Second")
+    assert len(first["accounts"]) == 2
+    members, err = read_local_members(ctx["home"], provider)
+    assert err is None and members is not None
+    default_kind = "codex_default" if provider == "codex" else "gemini_default"
+    original = next(m for m in members if m["locator"]["kind"] == default_kind)
+    return ctx, default_profile, original
+
+
+def _seed_slot_login(provider: str, ctx: dict, tmp_path: Path, slot: Path, profile: dict) -> None:
+    _set_login_profile(ctx, profile)
+    env = _daemon_env(provider, ctx, tmp_path, ctx["stub"])
+    if provider == "codex":
+        env["CODEX_HOME"] = str(slot)
+        command = [str(ctx["stub"]), "login"]
+    else:
+        command = [str(ctx["stub"]), f"--gemini_dir={slot}", "login"]
+    cp = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10, check=False)
+    assert cp.returncode == 0, f"stdout={cp.stdout} stderr={cp.stderr}"
+
+
+def _write_probe_gate(
+    provider: str,
+    path: Path,
+    original: Path,
+    *,
+    log_file: Path,
+    counter_file: Path,
+    pause_slot: Path,
+    pause_at: int,
+    ready_file: Path,
+    release_file: Path,
+) -> Path:
+    target_expr = (
+        'os.environ.get("CODEX_HOME", "")'
+        if provider == "codex"
+        else 'next((a.split("=", 1)[1] for a in args if a.startswith("--gemini_dir=")), "")'
+    )
+    probe_expr = 'bool(args) and args[0] == "app-server"' if provider == "codex" else '"login" not in args'
+    script = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import json, os, sys, time
+        from pathlib import Path
+
+        args = sys.argv[1:]
+        target = {target_expr}
+        if {probe_expr}:
+            with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{"target": target}}) + "\\n")
+            if target == {str(pause_slot.resolve())!r}:
+                counter = Path({str(counter_file)!r})
+                count = int(counter.read_text(encoding="utf-8")) + 1 if counter.exists() else 1
+                counter.write_text(str(count), encoding="utf-8")
+                if count == {pause_at}:
+                    Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+                    while not Path({str(release_file)!r}).exists():
+                        time.sleep(0.02)
+        os.execv({str(original)!r}, [{str(original)!r}, *args])
+        """
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _complete_login_process(provider: str, slot: Path, env: dict[str, str]) -> subprocess.Popen:
+    launcher = Path(__file__).resolve().parents[1] / "ai-quota-daemon"
+    return subprocess.Popen(
+        [sys.executable, str(launcher), "accounts", "complete-login", "--provider", provider,
+         "--slot", str(slot), "--json"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _wait_for_file(path: Path, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert path.exists(), f"timed out waiting for {path}"
+
+
+def _finish_json_process(proc: subprocess.Popen, expected_rc: int) -> dict:
+    out, err = proc.communicate(timeout=20)
+    assert proc.returncode == expected_rc, f"rc={proc.returncode} stdout={out} stderr={err}"
+    return json.loads(out)
+
+
 def _is_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -433,7 +563,7 @@ def test_antigravity_browser_login_flag_order_and_snapshot_refresh(tmp_path, mon
     assert {g["period"]: g["remaining_pct"] for g in cla["accounts"][0]["gauges"]} == {"周": 37.5, "5h": 27.5}
 
 
-def test_first_codex_login_matching_default_collapses_and_cleans_slot(tmp_path, monkeypatch, capsys):
+def test_first_codex_login_matching_default_adopts_slot_and_survives_default_removal(tmp_path, monkeypatch, capsys):
     default_prof = _codex_profile("acct-shared-1111", "ws-shared", week_used=40, h5_used=20)
     ctx = _setup_codex(tmp_path, monkeypatch, default_profile=default_prof)
     ctx["state"]["login_profile"] = default_prof
@@ -441,28 +571,45 @@ def test_first_codex_login_matching_default_collapses_and_cleans_slot(tmp_path, 
 
     res = _cli(capsys, "accounts", "login", "--provider", "codex", "--alias", "Primary")
     assert res["accounts_error"] is None
-    assert res["used_default"] is True
+    assert res["used_default"] is False
     assert res["quota_refreshed"] is True
+    assert res["message"] == "账号登录并登记成功"
     assert len(res["accounts"]) == 1
     assert res["accounts"][0]["alias"] == "Primary"
     assert res["accounts"][0]["is_default"] is True
-    assert _slot_dirs(ctx["home"], "codex") == []
 
+    slots = _slot_dirs(ctx["home"], "codex")
+    assert len(slots) == 1
     members, err = read_local_members(ctx["home"], "codex")
-    assert err is None and members is not None
-    assert members[0]["locator"] == {"kind": "codex_default"}
+    assert err is None and members is not None and len(members) == 1
+    assert members[0]["locator"] == {"kind": "codex_home", "path": str(slots[0].resolve())}
 
-    snap = load_snapshot(ctx["home"]).to_dict()
+    auth_path = slots[0] / "auth.json"
+    auth = json.loads(auth_path.read_text(encoding="utf-8"))
+    auth["tokens"]["id_token"] = _jwt({
+        "email": "shared" + "@example.test",
+        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+    })
+    auth_path.write_text(json.dumps(auth), encoding="utf-8")
+    shutil.rmtree(ctx["home"] / ".codex")
+
+    snap = _cli(capsys, "refresh-now", "--provider", "codex")
     codex_ch = next(c for c in snap["channels"] if c["id"] == "codex")
+    assert codex_ch["accounts"][0]["status"] == "ok"
     assert {g["period"]: g["remaining_pct"] for g in codex_ch["accounts"][0]["gauges"]} == {"周": 60.0, "5h": 80.0}
+    listed = _cli(capsys, "accounts", "list", "--provider", "codex")
+    assert len(listed["accounts"]) == 1
+    assert listed["accounts"][0]["email"] == "shared" + "@example.test"
+    assert listed["accounts"][0]["plan"] == "Plus"
+    assert listed["accounts"][0]["source_label"] == f"隔离槽位 ({slots[0].name})"
 
-    # Logging in with the same identity a second time must report identity_conflict and remove the slot.
     dup = _cli(capsys, "accounts", "login", "--provider", "codex", "--alias", "Dup", code=2)
     assert dup["accounts_error"] == "identity_conflict"
-    assert _slot_dirs(ctx["home"], "codex") == []
+    assert dup["message"] == "该账号已独立登记，无需重复添加"
+    assert _slot_dirs(ctx["home"], "codex") == slots
 
 
-def test_first_antigravity_login_matching_default_collapses_and_different_registers_both(tmp_path, monkeypatch, capsys):
+def test_first_antigravity_login_matching_default_adopts_slot_and_survives_default_removal(tmp_path, monkeypatch, capsys):
     shared = {"email": "same" + "@example.test", "subject": "subj-same", "payload": _agy_payload(0.6, 0.4)}
     ctx = _setup_agy(tmp_path, monkeypatch, default_profile=shared)
     ctx["state"]["login_profile"] = shared
@@ -470,20 +617,349 @@ def test_first_antigravity_login_matching_default_collapses_and_different_regist
 
     res = _cli(capsys, "accounts", "login", "--provider", "antigravity", "--alias", "Main")
     assert res["accounts_error"] is None
-    assert res["used_default"] is True
+    assert res["used_default"] is False
     assert res["quota_refreshed"] is True
-    assert _slot_dirs(ctx["home"], "antigravity") == []
-    members, _ = read_local_members(ctx["home"], "antigravity")
-    assert members[0]["locator"] == {"kind": "gemini_default"}
+    assert len(res["accounts"]) == 1
+    slots = _slot_dirs(ctx["home"], "antigravity")
+    assert len(slots) == 1
+    members, err = read_local_members(ctx["home"], "antigravity")
+    assert err is None and members is not None and len(members) == 1
+    assert members[0]["locator"] == {"kind": "gemini_dir", "path": str(slots[0].resolve())}
 
-    # Different second login keeps its slot and registers alongside the default account.
-    ctx["state"]["login_profile"] = {"email": "other" + "@example.test", "subject": "subj-other", "payload": _agy_payload(0.9, 0.8)}
+    shutil.rmtree(ctx["home"] / ".gemini")
+    snap = _cli(capsys, "refresh-now", "--provider", "antigravity")
+    for channel_id in ("agy-gemini", "agy-claude"):
+        channel = next(c for c in snap["channels"] if c["id"] == channel_id)
+        assert len(channel["accounts"]) == 1
+        assert channel["accounts"][0]["status"] == "ok"
+        assert channel["accounts"][0]["gauges"]
+    listed = _cli(capsys, "accounts", "list", "--provider", "antigravity")
+    assert listed["accounts"][0]["email"] == "same" + "@example.test"
+    assert listed["accounts"][0]["source_label"] == f"隔离槽位 ({slots[0].name})"
+
+    dup = _cli(capsys, "accounts", "login", "--provider", "antigravity", code=2)
+    assert dup["accounts_error"] == "identity_conflict"
+    assert dup["message"] == "该账号已独立登记，无需重复添加"
+    assert _slot_dirs(ctx["home"], "antigravity") == slots
+
+
+def test_codex_default_member_upgrades_in_place_and_both_survive_default_removal(tmp_path, monkeypatch, capsys):
+    default_prof = _codex_profile("acct-default-1111", "ws-default", week_used=50, h5_used=10)
+    ctx = _setup_codex(tmp_path, monkeypatch, default_profile=default_prof)
+    first = _cli(capsys, "accounts", "login", "--provider", "codex", "--alias", "Second")
+    assert len(first["accounts"]) == 2
+
+    members, err = read_local_members(ctx["home"], "codex")
+    assert err is None and members is not None
+    original = next(m for m in members if m["locator"]["kind"] == "codex_default")
+    other = next(m for m in members if m["locator"]["kind"] == "codex_home")
+    _cli(capsys, "accounts", "alias", "--provider", "codex", "--account", original["account_key"], "--alias", "Primary")
+
+    ctx["state"]["profiles"] = json.loads(ctx["state_file"].read_text(encoding="utf-8"))["profiles"]
+    ctx["state"]["login_profile"] = default_prof
     ctx["save_state"]()
-    second = _cli(capsys, "accounts", "login", "--provider", "antigravity", "--alias", "Second")
-    assert second["accounts_error"] is None
-    assert second["used_default"] is False
-    assert len(second["accounts"]) == 2
-    assert len(_slot_dirs(ctx["home"], "antigravity")) == 1
+    upgraded = _cli(capsys, "accounts", "login", "--provider", "codex")
+    assert upgraded["accounts_error"] is None
+    assert upgraded["used_default"] is False
+    assert upgraded["quota_refreshed"] is True
+    assert upgraded["message"] == "账号已切换为独立登录凭证，桌面端退出不再影响小窗"
+    assert len(upgraded["accounts"]) == 2
+
+    members, err = read_local_members(ctx["home"], "codex")
+    assert err is None and members is not None and len(members) == 2
+    adopted = next(m for m in members if m["account_key"] == original["account_key"])
+    assert adopted["locator"]["kind"] == "codex_home"
+    assert adopted["locator"]["path"] != other["locator"]["path"]
+    assert adopted["created_at"] == original["created_at"]
+    assert adopted["gen"] == original["gen"]
+    assert adopted["is_default"] == original["is_default"]
+    assert adopted["alias"] == "Primary"
+    assert len(_slot_dirs(ctx["home"], "codex")) == 2
+
+    shutil.rmtree(ctx["home"] / ".codex")
+    snap = _cli(capsys, "refresh-now", "--provider", "codex")
+    channel = next(c for c in snap["channels"] if c["id"] == "codex")
+    assert len(channel["accounts"]) == 2
+    assert {a["account_key"]: a["status"] for a in channel["accounts"]} == {
+        original["account_key"]: "ok",
+        other["account_key"]: "ok",
+    }
+    listed = _cli(capsys, "accounts", "list", "--provider", "codex")
+    assert len(listed["accounts"]) == 2
+    assert all(a["source_label"].startswith("隔离槽位 (slot-") for a in listed["accounts"])
+
+
+def test_antigravity_default_member_upgrades_in_place_and_both_survive_default_removal(tmp_path, monkeypatch, capsys):
+    shared = {"email": "same" + "@example.test", "subject": "subj-same", "payload": _agy_payload(0.6, 0.4)}
+    ctx = _setup_agy(tmp_path, monkeypatch, default_profile=shared)
+    first = _cli(capsys, "accounts", "login", "--provider", "antigravity", "--alias", "Second")
+    assert len(first["accounts"]) == 2
+
+    members, err = read_local_members(ctx["home"], "antigravity")
+    assert err is None and members is not None
+    original = next(m for m in members if m["locator"]["kind"] == "gemini_default")
+    other = next(m for m in members if m["locator"]["kind"] == "gemini_dir")
+    _cli(capsys, "accounts", "alias", "--provider", "antigravity", "--account", original["account_key"], "--alias", "Primary")
+
+    ctx["state"]["profiles"] = json.loads(ctx["state_file"].read_text(encoding="utf-8"))["profiles"]
+    ctx["state"]["login_profile"] = shared
+    ctx["save_state"]()
+    upgraded = _cli(capsys, "accounts", "login", "--provider", "antigravity")
+    assert upgraded["accounts_error"] is None
+    assert upgraded["used_default"] is False
+    assert upgraded["quota_refreshed"] is True
+    assert upgraded["message"] == "账号已切换为独立登录凭证，桌面端退出不再影响小窗"
+    assert len(upgraded["accounts"]) == 2
+
+    members, err = read_local_members(ctx["home"], "antigravity")
+    assert err is None and members is not None and len(members) == 2
+    adopted = next(m for m in members if m["account_key"] == original["account_key"])
+    assert adopted["locator"]["kind"] == "gemini_dir"
+    assert adopted["locator"]["path"] != other["locator"]["path"]
+    assert adopted["created_at"] == original["created_at"]
+    assert adopted["gen"] == original["gen"]
+    assert adopted["is_default"] == original["is_default"]
+    assert adopted["alias"] == "Primary"
+    assert len(_slot_dirs(ctx["home"], "antigravity")) == 2
+
+    shutil.rmtree(ctx["home"] / ".gemini")
+    snap = _cli(capsys, "refresh-now", "--provider", "antigravity")
+    for channel_id in ("agy-gemini", "agy-claude"):
+        channel = next(c for c in snap["channels"] if c["id"] == channel_id)
+        assert len(channel["accounts"]) == 2
+        assert {a["account_key"]: a["status"] for a in channel["accounts"]} == {
+            original["account_key"]: "ok",
+            other["account_key"]: "ok",
+        }
+    listed = _cli(capsys, "accounts", "list", "--provider", "antigravity")
+    assert len(listed["accounts"]) == 2
+    assert {a["email"] for a in listed["accounts"]} == {"same" + "@example.test", "second" + "@example.test"}
+    assert all(a["source_label"].startswith("隔离槽位 (slot-") for a in listed["accounts"])
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+@pytest.mark.parametrize("race_mode", ["removed", "changed"])
+def test_concurrent_default_change_during_takeover_never_recreates_account(provider, race_mode, tmp_path, monkeypatch, capsys):
+    ctx, default_profile, original = _setup_default_and_slot(provider, tmp_path, monkeypatch, capsys)
+    before_members, _ = read_local_members(ctx["home"], provider)
+    before_keys = {m["account_key"] for m in before_members}
+    slot = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, slot, default_profile)
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    gate = _write_probe_gate(
+        provider, tmp_path / f"{provider}-gate", ctx["stub"],
+        log_file=tmp_path / "probes.log", counter_file=tmp_path / "probe-count",
+        pause_slot=slot, pause_at=1, ready_file=ready, release_file=release,
+    )
+    proc = _complete_login_process(provider, slot, _daemon_env(provider, ctx, tmp_path, gate))
+    try:
+        _wait_for_file(ready)
+        if race_mode == "removed":
+            launcher = Path(__file__).resolve().parents[1] / "ai-quota-daemon"
+            removed = subprocess.run(
+                [sys.executable, str(launcher), "accounts", "remove", "--provider", provider,
+                 "--account", original["account_key"], "--json"],
+                env=_daemon_env(provider, ctx, tmp_path, ctx["stub"]),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            assert removed.returncode == 0, removed.stderr
+        else:
+            changed_profile = _provider_profile(provider, "changed")
+            if provider == "codex":
+                account_id = changed_profile["account"]["account_id"]
+                org_id = changed_profile["account"]["org_id"]
+                default_dir = ctx["home"] / ".codex"
+            else:
+                account_id = changed_profile["subject"]
+                org_id = changed_profile["email"]
+                default_dir = ctx["home"] / ".gemini"
+                token_dir = default_dir / "antigravity-acp"
+                token_dir.mkdir(parents=True, exist_ok=True)
+                (token_dir / "antigravity-oauth-token-unified").write_text(json.dumps({
+                    "id_token_email": changed_profile["email"],
+                    "id_token": _jwt({"email": changed_profile["email"], "sub": changed_profile["subject"]}),
+                }), encoding="utf-8")
+            with edit_local_members(local_registry_path(ctx["home"], provider), home=ctx["home"]) as members:
+                target = next(m for m in members if m["account_key"] == original["account_key"])
+                target["claim_digest"] = make_claim_digest(provider, account_id, org_id)
+                target["account_fp8"] = fingerprint(provider, account_id, org_id)
+            current = json.loads(ctx["state_file"].read_text(encoding="utf-8"))
+            ctx["state"]["profiles"] = current["profiles"]
+            ctx["state"]["profiles"][str(default_dir.resolve())] = changed_profile
+            ctx["save_state"]()
+    finally:
+        release.touch()
+    result = _finish_json_process(proc, 2)
+    assert result["accounts_error"] == ("account_missing" if race_mode == "removed" else "identity_conflict")
+    assert not slot.exists()
+    members, err = read_local_members(ctx["home"], provider)
+    assert err is None and members is not None
+    expected_keys = before_keys - {original["account_key"]} if race_mode == "removed" else before_keys
+    assert {m["account_key"] for m in members} == expected_keys
+    assert sum(m["is_default"] for m in members if m.get("state") != "account_missing") == 1
+    refreshed = _cli(capsys, "refresh-now", "--provider", provider, "--account", "default")
+    for channel in refreshed["channels"]:
+        if channel["provider"] == provider:
+            assert channel["status"] == "ok"
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_concurrent_first_login_skips_stale_implicit_default(provider, tmp_path, monkeypatch, capsys):
+    default_profile = _provider_profile(provider, "default")
+    setup = _setup_codex if provider == "codex" else _setup_agy
+    ctx = setup(tmp_path, monkeypatch, default_profile=default_profile)
+    slot = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, slot, _provider_profile(provider, "third"))
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    gate = _write_probe_gate(
+        provider, tmp_path / f"{provider}-gate", ctx["stub"],
+        log_file=tmp_path / "probes.log", counter_file=tmp_path / "probe-count",
+        pause_slot=slot, pause_at=1, ready_file=ready, release_file=release,
+    )
+    proc = _complete_login_process(provider, slot, _daemon_env(provider, ctx, tmp_path, gate))
+    try:
+        _wait_for_file(ready)
+        _set_login_profile(ctx, _provider_profile(provider, "second"))
+        other = _cli(capsys, "accounts", "login", "--provider", provider, "--alias", "Second")
+        assert len(other["accounts"]) == 2
+    finally:
+        release.touch()
+    result = _finish_json_process(proc, 0)
+    assert result["message"] == "账号登录并登记成功"
+    assert len(result["accounts"]) == 3
+    assert sum(m["is_default"] for m in result["accounts"] if m["state"] != "account_missing") == 1
+    added = next(m for m in result["accounts"] if m["account_key"] not in {a["account_key"] for a in other["accounts"]})
+    assert added["is_default"] is False
+    assert slot.is_dir()
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_concurrent_same_slot_failure_preserves_registered_slot(provider, tmp_path, monkeypatch, capsys):
+    ctx, default_profile, original = _setup_default_and_slot(provider, tmp_path, monkeypatch, capsys)
+    slot = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, slot, default_profile)
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    gate = _write_probe_gate(
+        provider, tmp_path / f"{provider}-gate", ctx["stub"],
+        log_file=tmp_path / "probes.log", counter_file=tmp_path / "probe-count",
+        pause_slot=slot, pause_at=1, ready_file=ready, release_file=release,
+    )
+    first = _complete_login_process(provider, slot, _daemon_env(provider, ctx, tmp_path, gate))
+    try:
+        _wait_for_file(ready)
+        second_proc = _complete_login_process(provider, slot, _daemon_env(provider, ctx, tmp_path, ctx["stub"]))
+        second = _finish_json_process(second_proc, 0)
+        assert second["message"] == "账号已切换为独立登录凭证，桌面端退出不再影响小窗"
+    finally:
+        release.touch()
+    first_result = _finish_json_process(first, 2)
+    assert first_result["accounts_error"] == "identity_conflict"
+    assert slot.is_dir()
+    members, err = read_local_members(ctx["home"], provider)
+    assert err is None and members is not None
+    adopted = next(m for m in members if m["account_key"] == original["account_key"])
+    assert adopted["locator"]["path"] == str(slot.resolve())
+    refreshed = _cli(capsys, "refresh-now", "--provider", provider, "--account", original["account_key"])
+    for channel in refreshed["channels"]:
+        if channel["provider"] == provider:
+            assert channel["accounts"][0]["status"] == "ok"
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_concurrent_add_does_not_claim_peer_adoption(provider, tmp_path, monkeypatch, capsys):
+    ctx, default_profile, original = _setup_default_and_slot(provider, tmp_path, monkeypatch, capsys)
+    new_slot = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, new_slot, _provider_profile(provider, "third"))
+    peer_slot = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, peer_slot, default_profile)
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    probe_log = tmp_path / "probes.log"
+    gate = _write_probe_gate(
+        provider, tmp_path / f"{provider}-gate", ctx["stub"],
+        log_file=probe_log, counter_file=tmp_path / "probe-count",
+        pause_slot=new_slot, pause_at=1, ready_file=ready, release_file=release,
+    )
+    proc = _complete_login_process(provider, new_slot, _daemon_env(provider, ctx, tmp_path, gate))
+    try:
+        _wait_for_file(ready)
+        peer = _finish_json_process(
+            _complete_login_process(provider, peer_slot, _daemon_env(provider, ctx, tmp_path, ctx["stub"])),
+            0,
+        )
+        assert peer["message"] == "账号已切换为独立登录凭证，桌面端退出不再影响小窗"
+    finally:
+        release.touch()
+    result = _finish_json_process(proc, 0)
+    assert result["message"] == "账号登录并登记成功"
+    assert "adopt_target" not in json.dumps(result)
+    homes = managed_homes_dir(ctx["home"], provider).resolve()
+    probes = [
+        Path(event["target"]).resolve()
+        for line in probe_log.read_text(encoding="utf-8").splitlines()
+        if (event := json.loads(line))["target"]
+        and Path(event["target"]).resolve().parent == homes
+    ]
+    assert probes == [new_slot.resolve(), new_slot.resolve()]
+    registry_text = local_registry_path(ctx["home"], provider).read_text(encoding="utf-8")
+    assert "_adopt_target_key" not in registry_text
+    assert "_implicit_default_backfill" not in registry_text
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_terminal_sighup_after_commit_preserves_slot(provider, tmp_path, monkeypatch, capsys):
+    ctx, default_profile, original = _setup_default_and_slot(provider, tmp_path, monkeypatch, capsys)
+    _set_login_profile(ctx, default_profile)
+    slot = create_login_slot(ctx["home"], provider)
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    gate = _write_probe_gate(
+        provider, tmp_path / f"{provider}-gate", ctx["stub"],
+        log_file=tmp_path / "probes.log", counter_file=tmp_path / "probe-count",
+        pause_slot=slot, pause_at=2, ready_file=ready, release_file=release,
+    )
+    launcher = Path(__file__).resolve().parents[1] / "ai-quota-daemon"
+    script = tmp_path / f"login-{provider}.command"
+    script.write_text(
+        build_terminal_login_script(provider, slot, gate, str(launcher)),
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+    proc = subprocess.Popen(
+        ["/bin/sh", str(script)],
+        env=_daemon_env(provider, ctx, tmp_path, gate),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        _wait_for_file(ready)
+        members, err = read_local_members(ctx["home"], provider)
+        assert err is None and members is not None
+        adopted = next(m for m in members if m["account_key"] == original["account_key"])
+        assert adopted["locator"]["path"] == str(slot.resolve())
+        proc.send_signal(signal.SIGHUP)
+    finally:
+        release.touch()
+    out, err = proc.communicate(timeout=20)
+    assert proc.returncode == 130, f"stdout={out} stderr={err}"
+    assert slot.is_dir()
+
+    deadline = time.monotonic() + 15
+    while True:
+        rc = main(["refresh-now", "--provider", provider, "--account", original["account_key"], "--json"])
+        captured = capsys.readouterr()
+        if rc == 0:
+            refreshed = json.loads(captured.out)
+            break
+        assert json.loads(captured.out)["error"] == "locked"
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    for channel in refreshed["channels"]:
+        if channel["provider"] == provider:
+            account = next(a for a in channel["accounts"] if a["account_key"] == original["account_key"])
+            assert account["status"] == "ok"
 
 
 def test_codex_browser_login_different_from_default_registers_both_with_quota(tmp_path, monkeypatch, capsys):
