@@ -211,3 +211,21 @@ def test_merge_result_schema_valid(pool, iso_home):
     merged = pool._merge_record(old, new, NOW)
     schema = pool.V2_CACHE_SCHEMA
     jsonschema.validate({"schema": 2, "providers": {"minimax": merged}}, schema)
+
+def test_never_carry_burst_expired_or_partial_long_windows(pool):
+    for provider in ("kimi-code", "bailian"):
+        for remaining, delta in ((40, 0), (40, -1), (None, 1), (40, 1)):
+            common = dict(account_fp="a" * 16, source="test", remaining_pct=10)
+            old = pool._base_obs(provider, "ok", "ok", now=NOW-10, **common,
+                                 burst_remaining_pct=10, weekly_remaining_pct=remaining,
+                                 weekly_reset_at=NOW+delta, monthly_remaining_pct=remaining,
+                                 monthly_reset_at=NOW+delta, cycle_period="monthly",
+                                 cycle_remaining_pct=remaining, cycle_reset_at=NOW+delta)
+            new = pool._base_obs(provider, "ok", "ok", now=NOW, **common)
+            merged = pool._merge_record(old, new, NOW)
+            inherit = provider != "kimi-code" and remaining is not None and delta > 0
+            for row in (merged, merged["last_ok"]):
+                assert row["burst_remaining_pct"] is None
+                for prefix in ("weekly", "monthly", "cycle"):
+                    assert row[prefix+"_remaining_pct"] == (40 if inherit else None)
+                    assert row[prefix+"_reset_at"] == (NOW+delta if inherit else None)

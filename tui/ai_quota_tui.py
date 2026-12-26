@@ -132,6 +132,10 @@ class PacingInfo:
     days_left: float | None = None
     score_delta: float = 0.0
     boost_preview: str | None = None
+    deficit_guard_disabled: bool = False
+    rho: float | None = None
+    mult: float | None = None
+    burst_mult: float | None = None
 
 
 @dataclass(frozen=True)
@@ -897,6 +901,10 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
                 days_left=as_float(raw_pacing.get("days_left")),
                 score_delta=as_float(raw_pacing.get("score_delta")) or 0.0,
                 boost_preview=raw_bp.strip() if isinstance(raw_bp, str) and raw_bp.strip() else None,
+                deficit_guard_disabled=bool(raw_pacing.get("deficit_guard_disabled", False)),
+                rho=as_float(raw_pacing.get("rho")),
+                mult=as_float(raw_pacing.get("mult")),
+                burst_mult=as_float(raw_pacing.get("burst_mult")),
             )
         raw_effort = item.get("effort")
         effort = raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
@@ -1515,6 +1523,21 @@ def build_cards_grid(
 def _translate_candidate_pacing(p: PacingInfo | None) -> tuple[str, str]:
     if p is None:
         return ("--", "bright_black")
+    if p.rho is not None:
+        ratio = f"ρ={p.rho:.2f}"
+        if p.deficit_guard_disabled and (
+            p.rho < 1.0 or p.state in {"deficit", "deficit_severe"}
+        ):
+            return (f"{ratio} 免保护", "bright_black")
+        if p.state in {"surplus_urgent", "surplus"}:
+            if p.boost_preview:
+                style = "bold #2DD4BF" if p.state == "surplus_urgent" else "#2DD4BF"
+                return (f"{ratio} ↑{p.boost_preview}", style)
+            return (f"{ratio} 盈余", "bright_black")
+        if p.state in {"deficit_severe", "deficit"}:
+            style = "#F56157" if p.state == "deficit_severe" else "#F2A626"
+            return (f"{ratio} ↓保护", style)
+        return (f"{ratio} 均衡", "bright_black")
     pct_s = f"{int(round(p.surplus_pct)):+d}%" if p.surplus_pct is not None else ""
     if p.state in {"surplus_urgent", "surplus"}:
         if p.boost_preview:

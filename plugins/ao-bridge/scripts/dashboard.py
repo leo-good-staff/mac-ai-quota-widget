@@ -186,6 +186,15 @@ def _project_rotation_role(
                 "boost_preview": boost_preview,
                 "deficit_guard_disabled": bool(raw_pacing.get("deficit_guard_disabled", False)),
             }
+            pace = cand_item["pacing"]
+            for key, limit in (("rho", 3), ("mult", 3), ("burst_mult", 1)):
+                value = raw_pacing.get(key)
+                if type(value) in (int, float) and 0 <= value <= limit:
+                    pace[key] = round(value, 6)
+                elif key == "rho" and key in raw_pacing and value is None:
+                    pace[key] = None
+            if "rho" in pace:
+                pace["score_delta"] = 0.0
             if raw_pacing.get("label") == "免保护":
                 cand_item["pacing"]["label"] = "免保护"
         cands.append(cand_item)

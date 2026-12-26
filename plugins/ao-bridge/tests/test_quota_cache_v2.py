@@ -243,3 +243,28 @@ def test_billing_chrome_separation(pool, iso_home):
     rec = mk_obs("codebuddy", account_fp="a" * 16, now=NOW)
     v = view(pool, "codebuddy", rec, cur="a" * 16, cur_sig="b" * 12, monitor_now="f" * 16)
     assert v["routing_effect"] == "normal"
+
+def test_managed_window_cache_and_legacy(pool):
+    import jsonschema
+    from ao_widget_snapshot import BucketViews
+    cache = {"schema": 2, "providers": {}}
+    buckets = BucketViews()
+    buckets.managed.add("codex")
+    buckets["codex::work"] = dict(paired=True, is_default=True, account_key="work",
+                                   status="ok", error_code=None, remaining_pct=10, fetched_at=NOW,
+                                   burst_remaining_pct=10, weekly_remaining_pct=40, weekly_reset_at=NOW+1,
+                                   monthly_remaining_pct=50, monthly_reset_at=NOW+2)
+    pool._mirror_accounts(cache, buckets)
+    jsonschema.validate(cache, pool.V2_CACHE_SCHEMA)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(dict(cache, buckets={"codex": cache["providers"]["codex"]}), pool.V2_CACHE_SCHEMA)
+    rec = cache["buckets"]["codex::work"]
+    assert rec == cache["providers"]["codex"]
+    for field in ("burst_remaining_pct", "weekly_remaining_pct", "weekly_reset_at",
+                  "monthly_remaining_pct", "monthly_reset_at"):
+        assert rec[field] == rec["last_ok"][field] == buckets["codex::work"][field]
+    rec["last_ok"]["extra"] = True
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(cache, pool.V2_CACHE_SCHEMA)
+    old = mk_obs("codex", account_fp="a" * 16, now=NOW)
+    assert view(pool, "codex", old, cur="a" * 16)["burst_remaining_pct"] is None

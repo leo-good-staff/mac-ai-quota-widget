@@ -183,3 +183,19 @@ def test_managed_identity_never_scans_private_sources(pool, fp, iso_home, monkey
     monkeypatch.setenv("AO_QUOTA_BRIDGE_FORCE_POLL", "1")
     fp.identity("antigravity")
     assert run.called
+
+
+def test_three_windows_snapshot(pool):
+    from ao_widget_snapshot import _gauge_view
+    gauges = [{"window_minutes": 360, "remaining_pct": 13},
+              {"period_id": "5h", "remaining_pct": 10},
+              {"window_minutes": 361, "period": "8h", "remaining_pct": 9},
+              {"period_id": "week", "remaining_pct": 42, "resets_at": 1800010000},
+              {"window_minutes": 40320, "remaining_pct": 75, "resets_at": 1800020000}]
+    row = _gauge_view({}, "alibabatokenplan", gauges, 1800000000)
+    view = pool._daemon_view("bailian", row, 1800000001)
+    assert (view["remaining_pct"], view["burst_remaining_pct"]) == (9, 10)
+    assert (view["weekly_remaining_pct"], view["weekly_reset_at"]) == (42, 1800010000)
+    assert (view["monthly_remaining_pct"], view["monthly_reset_at"]) == (75, 1800020000)
+    short = _gauge_view({}, "minimax", [{"period": "4h", "remaining_pct": 0}], 1800000000)
+    assert short["burst_remaining_pct"] == 0 and short["cycle_period"] is None

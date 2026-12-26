@@ -140,10 +140,14 @@ def test_minimax_fetcher_real_start_time(pool, iso_home, monkeypatch):
 
     def slow_urlopen(req, timeout=None):
         time.sleep(0.05)
-        return FakeResponse({"model_remains": [{"current_interval_remaining_percent": 80.0, "current_weekly_remaining_percent": 90.0}]})
+        return FakeResponse({"model_remains": [{"current_interval_remaining_percent": 80.0,
+                                                "current_weekly_remaining_percent": 90.0,
+                                                "weekly_end_time": 1800000000000}]})
 
     monkeypatch.setattr(urllib.request, "urlopen", slow_urlopen)
     obs = pool._fetch_quota_minimax(timeout=2.0)
+    assert (obs["remaining_pct"], obs["burst_remaining_pct"], obs["weekly_remaining_pct"]) == (80, 80, 90)
+    assert obs["weekly_reset_at"] == 1800000000 and obs["monthly_remaining_pct"] is None
     assert obs["obs_started_at"] < obs["observed_at"]
     assert obs["identity_verified_at"] >= obs["observed_at"]
 

@@ -129,6 +129,7 @@ def test_compute_pacing_backward_compatible_without_cycle_fields(pool):
     ):
         p = pool.compute_pacing(rec, now=NOW)
         assert p == {
+            "rho": None, "mult": 1.0, "burst_mult": 1.0, "long_rem_pct": None,
             "state": "neutral",
             "surplus_pct": None,
             "days_left": None,
@@ -140,74 +141,29 @@ def test_compute_pacing_backward_compatible_without_cycle_fields(pool):
 
 
 def test_compute_pacing_weekly_urgent_and_moderate_and_deficit(pool):
-    # 周额剩 2 天余 43% -> surplus_urgent (+1.0, urgent)
-    p_urgent = pool.compute_pacing(
-        _view("codex", 43.0, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=43.0),
-        now=NOW,
-    )
-    assert p_urgent["state"] == "surplus_urgent"
-    assert p_urgent["score_delta"] == 1.0
-    assert p_urgent["boost_tier"] == "urgent"
-    assert p_urgent["days_left"] == 2.0
-    assert p_urgent["surplus_pct"] == pytest.approx(14.4, abs=0.1)
-    assert "↑升档" in p_urgent["label"]
-
-    # 周额轻盈余：剩 5 天 (71.4%) 余 86.0% -> surplus (+0.5, high)
-    p_high = pool.compute_pacing(
-        _view("kimi-code", 86.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=86.0),
-        now=NOW,
-    )
-    assert p_high["state"] == "surplus"
-    assert p_high["score_delta"] == 0.5
-    assert p_high["boost_tier"] == "high"
-    assert "↑升档" in p_high["label"]
-
-    # 周额赤字：剩 5 天 (71.4%) 余 30.0% -> surplus_pct=-41.4 <= -25.0 -> deficit (-0.5)
-    p_def = pool.compute_pacing(
-        _view("minimax", 30.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=30.0),
-        now=NOW,
-    )
-    assert p_def["state"] == "deficit"
-    assert p_def["score_delta"] == -0.5
-    assert p_def["boost_tier"] is None
-    assert "↓保护" in p_def["label"]
+    for days, rem, state, tier in [(2, 43, "surplus_urgent", "urgent"),
+                                   (5, 90, "surplus", "high"),
+                                   (5, 30, "deficit_severe", None)]:
+        rec = _view("codex", rem, period="weekly", reset_at=NOW+days*DAY, cycle_pct=rem)
+        p = pool.compute_pacing(rec, NOW)
+        assert (p["state"], p["boost_tier"], p["days_left"]) == (state, tier, days)
+        assert p["score_delta"] == 0 and p["rho"] == pytest.approx(rem/100*7/days)
+        assert p["surplus_pct"] == round(rem-days/7*100, 1)
 
 
 def test_compute_pacing_monthly_bailian_deficit_severe_and_end_surplus(pool):
-    # 月额剩 20 天 (66.7%) 余 4.9% -> surplus_pct=-61.8 -> deficit_severe (-1.5)
-    p_sev = pool.compute_pacing(
-        _view("bailian", 4.9, period="monthly", reset_at=NOW + 20 * DAY, cycle_pct=4.9),
-        now=NOW,
-    )
-    assert p_sev["state"] == "deficit_severe"
-    assert p_sev["score_delta"] == -1.5
-    assert p_sev["boost_tier"] is None
-    assert p_sev["days_left"] == 20.0
-    assert p_sev["surplus_pct"] == pytest.approx(-61.8, abs=0.1)
-    assert "↓保护" in p_sev["label"]
-
-    # 月额轻赤字：剩 15 天 (50.0%) 余 35.0% -> surplus_pct=-15.0 -> deficit (-0.5)
-    p_mild = pool.compute_pacing(
-        _view("bailian", 35.0, period="monthly", reset_at=NOW + 15 * DAY, cycle_pct=35.0),
-        now=NOW,
-    )
-    assert p_mild["state"] == "deficit"
-    assert p_mild["score_delta"] == -0.5
-    assert p_mild["boost_tier"] is None
-
-    # 月末盈余：剩 4 天余 35% -> surplus (+0.5, boost_tier=None)
-    p_end = pool.compute_pacing(
-        _view("bailian", 35.0, period="monthly", reset_at=NOW + 4 * DAY, cycle_pct=35.0),
-        now=NOW,
-    )
-    assert p_end["state"] == "surplus"
-    assert p_end["score_delta"] == 0.5
-    assert p_end["boost_tier"] is None
+    for days, rem, state, tier in [(20, 4.9, "deficit_severe", None), (15, 35, "deficit", None),
+                                   (4, 35, "surplus_urgent", "urgent")]:
+        rec = _view("bailian", rem, period="monthly", reset_at=NOW+days*DAY, cycle_pct=rem)
+        p = pool.compute_pacing(rec, NOW)
+        assert (p["state"], p["boost_tier"], p["days_left"]) == (state, tier, days)
+        assert p["score_delta"] == 0 and p["surplus_pct"] == round(rem-days/30*100, 1)
+        assert p["mult"] == pytest.approx(max(0.25, min(1, rem/100*30/days)))
 
 
 def test_apply_surplus_boost_all_providers_and_immutability(pool):
     urgent_view = lambda p: _view(p, 43.0, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=43.0)
-    high_view = lambda p: _view(p, 86.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=86.0)
+    high_view = lambda p: _view(p, 90.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=90.0)
 
     # Codex: urgent -> gpt-6.3-astra ultra; high -> gpt-6.2-sol ultra
     codex_entry = {"channel": "ao-codex", "harness": "codex", "model": "gpt-6.2-sol", "effort": "high", "fast": False}
@@ -250,15 +206,15 @@ def test_apply_surplus_boost_all_providers_and_immutability(pool):
 
 def test_5h_low_bucket_blocks_boost_even_with_weekly_surplus(pool):
     codex_entry = {"channel": "ao-codex", "harness": "codex", "model": "gpt-6.2-sol", "effort": "high", "fast": False}
-    # 5h 短期桶仅剩 20% (< 25%)，但 7d 周额剩 80%
-    view_low_5h = _view("kimi-code", 20.0, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=80.0)
+    view_low_5h = dict(_view("kimi-code", 19.9, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=80),
+                       burst_remaining_pct=19.9)
     kimi_entry = {"channel": "ao-kimi", "harness": "kimi", "model": "kimi-code/k3", "effort": "high", "family": "kimi"}
     b, m = pool.apply_surplus_boost(kimi_entry, view_low_5h, "worker", now=NOW)
     assert m is None
     assert b["model"] == "kimi-code/k3" and b["effort"] == "high"
 
-    # 若 remaining_pct >= 25.0 则正常升档
-    view_ok_5h = _view("codex", 25.0, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=43.0)
+    view_ok_5h = dict(_view("codex", 20, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=43),
+                      burst_remaining_pct=20)
     b2, m2 = pool.apply_surplus_boost(codex_entry, view_ok_5h, "worker", now=NOW)
     assert m2 is not None and b2["model"] == "gpt-6.3-astra"
 
@@ -279,7 +235,7 @@ def test_roles_entry_flag_and_env_toggles(pool, monkeypatch):
 
     # AO_POOL_SURPLUS_BOOST=0 关闭升档但保留配速计算
     monkeypatch.setenv("AO_POOL_SURPLUS_BOOST", "0")
-    assert pool.compute_pacing(v_codex, now=NOW)["score_delta"] == 1.0
+    assert pool.compute_pacing(v_codex, now=NOW)["rho"] == pytest.approx(1.505)
     assert pool.apply_surplus_boost(codex_entry, v_codex, "worker", now=NOW)[1] is None
     monkeypatch.delenv("AO_POOL_SURPLUS_BOOST")
 
@@ -291,7 +247,6 @@ def test_roles_entry_flag_and_env_toggles(pool, monkeypatch):
 
 def test_routing_prefers_weekly_surplus_over_monthly_deficit_and_tracks_base_model(pool, iso_home):
     pools = _worker_pools()
-    # 百炼月额严重赤字 (w=3 -> score=1.5)，Codex 周额紧急盈余 (w=3 -> score=4.0)，Gemini 周额盈余 (w=2 -> score=2.5)
     quotas = {
         "codex": _view("codex", 43.0, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=43.0),
         "bailian": _view("bailian", 4.9, period="monthly", reset_at=NOW + 20 * DAY, cycle_pct=4.9),
@@ -323,7 +278,7 @@ def test_routing_prefers_weekly_surplus_over_monthly_deficit_and_tracks_base_mod
     assert chosen["model"] == "gpt-6.3-astra"
     assert chosen["effort"] == "ultra"
     assert chosen["fast"] is False
-    assert meta["chosen_score"] == 4.0
+    assert meta["chosen_score"] == 3.0
     assert meta["pacing_boost"]["applied"] is True
     assert meta["base_model"] == "gpt-6.2-sol"
 
@@ -331,8 +286,6 @@ def test_routing_prefers_weekly_surplus_over_monthly_deficit_and_tracks_base_mod
     assert saved_rot["roles"]["worker"]["last_model"] == "gpt-6.2-sol"
     assert saved_rot["roles"]["worker"]["events"][-1]["model"] == "gpt-6.2-sol"
 
-    # 第 2 次选型：Codex score=3.0 (4.0-1)，Qwen4 Max score=1.5 (3-1.5)，故 Codex(3.0) 或 Gemini(2.5) 仍优于月赤字百炼(1.5)
-    # 连续选 3 次，百炼(1.5) 应排在周额渠道之后，验证月额保护生效
     chosen2, _, _, _, meta2 = pool.select_candidate(
         pools, "worker", set(), set(), {},
         quotas=quotas_live, use_quota=True, use_rotation=True,
@@ -348,6 +301,7 @@ def test_fetchers_populate_cycle_fields_and_last_ok_inherit(pool, iso_home, monk
         "gemini-weekly": {"remaining_fraction": 0.85, "reset_time": "2026-12-14T00:00:00Z"},
     }
     obs_agy = pool._agy_build_group("agy-gemini", q_agy, "gemini-5h", "gemini-weekly", NOW, "a" * 12, "b" * 16, "c" * 12)
+    assert (obs_agy["burst_remaining_pct"], obs_agy["weekly_remaining_pct"]) == (15, 85)
     assert obs_agy["remaining_pct"] == 15.0
     assert obs_agy["cycle_period"] == "weekly"
     assert obs_agy["cycle_remaining_pct"] == 85.0
@@ -364,6 +318,7 @@ def test_fetchers_populate_cycle_fields_and_last_ok_inherit(pool, iso_home, monk
         "capacity": {"remainingPercent": 43.0, "resetsAt": "2026-12-11T12:00:00Z", "state": "ok"},
     })
     obs_codex = pool._fetch_quota_codex()
+    assert obs_codex["burst_remaining_pct"] is None and obs_codex["weekly_remaining_pct"] == 43
     assert obs_codex["cycle_period"] == "weekly"
     assert obs_codex["cycle_remaining_pct"] == 43.0
     assert obs_codex["cycle_reset_at"] == pytest.approx(pool._to_epoch_sec("2026-12-11T12:00:00Z"))
@@ -375,11 +330,12 @@ def test_fetchers_populate_cycle_fields_and_last_ok_inherit(pool, iso_home, monk
         "#!/usr/bin/env python3\nimport json, sys\n"
         "if 'console' in sys.argv[1:2]: sys.exit(1)\n"
         "print(json.dumps({'hasQuotaData': True, 'per5HourPercentage': 0.1, 'per5HourResetTime': 1796500000000, "
-        "'per1MonthPercentage': 0.951, 'per1MonthResetTime': 1798128000000}))\n",
+        "'per1WeekPercentage': 0.3, 'per1MonthPercentage': 0.951, 'per1MonthResetTime': 1798128000000}))\n",
         encoding="utf-8",
     )
     bl_bin.chmod(0o755)
     obs_bl = pool._fetch_quota_bailian()
+    assert (obs_bl["burst_remaining_pct"], obs_bl["weekly_remaining_pct"], obs_bl["monthly_remaining_pct"]) == (90, 70, 4.9)
     assert obs_bl["cycle_period"] == "monthly"
     assert obs_bl["cycle_remaining_pct"] == pytest.approx(4.9, abs=0.1)
     assert obs_bl["cycle_reset_at"] == pytest.approx(1798128000.0)
@@ -476,10 +432,10 @@ def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, 
         rot = json.loads(pr_json.stdout)["roles"]["worker"]
         by_m = {c["model"]: c for c in rot["current"]}
         assert by_m["gpt-6.2-sol"]["pacing"]["state"] == "surplus_urgent"
-        assert by_m["gpt-6.2-sol"]["pacing"]["score_delta"] == 1.0
+        assert by_m["gpt-6.2-sol"]["pacing"]["mult"] == 1.0
         assert by_m["gpt-6.2-sol"]["pacing"]["boost_preview"] == "astra"
         assert by_m["bailian/qwen4-max"]["pacing"]["state"] == "deficit_severe"
-        assert by_m["bailian/qwen4-max"]["pacing"]["score_delta"] == -1.5
+        assert by_m["bailian/qwen4-max"]["pacing"]["mult"] == 0.25
         assert by_m["bailian/qwen4-max"]["pacing"]["boost_preview"] is None
         assert rot["next_picks"][0]["model"] == "gpt-6.3-astra"
 
@@ -493,7 +449,7 @@ def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, 
         rows = {c["provider"]: c for c in json.loads(refreshed.stdout)["roles"]["worker"]["current"]}
         assert rows["bailian"]["pacing"]["deficit_guard_disabled"] is True
         assert rows["bailian"]["pacing"]["label"] == "免保护"
-        assert rows["bailian"]["score"] == by_m["bailian/qwen4-max"]["score"] + 1.5
+        assert rows["bailian"]["score"] == by_m["bailian/qwen4-max"]["score"] * 4
         assert rows["codex"]["pacing"]["deficit_guard_disabled"] is False
         assert rows["codex"]["pacing"]["boost_preview"] == "astra"
         assert run_pool_cli(["pacing", "--enable-deficit", "bailian"]).returncode == 0
@@ -537,8 +493,7 @@ def test_codex_48h_guardrail_blocks_mild_deficit_boost(pool):
     assert p2["boost_tier"] == "urgent"
 
 
-def test_kimi_monthly_hard_cap_blocks_weekly_boost_and_penalizes(pool, iso_home, monkeypatch):
-    # 1. 月额 10% + 周额 95% -> 禁止周额加权与升档，按严重赤字降权 -1.5
+def test_kimi_tightest_valid_window(pool, iso_home, monkeypatch):
     rec_sev = {
         **_view("kimi-code", 95.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=95.0),
         "monthly_remaining_pct": 10.0,
@@ -546,24 +501,22 @@ def test_kimi_monthly_hard_cap_blocks_weekly_boost_and_penalizes(pool, iso_home,
     }
     p_sev = pool.compute_pacing(rec_sev, now=NOW)
     assert p_sev["state"] == "deficit_severe"
-    assert p_sev["score_delta"] == -1.5
+    assert p_sev["mult"] == 0.25
     assert p_sev["boost_tier"] is None
     kimi_entry = {"channel": "ao-kimi", "harness": "kimi", "model": "kimi-code/k3", "effort": "high", "family": "kimi"}
     b, m = pool.apply_surplus_boost(kimi_entry, rec_sev, "worker", now=NOW)
     assert m is None and b["model"] == "kimi-code/k3" and b["effort"] == "high"
 
-    # 2. 月额 20% (< 25%, >= 15%) 无重置时间 + 周额 95% -> deficit (-0.5), 不升档
     rec_low = {
         **_view("kimi-code", 95.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=95.0),
         "monthly_remaining_pct": 20.0,
         "monthly_reset_at": None,
     }
     p_low = pool.compute_pacing(rec_low, now=NOW)
-    assert p_low["state"] == "deficit"
-    assert p_low["score_delta"] == -0.5
-    assert p_low["boost_tier"] is None
+    assert p_low["state"] == "surplus"
+    assert p_low["mult"] == 1.0
+    assert p_low["boost_tier"] == "high"
 
-    # 3. 月额 45% 但剩 20 天 (66.7% -> -21.7% <= -12%) + 周额 95% -> deficit (-0.5), 不升档
     rec_pace_def = {
         **_view("kimi-code", 95.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=95.0),
         "monthly_remaining_pct": 45.0,
@@ -571,18 +524,17 @@ def test_kimi_monthly_hard_cap_blocks_weekly_boost_and_penalizes(pool, iso_home,
     }
     p_pd = pool.compute_pacing(rec_pace_def, now=NOW)
     assert p_pd["state"] == "deficit"
-    assert p_pd["score_delta"] == -0.5
+    assert p_pd["mult"] == pytest.approx(0.675)
     assert p_pd["boost_tier"] is None
 
-    # 4. 月额健康 (60%, 剩 15 天 -> +10%) + 周额 95% -> 恢复按周额盈余升档
     rec_ok = {
         **_view("kimi-code", 95.0, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=95.0),
-        "monthly_remaining_pct": 60.0,
+        "monthly_remaining_pct": 70.0,
         "monthly_reset_at": NOW + 15 * DAY,
     }
     p_ok = pool.compute_pacing(rec_ok, now=NOW)
     assert p_ok["state"] == "surplus"
-    assert p_ok["score_delta"] == 0.5
+    assert p_ok["mult"] == 1.0
     assert p_ok["boost_tier"] == "high"
     b_ok, m_ok = pool.apply_surplus_boost(kimi_entry, rec_ok, "worker", now=NOW)
     assert m_ok is not None and b_ok["model"] == "kimi-code/k3.1-pro" and b_ok["effort"] == "max"
@@ -675,6 +627,7 @@ def test_workbuddy_snapshot_fallback_and_gate2_skip(pool, iso_home, quota_fixtur
     assert wb_view["routing_effect"] == "normal"
     assert wb_view["remaining_pct"] == 0.0
     assert wb_view["credits_remaining"] == 0 and wb_view["credits_total"] == 52200
+    assert wb_view["burst_remaining_pct"] is None and wb_view["monthly_remaining_pct"] == wb_view["cycle_remaining_pct"]
     assert wb_view["cycle_period"] == "monthly"
     assert wb_view["cycle_remaining_pct"] == 0.0
 
@@ -780,12 +733,12 @@ def test_pacing_file_and_environment(pool, tmp_path, monkeypatch):
     path = tmp_path / "custom.json"
     monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(path))
     path.write_text(json.dumps({
-        "weekly": {"surplus_pct": 2, "surplus_score_delta": 0.75},
+        "version": 2, "rho_max": 1.3,
         "boost_rules": {"codex": {"high": {"model": "custom", "effort": "max", "fast": True}}},
     }))
     entry = {"channel": "ao-codex", "model": "base"}
-    view = _view("codex", 75, period="weekly", reset_at=NOW + 5 * DAY)
-    assert pool.compute_pacing(view, now=NOW)["score_delta"] == 0.75
+    view = _view("codex", 95, period="weekly", reset_at=NOW + 5 * DAY, cycle_pct=95)
+    assert pool.compute_pacing(view, now=NOW)["mult"] == 1.3
     boosted, _ = pool.apply_surplus_boost(entry, view, "worker", now=NOW)
     assert (boosted["model"], boosted["effort"], boosted["fast"]) == ("custom", "max", False)
     monkeypatch.setenv("AO_POOL_SURPLUS_BOOST", "0")
@@ -808,17 +761,62 @@ def test_pacing_init_and_show(pool, tmp_path, monkeypatch):
     assert json.loads(path.read_text()) == pool.DEFAULT_PACING_CONFIG
 
 
-def test_monthly_guard_and_cycle_length_are_configurable(pool, tmp_path, monkeypatch):
-    path = tmp_path / "pacing.json"
+@pytest.mark.parametrize("date,days", [("2026-03-31",31), ("2026-03-29",29),
+                                      ("2026-05-31",31), ("2027-01-24",31), ("2024-03-31",31),
+                                      ("2026-03-01",28)])
+def test_runway_calendar_and_week_equivalence(pool, date, days):
+    from datetime import datetime
+    end = datetime.fromisoformat(date+"T00:00:00+00:00").timestamp()
+    assert pool._calendar_month_duration_sec(end) == days*DAY
+    for period, duration in (("weekly", 7), ("monthly", days)):
+        row = {period+"_remaining_pct": 30, period+"_reset_at": end}
+        p = pool.compute_pacing(row, end-duration*DAY/2)
+        assert p["rho"] == pytest.approx(0.6, abs=1e-6)
+
+
+def test_runway_burst_expiry_and_kimi(pool, monkeypatch):
+    rec = dict(burst_remaining_pct=10, weekly_remaining_pct=95, weekly_reset_at=NOW,
+               monthly_remaining_pct=100, monthly_reset_at=NOW-1)
+    p = pool.compute_pacing(rec, NOW)
+    assert (p["rho"], p["mult"], p["burst_mult"], p["boost_tier"]) == (None, 1, 0.5, None)
+    rec.update(monthly_remaining_pct=12.9, monthly_reset_at=NOW+2.9*DAY)
+    p = pool.compute_pacing(rec, NOW, "kimi-code")
+    assert p["rho"] == pytest.approx(1.33, abs=0.01) and p["state"] == "surplus"
+    assert p["boost_tier"] is None and p["mult"] == 1 and p["burst_mult"] == 0.5
+    for disabled in (False, True):
+        if disabled:
+            monkeypatch.setenv("AO_POOL_PACING", "0")
+        p = pool.compute_pacing(rec, NOW, use_pacing=disabled)
+        assert (p["rho"], p["mult"], p["burst_mult"], p["boost_tier"]) == (None, 1, 1, None)
+
+
+def test_runway_migration(pool, tmp_path, monkeypatch):
+    path = tmp_path / "quota-pacing.json"
     monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(path))
-    view = _view("kimi-code", 95, period="weekly", reset_at=NOW + 5 * DAY)
-    view.update(monthly_remaining_pct=45, monthly_reset_at=NOW + 10 * DAY)
-    path.write_text(json.dumps({"monthly": {"cycle_days": 15},
-                                "kimi_monthly_guard": {"deficit_score_delta": -2}}))
-    assert pool.compute_pacing(view, now=NOW)["score_delta"] == -2
-    path.write_text(json.dumps({"kimi_monthly_guard": {"enabled": False}, "weekly": {"cycle_days": 0}}))
-    view["monthly_remaining_pct"] = 10
-    assert pool.compute_pacing(view, now=NOW)["boost_tier"] == "high"
+    def run(*args):
+        result = run_pool_cli(["pacing", *args])
+        assert result.returncode == 0, result.stderr
+        return json.loads(path.read_text())
+    assert run("--disable") == {"version": 1, "enabled": False}
+    orig = dict(version=1, enabled=False, min_effective_pct_for_boost=50, extra=[1],
+                deficit_guard_disabled_providers=["codex"], boost_rules={"codex":{"high":{"effort":"max"}}})
+    path.write_text(json.dumps(orig))
+    assert run("--enable") == dict(orig, enabled=True)
+    rec = dict(weekly_remaining_pct=45, weekly_reset_at=NOW+DAY)
+    assert pool.compute_pacing(rec, NOW)["boost_tier"] is None
+    assert run("--disable") == orig
+    assert run("--set-rho-max","1.5") == dict(orig, version=2, rho_max=1.5)
+    backup = tmp_path/"quota-pacing.v1.bak.json"
+    assert backup.stat().st_mode & 0o777 == 0o600
+    assert run("--enable") == dict(orig, version=2, rho_max=1.5, enabled=True)
+    assert pool.compute_pacing(rec, NOW)["boost_tier"] is None
+    run("--disable")
+    run("--set-rho-max","2")
+    assert run("--downgrade-v1") == json.loads(backup.read_text()) == orig
+    for bad in (0.99, 2.01, None, "2", True):
+        path.write_text(json.dumps(dict(orig, version=2, rho_max=bad)))
+        cfg = pool.load_pacing_config()
+        assert cfg["rho_max"] == 1 and not cfg["enabled"] and cfg["min_effective_pct_for_boost"] == 50
 
 
 def test_widget_snapshot_native_read_timeout_falls_back_to_manual(pool, tmp_path, monkeypatch):
@@ -881,14 +879,14 @@ def test_guard_settings_and_cli(pool, tmp_path, monkeypatch):
                  ["--init", "--force", "--disable-deficit", "codex"]):
         assert run_pool_cli(["pacing", *args]).returncode != 0
         assert json.loads(path.read_text()) == {**original, GUARD_KEY: []}
-    for corrupt in ("{", "[]", '{"version":2}'):
+    for corrupt in ("{", "[]", '{"version":3}'):
         path.write_text(corrupt)
         assert run_pool_cli(["pacing", "--disable-deficit", "codex"]).returncode != 0
         assert path.read_text() == corrupt
 
 
 @pytest.mark.parametrize("provider,period,days,pct,monthly,state", [
-    ("codex", "weekly", 5, 30, None, "deficit"),
+    ("codex", "weekly", 5, 30, None, "deficit_severe"),
     ("bailian", "monthly", 15, 35, None, "deficit"),
     ("bailian", "monthly", 20, 20, None, "deficit_severe"),
     ("kimi-code", "weekly", 1, 95, 20, "deficit"),
@@ -898,11 +896,10 @@ def test_guard_settings_and_cli(pool, tmp_path, monkeypatch):
 def test_guard_exemption(pool, tmp_path, monkeypatch, provider, period, days, pct, monthly, state):
     path = tmp_path / "pacing.json"
     monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(path))
-    view = _view(provider, pct, period=period, reset_at=NOW + days * DAY)
+    view = _view(provider, pct, period=period, reset_at=NOW + days * DAY, cycle_pct=pct)
     if monthly is not None:
         view["monthly_remaining_pct"] = monthly
-        if monthly == 45:
-            view["monthly_reset_at"] = NOW + 20 * DAY
+        view["monthly_reset_at"] = NOW + (10 if monthly == 20 else 20) * DAY
     baseline = pool.compute_pacing(view, NOW)
     assert baseline["state"] == state and baseline["deficit_guard_disabled"] is False
     path.write_text(json.dumps({GUARD_KEY: [provider]}))
@@ -910,7 +907,7 @@ def test_guard_exemption(pool, tmp_path, monkeypatch, provider, period, days, pc
     assert result["state"] == "neutral" and result["deficit_guard_disabled"] is True
     assert result["score_delta"] == 0 and result["boost_tier"] is None
     assert result["surplus_pct"] == baseline["surplus_pct"] and "免保护" in result["label"]
-    assert pool.load_pacing_config()["kimi_monthly_guard"]["enabled"] is True
+    assert result["mult"] == 1 and baseline["mult"] < 1
     if provider == "kimi-code":
         assert pool.apply_surplus_boost(_worker_pools()["worker"][-1], view, "worker", NOW)[1] is None
     else:
@@ -923,7 +920,7 @@ def test_guard_preserves_surplus_and_hard_skip(pool, tmp_path, monkeypatch):
     path.write_text(json.dumps({GUARD_KEY: ["codex", "kimi-code"]}))
     workers = _worker_pools()["worker"]
     for entry, provider in [(workers[0], "codex"), (workers[-1], "kimi-code")]:
-        view = _view(provider, 95, period="weekly", reset_at=NOW + DAY)
+        view = _view(provider, 95, period="weekly", reset_at=NOW + DAY, cycle_pct=95)
         if provider == "kimi-code":
             view["monthly_remaining_pct"] = 90
         assert pool.compute_pacing(view, NOW)["boost_tier"] == "urgent"
@@ -938,3 +935,107 @@ def test_guard_preserves_surplus_and_hard_skip(pool, tmp_path, monkeypatch):
         {"worker": workers[:1]}, "worker", set(), set(), {}, quotas=quotas,
         use_quota=True, use_rotation=True, active_counts={})
     assert meta["pacing"]["deficit_guard_disabled"] and meta["chosen_score"] == workers[0]["weight"]
+
+
+def test_bucket_aggregate_and_stale_last(pool, monkeypatch):
+    from io import BytesIO
+    from unittest.mock import Mock
+    jobs = [("", dict(state="running", pid=pid, model="cb-old")) for pid in (1, 2)]
+    monkeypatch.setattr(pool, "codebuddy_jobs", lambda: jobs)
+    monkeypatch.setattr(pool, "pid_alive", lambda pid: pid == 1)
+    sessions = [dict(harness="codebuddy", model="cb-new", status="working")]
+    opener = Mock()
+    opener.open.return_value = BytesIO(json.dumps(dict(sessions=sessions)).encode())
+    monkeypatch.setattr(pool, "_local_opener", lambda: opener)
+    active = pool._fetch_active_ao_counts()
+    assert active == {"cb-old": 1, "cb-new": 1}
+    active.update({"unattributed": 30, "codebuddy-cli|other|default": 1})
+    entries = [dict(channel="codebuddy-cli", model=m, weight=w)
+               for m, w in (("cb-old", 12), ("cb-new", 2))]
+    state = dict(last_bucket_key="codex::default", events=[dict(ts=NOW, model="cb-old")])
+    args = ({"worker": entries}, "worker", set(), set(), {"cb-old": True})
+    meta = pool._select_candidate_unlocked(*args, rotation_state={"roles":{"worker": state}},
+                                           active_counts=active, now=NOW)[-1]
+    assert (meta["bucket_active"], meta["bucket_used"], meta["effective_weight"]) == (3, 1, 2)
+    assert meta["chosen_score"] == 0.4
+    entries.append(dict(channel="ao-codex", model="gpt", weight=1))
+    for _ in range(10):
+        chosen = pool._select_candidate_unlocked(*args, rotation_state={"roles":{"worker": state}}, now=NOW)[0]
+        assert chosen["model"] == "gpt"
+
+
+@pytest.mark.parametrize("role,weights", [("worker", (3.5,3,2,2,2)), ("reviewer", (2,4,1,2,2))])
+def test_bucket_replay(pool, monkeypatch, role, weights):
+    import random
+    from collections import Counter
+    from datetime import datetime
+
+    start = datetime.fromisoformat("2026-12-25T06:00:00+00:00").timestamp()
+    providers = ("codex","kimi-code","agy-gemini","minimax","codebuddy")
+    rows = [("ao-codex","gpt"), ("ao-kimi","kimi-code/k3"), ("ao-agy","gemini-high"),
+            ("ao-kimi","minimax/m4")]
+    entries = [dict(channel=ch, model=m, weight=w) for (ch,m),w in zip(rows,weights)]
+    entries.append(dict(channel="ao-kimi", model="bailian/q", weight=3))
+    cfg = dict(pool.DEFAULT_PACING_CONFIG, surplus_boost_enabled=False)
+    monkeypatch.setattr(pool, "load_pacing_config", lambda: cfg)
+    rng = random.Random(219)
+    # 每单独立随机流，桶内候选数改变时不消耗下一单的桶级决胜输入。
+    monkeypatch.setattr(pool.random, "SystemRandom", lambda: random.Random(rng.getrandbits(64)))
+
+    def replay(live, cb_weights, seed):
+        rng.seed(seed)
+        candidates = entries + [dict(channel="codebuddy-cli", model=f"cb{i}", weight=w)
+                                for i,w in enumerate(cb_weights)]
+        role_state = {"events": []}
+        totals = Counter()
+        for step in range(48):
+            now = start + step*300
+            active = Counter(e["model"] for e in role_state["events"] if now-e["ts"] < 2400)
+            quotas = {"bailian": {"remaining_pct": 0}}
+            for prov, rem, days, burst in zip(providers, (42,12.9,77.5,34,85.9),
+                                              (5.2,2.9,6.5,5.8,30.1), (None,96.5,96.5,100,None)):
+                period = "monthly" if prov in ("kimi-code","codebuddy") else "weekly"
+                if not live:
+                    rem, days, period = 50, 3.5, "weekly"
+                quotas[prov] = dict(remaining_pct=rem, burst_remaining_pct=burst,
+                                    **{period+"_remaining_pct":rem, period+"_reset_at":now+days*DAY})
+            chosen, _, _, _, meta = pool._select_candidate_unlocked(
+                {role:candidates}, role, set(), set(), {}, quotas=quotas, now=now,
+                rotation_state={"roles": {role:role_state}}, active_counts=active)
+            provider = meta["chosen_provider"]
+            assert provider != "bailian"
+            totals[provider] += 1
+            role_state["events"].append(dict(model=chosen["model"], ts=now, bucket_key=meta["bucket_key"]))
+            role_state.update(last_bucket_key=meta["bucket_key"], last_candidate_key=chosen["model"])
+        return totals
+
+    for live, cap in ((False,1), (True,1), (True,1.5)):
+        cfg["rho_max"] = cap
+        totals = Counter()
+        for seed in range(300):
+            totals.update(replay(live, [2,2], seed))
+        shares = {p: totals[p]/14400 for p in providers}
+        print(role, live, cap, shares)
+        if not live:
+            for p,w in zip(providers,weights):
+                assert abs(shares[p]-w/sum(weights)) <= 0.04
+        elif cap == 1:
+            assert shares["codebuddy"] <= 0.235
+        else:
+            assert 0.14 <= shares["codebuddy"] <= 0.21
+    cfg["rho_max"] = 1
+    for seed in range(10):
+        assert replay(False,[2],seed) == replay(False,[2,2],seed) == replay(False,[2,2,1],seed)
+
+
+def test_mixed_legacy_and_bound_bucket_history(pool):
+    entries = [dict(channel="ao-codex", model="gpt", resolved_account=acct,
+                    candidate_key="ao-codex|gpt|" + acct) for acct in ("work", "default")]
+    events = [dict(ts=NOW-3, model="gpt", provider="codex"),
+              dict(ts=NOW-2, model="gpt", candidate_key="ao-codex|gpt|default"),
+              dict(ts=NOW-1, model="old", candidate_key="ao-codex|old|work")]
+    active = {"gpt": 1, "ao-codex|gpt|default": 1, "ao-codex|old|work": 1}
+    rows, latest = pool._rotation_rows(entries, events, active, {}, NOW, False)
+    assert latest[1] == "codex::work"
+    assert [(r["bucket_used"], r["bucket_active"]) for r in rows] == [(1, 1), (2, 2)]
+    assert [(r["used_in_window"], r["active_running"]) for r in rows] == [(0, 0), (2, 2)]

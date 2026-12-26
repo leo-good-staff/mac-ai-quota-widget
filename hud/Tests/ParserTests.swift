@@ -509,6 +509,8 @@ func runParserTests() -> Int32 {
     testChannelAlerts()
     testRolePools()
     testPacingConfig()
+    testRunwayRatioPacing()
+    testPacingConfigVersionCompatibility()
 
     // MARK: AO degradation cases
     let drift = """
@@ -1349,6 +1351,109 @@ private func testPacingConfig() {
               "pacing reads JSON booleans and defaults a non-boolean setting")
     } catch {
         check(false, "pacing config test fixture failed: \(error)")
+    }
+}
+
+private func testRunwayRatioPacing() {
+    let snapshot = AOSnapshotParser.parse(dict("""
+    {"rotation": {
+      "candidates": [
+        {"model": "codebuddy/worker", "provider": "codebuddy",
+         "pacing": {"state": "neutral", "surplus_pct": -43, "deficit_guard_disabled": true,
+                    "rho": 0.57, "mult": 1.0, "burst_mult": 0.8}},
+        {"model": "codex/sol", "provider": "codex",
+         "pacing": {"state": "surplus_urgent", "surplus_pct": 10, "days_left": 1.5,
+                    "score_delta": 1.5, "boost_preview": "astra",
+                    "rho": 1.65, "mult": 1.0, "burst_mult": 1.0}},
+        {"model": "kimi-code/k3", "provider": "kimi-code",
+         "pacing": {"state": "surplus", "surplus_pct": 12.9, "days_left": 2.9,
+                    "boost_preview": null, "rho": 1.33, "mult": 1.0, "burst_mult": 1.0}},
+        {"model": "bailian/qwen", "provider": "bailian",
+         "pacing": {"state": "deficit_severe", "surplus_pct": -59,
+                    "rho": 0.41, "mult": 0.41, "burst_mult": 0.5}},
+        {"model": "codex/deficit", "provider": "codex",
+         "pacing": {"state": "deficit", "surplus_pct": -43, "rho": 0.57, "mult": 0.57}},
+        {"model": "codex/neutral", "provider": "codex",
+         "pacing": {"state": "neutral", "surplus_pct": 1, "rho": 1.01, "mult": 1.0}},
+        {"model": "codex/zero", "provider": "codex",
+         "pacing": {"state": "deficit_severe", "surplus_pct": -100, "rho": 0.0, "mult": 0.25}},
+        {"model": "codex/skipped", "provider": "codex", "skip_reason": "low_quota",
+         "pacing": {"state": "surplus", "rho": 1.4, "mult": 1.0}}
+      ]
+    }}
+    """))
+    let rows = snapshot.candidates
+    check(rows.count == 8, "runway ratio snapshot keeps every candidate")
+    guard rows.count == 8 else { return }
+    check(rows[0].pacing?.rho == 0.57 && rows[0].pacing?.mult == 1.0
+          && rows[0].pacing?.burstMult == 0.8
+          && rows[0].pacing?.deficitGuardDisabled == true,
+          "runway pacing parses rho, mult, burst_mult and guard flag")
+    check(rows[2].pacing?.burstMult == 1.0 && rows[2].pacing?.boostPreview == nil,
+          "runway pacing parses a full burst mult and empty boost preview")
+    check(rows[6].pacing?.rho == 0.0, "zero runway ratio stays a present value")
+
+    let expected: [(String, PacingBadgeFormatter.Category)] = [
+        ("ρ=0.57 免保护", .neutral),
+        ("ρ=1.65 ↑astra", .boost),
+        ("ρ=1.33 盈余", .neutral),
+        ("ρ=0.41 ↓保护", .protect),
+        ("ρ=0.57 ↓保护", .protect),
+        ("ρ=1.01 均衡", .neutral),
+        ("ρ=0.00 ↓保护", .protect),
+        ("低余量", .skip)
+    ]
+    for (row, badge) in zip(rows, expected) {
+        let actual = PacingBadgeFormatter.badge(for: row)
+        check(actual.label == badge.0 && actual.category == badge.1, "runway badge: \(badge.0)")
+    }
+}
+
+private func testPacingConfigVersionCompatibility() {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let url = dir.appendingPathComponent("quota-pacing.json")
+    defer { try? fm.removeItem(at: dir) }
+
+    do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let v2 = """
+        {"version":2,"enabled":true,"surplus_boost_enabled":true,"rho_max":1.5,
+         "boost_rules":["astra"],"min_effective_pct_for_boost":50,"weekly":{"days":7}}
+        """
+        try Data(v2.utf8).write(to: url)
+        check(PacingConfigStore.read(from: url) == AOPacingSettings(enabled: true, surplusBoostEnabled: true),
+              "version 2 pacing config loads instead of being treated as corrupt")
+        try PacingConfigStore.updateToggle(at: url, enabled: false, surplusBoostEnabled: nil)
+        let expectedToggle = dict("""
+        {"version":2,"enabled":false,"surplus_boost_enabled":true,"rho_max":1.5,
+         "boost_rules":["astra"],"min_effective_pct_for_boost":50,"weekly":{"days":7}}
+        """) as NSDictionary
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? NSDictionary
+        check(saved == expectedToggle, "version 2 toggle preserves version and unrelated keys")
+        try PacingConfigStore.setProviderDeficitGuard(at: url, provider: "codex", enabled: false)
+        var expectedGuard = dict("""
+        {"version":2,"enabled":false,"surplus_boost_enabled":true,"rho_max":1.5,
+         "boost_rules":["astra"],"min_effective_pct_for_boost":50,"weekly":{"days":7}}
+        """)
+        expectedGuard["deficit_guard_disabled_providers"] = ["codex"]
+        let guarded = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? NSDictionary
+        check(guarded == (expectedGuard as NSDictionary),
+              "version 2 guard edit preserves version and unrelated keys")
+
+        let unsupported = Data("{\"version\":3,\"enabled\":false,\"surplus_boost_enabled\":false}".utf8)
+        try unsupported.write(to: url)
+        check(PacingConfigStore.read(from: url) == AOPacingSettings(enabled: true, surplusBoostEnabled: true),
+              "unsupported pacing config version falls back to defaults")
+        do {
+            try PacingConfigStore.updateToggle(at: url, enabled: false, surplusBoostEnabled: nil)
+            check(false, "unsupported pacing config version rejects edits")
+        } catch {
+            check(try Data(contentsOf: url) == unsupported,
+                  "unsupported pacing config version is preserved for repair")
+        }
+    } catch {
+        check(false, "pacing version compatibility fixture failed: \(error)")
     }
 }
 

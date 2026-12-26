@@ -1150,9 +1150,17 @@ private struct CandidatePacingRow: View {
         }
         if let pacing = candidate.pacing {
             let days = pacing.daysLeft.map { String(format: "%.1f 天", $0) } ?? "未知"
-            let delta = String(format: "%+.2f", pacing.scoreDelta)
             parts.append("剩余 \(days)")
-            parts.append("分数调整 \(delta)")
+            if let rho = pacing.rho {
+                var runway = String(format: "跑道比 ρ=%.2f · 配速 ×%.2f", rho, pacing.mult ?? 1.0)
+                if let burst = pacing.burstMult, burst < 1.0 {
+                    runway += String(format: " · 5h ×%.2f", burst)
+                }
+                parts.append(runway)
+            } else {
+                let delta = String(format: "%+.2f", pacing.scoreDelta)
+                parts.append("分数调整 \(delta)")
+            }
         }
         return parts.joined(separator: " · ")
     }

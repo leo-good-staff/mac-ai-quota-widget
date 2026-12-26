@@ -756,6 +756,109 @@ def test_tab1_pacing_column_parsing_and_rendering():
     assert "均衡" in rendered
 
 
+def test_runway_ratio_pacing_badges():
+    payload = make_full_ao_payload()
+    payload["rotation"]["candidates"] = [
+        {
+            "model": "codebuddy/worker",
+            "provider": "codebuddy",
+            "pacing": {
+                "state": "neutral",
+                "surplus_pct": -43.0,
+                "deficit_guard_disabled": True,
+                "rho": 0.57,
+                "mult": 1.0,
+                "burst_mult": 0.8,
+            },
+        },
+        {
+            "model": "codex/sol",
+            "provider": "codex",
+            "pacing": {
+                "state": "surplus_urgent",
+                "surplus_pct": 10.0,
+                "days_left": 1.5,
+                "score_delta": 1.5,
+                "boost_preview": "astra",
+                "rho": 1.65,
+                "mult": 1.0,
+                "burst_mult": 1.0,
+            },
+        },
+        {
+            "model": "kimi-code/k3",
+            "provider": "kimi-code",
+            "pacing": {
+                "state": "surplus",
+                "surplus_pct": 12.9,
+                "days_left": 2.9,
+                "boost_preview": None,
+                "rho": 1.33,
+                "mult": 1.0,
+                "burst_mult": 1.0,
+            },
+        },
+        {
+            "model": "codex/boost",
+            "provider": "codex",
+            "pacing": {
+                "state": "surplus",
+                "surplus_pct": 14.0,
+                "boost_preview": "xhigh",
+                "rho": 1.33,
+                "mult": 1.0,
+            },
+        },
+        {
+            "model": "bailian/qwen4-max",
+            "provider": "bailian",
+            "pacing": {
+                "state": "deficit_severe",
+                "surplus_pct": -59.0,
+                "rho": 0.41,
+                "mult": 0.41,
+                "burst_mult": 0.5,
+            },
+        },
+        {
+            "model": "codex/deficit",
+            "provider": "codex",
+            "pacing": {"state": "deficit", "surplus_pct": -43.0, "rho": 0.57, "mult": 0.57},
+        },
+        {
+            "model": "codex/neutral",
+            "provider": "codex",
+            "pacing": {"state": "neutral", "surplus_pct": 1.0, "rho": 1.01, "mult": 1.0},
+        },
+        {
+            "model": "codex/zero",
+            "provider": "codex",
+            "pacing": {"state": "deficit_severe", "surplus_pct": -100.0, "rho": 0.0, "mult": 0.25},
+        },
+    ]
+    ao = tui.parse_ao_snapshot(payload, make_health_payload())
+    assert len(ao.candidates) == 8
+    guard_pacing = ao.candidates[0].pacing
+    assert guard_pacing is not None
+    assert guard_pacing.rho == 0.57 and guard_pacing.mult == 1.0
+    assert guard_pacing.burst_mult == 0.8 and guard_pacing.deficit_guard_disabled is True
+    assert ao.candidates[7].pacing is not None
+    assert ao.candidates[7].pacing.rho is not None and ao.candidates[7].pacing.rho == 0.0
+
+    expected = [
+        ("ρ=0.57 免保护", "bright_black"),
+        ("ρ=1.65 ↑astra", "bold #2DD4BF"),
+        ("ρ=1.33 盈余", "bright_black"),
+        ("ρ=1.33 ↑xhigh", "#2DD4BF"),
+        ("ρ=0.41 ↓保护", "#F56157"),
+        ("ρ=0.57 ↓保护", "#F2A626"),
+        ("ρ=1.01 均衡", "bright_black"),
+        ("ρ=0.00 ↓保护", "#F56157"),
+    ]
+    for entry, pair in zip(ao.candidates, expected):
+        assert tui._translate_candidate_pacing(entry.pacing) == pair
+
+
 def test_role_pools_parsing_rendering_and_key_cycling(tmp_path: Path):
     payload = make_full_ao_payload()
     payload["rotation_roles"] = {

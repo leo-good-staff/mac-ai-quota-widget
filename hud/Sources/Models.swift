@@ -391,6 +391,9 @@ struct CandidatePacing: Equatable {
     let boostPreview: String?
     var deficitGuardDisabled = false
     var label: String? = nil
+    var rho: Double? = nil
+    var mult: Double? = nil
+    var burstMult: Double? = nil
 }
 
 struct AOCandidate: Equatable, Identifiable {
@@ -594,6 +597,25 @@ enum PacingBadgeFormatter {
             }
         }
         guard let pacing = candidate.pacing else { return ("均衡", .neutral) }
+        if let rho = pacing.rho {
+            let ratio = String(format: "ρ=%.2f", rho)
+            if pacing.deficitGuardDisabled
+                && (rho < 1.0 || pacing.state.hasPrefix("deficit")
+                    || pacing.label?.contains("免保护") == true) {
+                return ("\(ratio) 免保护", .neutral)
+            }
+            switch pacing.state {
+            case "surplus_urgent", "surplus":
+                if let preview = pacing.boostPreview, !preview.isEmpty {
+                    return ("\(ratio) ↑\(preview)", .boost)
+                }
+                return ("\(ratio) 盈余", .neutral)
+            case "deficit_severe", "deficit":
+                return ("\(ratio) ↓保护", .protect)
+            default:
+                return ("\(ratio) 均衡", .neutral)
+            }
+        }
         let percent = pacing.surplusPct.map { String(format: "%+.0f%% ", $0) } ?? ""
         if pacing.deficitGuardDisabled, (pacing.surplusPct ?? 0) < 0 || pacing.label?.contains("免保护") == true {
             return ("\(percent)免保护", .neutral)
@@ -692,8 +714,11 @@ enum PacingConfigStore {
         guard let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        if let version = config["version"], ParserUtil.boolean(version) != nil || (version as? Int) != 1 {
-            throw CocoaError(.fileReadCorruptFile)
+        if let version = config["version"] {
+            if ParserUtil.boolean(version) != nil { throw CocoaError(.fileReadCorruptFile) }
+            guard let number = version as? Int, number == 1 || number == 2 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
         }
         return config
     }
@@ -1383,7 +1408,10 @@ enum AOSnapshotParser {
                 scoreDelta: finiteNumber(fields["score_delta"]) ?? 0,
                 boostPreview: text(fields["boost_preview"]),
                 deficitGuardDisabled: fields["deficit_guard_disabled"] as? Bool ?? false,
-                label: text(fields["label"])
+                label: text(fields["label"]),
+                rho: finiteNumber(fields["rho"]),
+                mult: finiteNumber(fields["mult"]),
+                burstMult: finiteNumber(fields["burst_mult"])
             )
         }
         var candidate = AOCandidate(

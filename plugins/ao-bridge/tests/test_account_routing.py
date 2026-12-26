@@ -150,7 +150,8 @@ def test_anonymous_readings_reach_dashboard_roles(ao, monkeypatch):
     rows = {row["model"]: row for row in role["candidates"]}
     gemini = rows["gemini-helium-xhigh"]
     assert (gemini["quota_pct"], gemini["quota_state"], gemini["eligible"]) == (0.6, "measured", False)
-    assert (gemini["skip_reason"], gemini["pacing"]["state"]) == ("low_quota", "deficit")
+    assert (gemini["skip_reason"], gemini["pacing"]["state"]) == ("low_quota", "deficit_severe")
+    assert gemini["pacing"]["rho"] < 0.5 and gemini["pacing"]["mult"] == 0.25
     assert rows["gpt-6.3-astra"]["quota_pct"] == 59.0
     assert (rows["claude-sonnet"]["quota_pct"], rows["claude-sonnet"]["skip_reason"]) == (0.0, "exhausted")
 
@@ -255,6 +256,8 @@ def test_cooldown_evidence_and_rotation(multi, iso_home, ao):
     picked = run_pool_cli(command)
     assert picked.returncode == 0, picked.stderr
     assert json.loads(picked.stdout)["resolved_account"] == "aoa_00000000000b"
+    ledger = json.loads((state / "model-pool-rotation.json").read_text())["roles"]["worker"]
+    assert ledger["events"][0]["bucket_key"] == ledger["last_bucket_key"] == "codex::aoa_00000000000b"
     assert "other" in json.loads(path.read_text())
     assert json.loads((state / "model-pool-rotation.json").read_text())["roles"]["worker"]["events"][0][
         "candidate_key"] == f"ao-codex|{model}|aoa_00000000000b"
@@ -311,6 +314,11 @@ esac
 
 
 def test_explicit_pin_and_merge_never_fall_through(multi, iso_home):
+    # Give the merged default a strict lead without relying on the old quota tie-break.
+    config = json.loads(multi.read_text())
+    for row in config["pools"]["worker"][:2]:
+        row["weight"] = 2
+    write_json(multi, config)
     snapshot(codex=[member("a", 75), member("b", 60, alias="第二号")])
     for i, options in enumerate([[], ["--account", "第二号"], ["--account", "default"]]):
         p = run_pool_cli(spawn_args(f"request-{i}") + options)
@@ -382,11 +390,16 @@ def test_verified_concurrent_and_repair(bound_spawn, multi):
     assert platform.calls == ["create", "inspect", "inspect", "fast", "inspect", "send"]
     data = json.loads(path.read_text())
     assert len(data["roles"]["worker"]["events"]) == 1
+    role = data["roles"]["worker"]
+    bucket = "codex::" + role["last_candidate_key"].split("|")[-1]
+    assert role["events"][0]["bucket_key"] == role["last_bucket_key"] == bucket
     data["dispatches"]["req-one"]["rotation_recorded"] = False
     data["roles"] = {}
     write_json(path, data)
     multi.unlink()
     assert run(platform) == 0 and platform.calls.count("send") == 1
+    repaired = json.loads(path.read_text())["roles"]["worker"]
+    assert repaired["last_bucket_key"] == repaired["events"][0]["bucket_key"] == bucket
     assert len(json.loads(path.read_text())["roles"]["worker"]["events"]) == 1
 
 
@@ -567,6 +580,9 @@ def test_fast_interrupted_retry_keeps_target(bound_spawn, multi):
 
 def test_preview_no_quota_and_missing_account(multi):
     data = json.loads(run_pool_cli(["rotation", "--dashboard", "--no-quota", "--json"]).stdout)
+    for row in data["roles"]["worker"]["current"]:
+        pace = row["pacing"]
+        assert (pace["mult"], pace["burst_mult"], pace["boost_preview"]) == (1, 1, None)
     assert any(r["skip_reason"] == "exhausted" for r in data["roles"]["worker"]["current"])
     registry().unlink()
     p = run_pool_cli(["pick", "--role", "worker", "--json"])

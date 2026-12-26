@@ -158,6 +158,8 @@ def test_new_direct_can_confirm_monthly_reset(pool, iso_home, monkeypatch, kimi_
     usages["limit_7d"]["reset_time"] = "2027-02-08T00:00:00Z"
     usages["limit_5h"]["reset_time"] = "2027-02-01T01:00:00Z"
     row = pool.load_quotas(providers=["kimi-code"], force_refresh=True)["kimi-code"]
+    assert row["burst_remaining_pct"] == 100
+    assert (row["weekly_remaining_pct"], row["weekly_reset_at"]) == (80, 1802044800)
     assert row["monthly_remaining_pct"] == 100 and row["remaining_pct"] == 80
     assert row["reset_local"] == "02-08 08:00" and row["fp_match"] is True
     cached = pool.load_quotas(cache_only=True)["kimi-code"]

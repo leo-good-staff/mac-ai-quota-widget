@@ -167,8 +167,17 @@ def daemon_quotas(path: pathlib.Path, now: float) -> dict[str, dict[str, Any]]:
 
 def _gauge_view(row, key, gauges, updated):
     limiting = min(gauges, key=lambda g: g["remaining_pct"])
-    week = next((g for g in gauges if g.get("period") == "周" or g.get("window_minutes") == 10080), None)
-    month = next((g for g in gauges if g.get("period") == "月" or g.get("window_minutes") == 43200), None)
+    def short(g):
+        minutes = g.get("window_minutes")
+        if minutes is None:
+            return g.get("period_id") == "5h" or str(g.get("period")).endswith("h")
+        return type(minutes) is int and 1 <= minutes <= 360
+
+    burst = min((g["remaining_pct"] for g in gauges if short(g)), default=None)
+    week = next((g for g in gauges if g.get("period") == "周" or g.get("period_id") == "week"
+                 or g.get("window_minutes") == 10080), None)
+    month = next((g for g in gauges if g.get("period") == "月" or g.get("period_id") == "month"
+                  or (type(g.get("window_minutes")) is int and g["window_minutes"] >= 40320)), None)
     cycle = week or month or {}
     return {
         "remaining_pct": limiting["remaining_pct"],
@@ -176,8 +185,11 @@ def _gauge_view(row, key, gauges, updated):
         "cycle_period": "weekly" if week else "monthly" if month else None,
         "cycle_remaining_pct": cycle.get("remaining_pct"),
         "cycle_reset_at": to_epoch_sec(cycle.get("resets_at")),
-        "monthly_remaining_pct": month["remaining_pct"] if month and key == "kimi" else None,
-        "monthly_reset_at": to_epoch_sec(month.get("resets_at")) if month and key == "kimi" else None,
+        "burst_remaining_pct": burst,
+        "weekly_remaining_pct": week["remaining_pct"] if week else None,
+        "weekly_reset_at": to_epoch_sec(week.get("resets_at")) if week else None,
+        "monthly_remaining_pct": month["remaining_pct"] if month else None,
+        "monthly_reset_at": to_epoch_sec(month.get("resets_at")) if month else None,
         "fetched_at": updated,
         **_credits(row.get("credits")),
     }

@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-ao-pool: Orchestrator 多渠道模型池真随机路由、一键标准 AO 会话派发与限额冷却工具。
+ao-pool: Orchestrator 多渠道模型池按额度桶轮转、一键标准 AO 会话派发与限额冷却工具。
 仅使用 Python 标准库，支持：
-  - spawn: 按角色池抽签并通过标准 AO 会话派发。ao-kimi 在首条任务前启用 Kimi Chat 的原生 Never Ask 模式。
-  - pick: 从指定角色池（worker/reviewer/planner）按权重真随机抽取可用模型，自动跳过冷却项，支持排除同模型/同家族（异源审查）
+  - spawn: 按角色池选取模型并通过标准 AO 会话派发。ao-kimi 在首条任务前启用 Kimi Chat 的原生 Never Ask 模式。
+  - pick: 从指定角色池（worker/reviewer/planner）按桶和模型两级权重选取可用模型，自动跳过冷却项，支持排除同模型/同家族（异源审查）
   - cooldown: 标记限流/配额耗尽模型进入临时冷却（默认 30 分钟），供后续 pick/spawn 自动切换
   - clear-cooldown: 清理冷却记录
   - list: 查看各池候选与当前冷却状态
 """
 
 import argparse
+from collections import Counter
 import concurrent.futures
 import contextlib
 import copy
+import calendar
 import datetime
 import fcntl
 import hashlib
@@ -217,6 +219,10 @@ def _project_accounts_locked(command=None):
         return buckets
 
 
+WINDOW_FIELDS = ("burst_remaining_pct", "weekly_remaining_pct", "weekly_reset_at",
+                 "monthly_remaining_pct", "monthly_reset_at")
+
+
 def _mirror_accounts(cache, buckets):
     existing = cache.get("buckets") if isinstance(cache.get("buckets"), dict) else {}
     for provider in routing.NATIVE:
@@ -234,7 +240,8 @@ def _mirror_accounts(cache, buckets):
                            now=now, source="daemon_snapshot",
                            remaining_pct=view["remaining_pct"], cycle_period=view.get("cycle_period"),
                            cycle_remaining_pct=view.get("cycle_remaining_pct"),
-                           cycle_reset_at=view.get("cycle_reset_at"))
+                           cycle_reset_at=view.get("cycle_reset_at"),
+                           **{key: view.get(key) for key in WINDOW_FIELDS})
         record.update(account_key=view["account_key"], error_code=view["error_code"])
         if prev is not None:
             ignore = {"generation"} if fetched is not None else {"generation", "obs_started_at", "observed_at", "identity_verified_at"}
@@ -1110,6 +1117,10 @@ V2_CACHE_SCHEMA = {
     "properties": {
         "schema": {"const": 2},
         "migrated_from_v1_at": {"type": ["number", "null"]},
+        "buckets": {
+            "$ref": "#/properties/providers",
+            "propertyNames": {"pattern": "^[^:]+::[^:]+$"},
+        },
         "providers": {
             "type": "object",
             "additionalProperties": {
@@ -1118,12 +1129,17 @@ V2_CACHE_SCHEMA = {
                 "additionalProperties": False,
                 "properties": {
                     "provider": {"enum": list(QUOTA_PROVIDERS)},
+                    "account_key": {"type": "string"},
+                    "error_code": {"type": ["string", "null"]},
                     "status": {"type": "string", "maxLength": 32},
                     "status_class": {"enum": ["ok", "auth_exec", "probe_denied", "capacity_unknown", "transient", "config"]},
                     "remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                     "cycle_period": {"enum": ["weekly", "monthly", None]},
                     "cycle_reset_at": {"type": ["number", "null"]},
                     "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "burst_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "weekly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "weekly_reset_at": {"type": ["number", "null"]},
                     "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                     "monthly_reset_at": {"type": ["number", "null"]},
                     "credits_total": {"type": ["number", "null"]},
@@ -1155,6 +1171,9 @@ V2_CACHE_SCHEMA = {
                             "cycle_period": {"enum": ["weekly", "monthly", None]},
                             "cycle_reset_at": {"type": ["number", "null"]},
                             "cycle_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                            "burst_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                            "weekly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                            "weekly_reset_at": {"type": ["number", "null"]},
                             "monthly_remaining_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
                             "monthly_reset_at": {"type": ["number", "null"]},
                             "kimi_month_total_observed": {"type": "boolean"},
@@ -1504,27 +1523,21 @@ def _inherit_credits_into_last_ok(old: dict[str, Any], new: dict[str, Any]) -> d
         merged_ok["credits_used"] = old_ok.get("credits_used")
         merged_ok["credits_remaining"] = old_ok.get("credits_remaining")
         changed = True
-    old_cp = old_ok.get("cycle_period")
-    new_cp = new_ok.get("cycle_period")
-    if new_cp is None and old_cp is not None:
-        for k in ("cycle_period", "cycle_reset_at", "cycle_remaining_pct"):
-            merged_ok[k] = old_ok.get(k)
-            if merged_new.get(k) is None:
-                merged_new[k] = old_ok.get(k)
+    for prefix in ("weekly", "monthly", "cycle"):
+        pct, reset = f"{prefix}_remaining_pct", f"{prefix}_reset_at"
+        if new_ok.get(pct) is not None or new_ok.get(reset) is not None:
+            continue
+        if old_ok.get(pct) is None or not isinstance(old_ok.get(reset), (int, float)) or not old_ok[reset] > new["observed_at"]:
+            continue
+        fields = [pct, reset]
+        if prefix == "cycle":
+            period = old_ok.get("cycle_period")
+            if not period or new_ok.get("cycle_period") not in (None, period):
+                continue
+            fields.append("cycle_period")
+        for key in fields:
+            merged_ok[key] = merged_new[key] = old_ok[key]
         changed = True
-    elif new_cp is not None and new_cp == old_cp:
-        for k in ("cycle_reset_at", "cycle_remaining_pct"):
-            if new_ok.get(k) is None and old_ok.get(k) is not None:
-                merged_ok[k] = old_ok.get(k)
-                if merged_new.get(k) is None:
-                    merged_new[k] = old_ok.get(k)
-                changed = True
-    for k in ("monthly_remaining_pct", "monthly_reset_at"):
-        if new_ok.get(k) is None and old_ok.get(k) is not None:
-            merged_ok[k] = old_ok.get(k)
-            if merged_new.get(k) is None:
-                merged_new[k] = old_ok.get(k)
-            changed = True
     return {**merged_new, "last_ok": merged_ok} if changed else new
 
 
@@ -1693,17 +1706,15 @@ def _effective_view(prov: str, rec: dict[str, Any] | None, *, cur: str | None, c
             c_rem = ok.get("cycle_remaining_pct")
         else:
             c_period = c_reset = c_rem = None
-        m_rem = (rec.get("monthly_remaining_pct") if rec and rec.get("monthly_remaining_pct") is not None else (ok.get("monthly_remaining_pct") if ok else None))
-        m_reset = (rec.get("monthly_reset_at") if rec and rec.get("monthly_reset_at") is not None else (ok.get("monthly_reset_at") if ok else None))
+        windows = ok or {}
     elif qstate == "override" and rec and rec.get("account_fp") == cur:
         c_period = rec.get("cycle_period")
         c_reset = rec.get("cycle_reset_at")
         c_rem = rec.get("cycle_remaining_pct")
-        m_rem = rec.get("monthly_remaining_pct")
-        m_reset = rec.get("monthly_reset_at")
+        windows = rec
     else:
         c_period = c_reset = c_rem = None
-        m_rem = m_reset = None
+        windows = {}
     view: dict[str, Any] = {
         "provider": prov,
         "status": _proj_status(rec.get("status") if rec else None),
@@ -1713,8 +1724,7 @@ def _effective_view(prov: str, rec: dict[str, Any] | None, *, cur: str | None, c
         "cycle_period": c_period,
         "cycle_reset_at": c_reset,
         "cycle_remaining_pct": c_rem,
-        "monthly_remaining_pct": m_rem,
-        "monthly_reset_at": m_reset,
+        **{key: windows.get(key) for key in WINDOW_FIELDS},
         "credits_total": rec.get("credits_total") if rec else None,
         "credits_used": rec.get("credits_used") if rec else None,
         "credits_remaining": rec.get("credits_remaining") if rec else None,
@@ -1746,8 +1756,7 @@ def _effective_view(prov: str, rec: dict[str, Any] | None, *, cur: str | None, c
             "cycle_period": ok.get("cycle_period"),
             "cycle_reset_at": ok.get("cycle_reset_at"),
             "cycle_remaining_pct": ok.get("cycle_remaining_pct"),
-            "monthly_remaining_pct": ok.get("monthly_remaining_pct"),
-            "monthly_reset_at": ok.get("monthly_reset_at"),
+            **{key: ok.get(key) for key in WINDOW_FIELDS},
         }
     if ovr:
         view["override"] = {
@@ -1793,6 +1802,8 @@ def _base_obs(prov: str, status: str, status_class: str, *, now: float, source: 
               credits_remaining: float | None = None,
               cycle_period: str | None = None, cycle_reset_at: float | None = None,
               cycle_remaining_pct: float | None = None,
+              burst_remaining_pct: float | None = None,
+              weekly_remaining_pct: float | None = None, weekly_reset_at: float | None = None,
               monthly_remaining_pct: float | None = None, monthly_reset_at: float | None = None) -> dict[str, Any]:
     gen = generation or _gen12()
     started = obs_started_at if obs_started_at is not None else now
@@ -1805,6 +1816,9 @@ def _base_obs(prov: str, status: str, status_class: str, *, now: float, source: 
         "cycle_period": cycle_period,
         "cycle_reset_at": cycle_reset_at,
         "cycle_remaining_pct": cycle_remaining_pct,
+        "burst_remaining_pct": burst_remaining_pct,
+        "weekly_remaining_pct": weekly_remaining_pct,
+        "weekly_reset_at": weekly_reset_at,
         "monthly_remaining_pct": monthly_remaining_pct,
         "monthly_reset_at": monthly_reset_at,
         "credits_total": credits_total,
@@ -1834,8 +1848,7 @@ def _base_obs(prov: str, status: str, status_class: str, *, now: float, source: 
                           "detail": fp.redact_error(detail)[:120], "reset_local": _proj_reset_local(reset_local),
                           "cycle_period": cycle_period, "cycle_reset_at": cycle_reset_at,
                           "cycle_remaining_pct": cycle_remaining_pct,
-                          "monthly_remaining_pct": monthly_remaining_pct,
-                          "monthly_reset_at": monthly_reset_at,
+                          **{key: obs[key] for key in WINDOW_FIELDS},
                           "credits_total": credits_total, "credits_used": credits_used,
                           "credits_remaining": credits_remaining}
     if error:
@@ -1887,7 +1900,9 @@ def _fetch_quota_minimax(timeout: float = 5.0, **kw) -> dict[str, Any] | None:
                          evidence_sig=esig, identity_source=label, remaining_pct=eff,
                          detail=f"5h={p5:g}% / 7d={pw:g}%", reset_local=reset,
                          cycle_period="weekly", cycle_reset_at=_to_epoch_sec(rem.get("weekly_end_time")),
-                         cycle_remaining_pct=round(pw, 1), watch_sig=wsig)
+                         cycle_remaining_pct=round(pw, 1), watch_sig=wsig,
+                         burst_remaining_pct=round(p5, 1), weekly_remaining_pct=round(pw, 1),
+                         weekly_reset_at=_to_epoch_sec(rem.get("weekly_end_time")))
     except urllib.error.HTTPError as e:
         observed = time.time()
         if not reverify():
@@ -2099,6 +2114,7 @@ def _fetch_quota_kimi(timeout: float = 5.0, **kw) -> dict[str, Any] | None:
         obs = _base_obs("kimi-code", "ok", "ok", **common, remaining_pct=round(eff, 1),
                         detail=detail, reset_local=_format_reset_local(reset),
                         cycle_period="weekly", cycle_reset_at=reset7, cycle_remaining_pct=round(r7, 1),
+                        burst_remaining_pct=round(r5, 1), weekly_remaining_pct=round(r7, 1), weekly_reset_at=reset7,
                         monthly_remaining_pct=m_rem, monthly_reset_at=m_reset)
         obs["last_ok"]["kimi_month_total_observed"] = month_observed
         return obs
@@ -2156,7 +2172,8 @@ def _fetch_quota_codex(timeout: float = 4.0, **kw) -> dict[str, Any] | None:
     return _base_obs("codex", "ok", "ok", remaining_pct=rem_f, detail=f"7d={rem_f:g}% ({cap.get('state', 'ok')})",
                      reset_local=_format_reset_local(cap.get("resetsAt")),
                      cycle_period="weekly", cycle_reset_at=_to_epoch_sec(cap.get("resetsAt")),
-                     cycle_remaining_pct=rem_f, **common)
+                     cycle_remaining_pct=rem_f, weekly_remaining_pct=rem_f,
+                     weekly_reset_at=_to_epoch_sec(cap.get("resetsAt")), **common)
 
 
 BAILIAN_CONSOLE_USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
@@ -2274,12 +2291,19 @@ def _fetch_quota_bailian(timeout: float = 15.0, **kw) -> dict[str, Any] | None:
     if not vals:
         return _base_obs("bailian", "empty_windows", "config", **common)
     best = min(vals, key=lambda x: x[1])
+    burst = next((round(x[1], 1) for x in vals if x[0] == "5h"), None)
+    weekly = next((x for x in vals if x[0] == "7d"), None)
     monthly = next((x for x in vals if x[0] == "1m"), None)
     return _base_obs("bailian", "ok", "ok", remaining_pct=round(best[1], 1),
                      detail=" / ".join(f"{lbl}={rem:.1f}%" for lbl, rem, _ in vals), reset_local=_format_reset_local(best[2]),
                      credits_total=credits["credits_total"] if credits else None,
                      credits_used=credits["credits_used"] if credits else None,
                      credits_remaining=credits["credits_remaining"] if credits else None,
+                     burst_remaining_pct=burst,
+                     weekly_remaining_pct=round(weekly[1], 1) if weekly else None,
+                     weekly_reset_at=_to_epoch_sec(weekly[2]) if weekly else None,
+                     monthly_remaining_pct=round(monthly[1], 1) if monthly else None,
+                     monthly_reset_at=_to_epoch_sec(monthly[2]) if monthly else None,
                      cycle_period="monthly" if monthly else None,
                      cycle_reset_at=_to_epoch_sec(monthly[2]) if monthly else None,
                      cycle_remaining_pct=round(monthly[1], 1) if monthly else None,
@@ -2301,6 +2325,7 @@ def _fetch_quota_codebuddy(timeout: float = 6.0, **kw) -> dict[str, Any] | None:
                              source="widget_snapshot", identity_source="widget_snapshot",
                              evidence_sig=esig, remaining_pct=pct, detail=f"snapshot {pct:g}%",
                              reset_local=snap_wb["reset_local"], cycle_period="monthly",
+                             monthly_remaining_pct=pct, monthly_reset_at=snap_wb["cycle_reset_at"],
                              cycle_reset_at=snap_wb["cycle_reset_at"], cycle_remaining_pct=pct, watch_sig=wsig,
                              **snap_wb["credits"])
         return _base_obs("codebuddy", "auth_required", "probe_denied", now=now_snap, obs_started_at=started,
@@ -2362,6 +2387,7 @@ def _agy_build_group(prov: str, q: dict[str, Any], k5: str, kw: str, now: float,
     b5, bw = q.get(k5) or {}, q.get(kw) or {}
     nums = []
     parts = []
+    burst_pct = None
     weekly_pct: float | None = None
     weekly_reset: float | None = None
     common = dict(now=now, source=source, account_fp=account_fp, evidence_sig=esig, generation=gen,
@@ -2379,7 +2405,9 @@ def _agy_build_group(prov: str, q: dict[str, Any], k5: str, kw: str, now: float,
         v = frac * 100.0
         nums.append((v, bucket.get("reset_time")))
         parts.append(f"{label}={v:.1f}%")
-        if label == "7d":
+        if label == "5h":
+            burst_pct = round(v, 1)
+        elif label == "7d":
             weekly_pct = round(v, 1)
             weekly_reset = _to_epoch_sec(bucket.get("reset_time"))
     if not nums:
@@ -2389,6 +2417,7 @@ def _agy_build_group(prov: str, q: dict[str, Any], k5: str, kw: str, now: float,
                      reset_local=_format_reset_local(low[1]),
                      cycle_period="weekly" if weekly_pct is not None else None,
                      cycle_reset_at=weekly_reset if weekly_pct is not None else None,
+                     burst_remaining_pct=burst_pct, weekly_remaining_pct=weekly_pct, weekly_reset_at=weekly_reset,
                      cycle_remaining_pct=weekly_pct,
                      **common)
 
@@ -2700,8 +2729,8 @@ def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, An
         "provider": provider, "source": "daemon_snapshot", "effective_source": "probe",
         "remaining_pct": row["remaining_pct"], "fetched_at": row["fetched_at"],
         "cycle_period": row["cycle_period"], "cycle_remaining_pct": row["cycle_remaining_pct"],
-        "cycle_reset_at": row["cycle_reset_at"], "monthly_reset_at": row["monthly_reset_at"],
-        "monthly_remaining_pct": row["monthly_remaining_pct"],
+        "cycle_reset_at": row["cycle_reset_at"],
+        **{key: row.get(key) for key in WINDOW_FIELDS},
         "status": "ok", "status_class": "ok", "routing_effect": "normal", "quota_state": "measured",
         "display_pct": row["remaining_pct"], "reset_local": _format_reset_local(row["reset_at"]),
         "observed_age_s": round(now - row["fetched_at"], 3), "identity_state": "unverified",
@@ -2867,8 +2896,19 @@ def session_account(harness, sid, members, deadline):
     return key
 
 
+def codebuddy_jobs():
+    for path in CODEBUDDY_JOBS.glob("*.json"):
+        job = _read_json_dict(path)
+        if job and (job.get("state") == "running" or job.get("notify_pending")):
+            yield path, job
+
+
 def _fetch_active_ao_counts(timeout: float = 1.5) -> dict[str, int]:
     counts = {}
+    for _, job in codebuddy_jobs():
+        key = job.get("candidate_key") or job.get("model")
+        if job.get("state") == "running" and isinstance(key, str) and pid_alive(job.get("pid")):
+            counts[key] = counts.get(key, 0) + 1
     deadline = time.monotonic() + timeout
     try:
         req = urllib.request.Request(f"{get_ao_api_base()}/api/v1/sessions?active=true&limit=100")
@@ -2904,27 +2944,21 @@ def _fetch_active_ao_counts(timeout: float = 1.5) -> dict[str, int]:
     return counts
 
 
+RHO_MIN = 0.25
+BURST_SOFT_PCT = 20.0
+TL_FLOOR = 0.02
+BOOST_HIGH_RHO = 1.25
+BOOST_URGENT_RHO = 1.6
+BOOST_URGENT_HOURS = 48.0
+BOOST_URGENT_NEAR_RHO = 1.1
+
 DEFAULT_PACING_CONFIG = {
-    "version": 1,
+    "version": 2,
+    "rho_max": 1.0,
     "enabled": True,
     "surplus_boost_enabled": True,
     "deficit_guard_disabled_providers": [],
     "min_effective_pct_for_boost": 25.0,
-    "weekly": {
-        "cycle_days": 7.0, "urgent_hours_left": 48.0, "urgent_min_remaining_pct": 25.0,
-        "urgent_min_surplus_pct": 5.0, "urgent_surplus_pct": 25.0, "urgent_score_delta": 1.0,
-        "surplus_pct": 12.0, "surplus_score_delta": 0.5, "deficit_pct": -25.0, "deficit_score_delta": -0.5,
-    },
-    "monthly": {
-        "cycle_days": 30.0, "severe_deficit_pct": -25.0, "severe_deficit_score_delta": -1.5,
-        "deficit_pct": -12.0, "deficit_score_delta": -0.5, "end_days_left": 5.0,
-        "end_min_remaining_pct": 30.0, "end_score_delta": 0.5,
-    },
-    "kimi_monthly_guard": {
-        "enabled": True, "min_remaining_pct": 25.0, "severe_remaining_pct": 15.0,
-        "deficit_pct": -12.0, "severe_deficit_pct": -25.0,
-        "deficit_score_delta": -0.5, "severe_deficit_score_delta": -1.5,
-    },
     "boost_rules": {
         "codex": {"high": {"effort": "ultra", "fast": False},
                   "urgent": {"model": "gpt-6.3-astra", "effort": "ultra", "fast": False}},
@@ -2940,17 +2974,8 @@ def _pacing_path() -> pathlib.Path:
     return pathlib.Path(os.environ.get("AO_POOL_PACING_CONFIG") or "~/.ao/state/quota-pacing.json").expanduser()
 
 
-def _merge_pacing_values(target: dict, overrides: dict) -> None:
-    """Apply valid config leaves independently so a typo cannot break routing."""
-    for key, default in target.items():
-        value = overrides.get(key)
-        if isinstance(default, dict) and isinstance(value, dict):
-            _merge_pacing_values(default, value)
-        elif type(default) is bool and type(value) is bool:
-            target[key] = value
-        elif type(default) is float and type(value) in (int, float):
-            if -1e308 <= value <= 1e308 and (key != "cycle_days" or value > 0):
-                target[key] = float(value)
+def _valid_pacing_version(data):
+    return data is not None and type(data.get("version", 1)) is int and data.get("version", 1) in (1, 2)
 
 
 def _disabled_providers(data: dict) -> set[str]:
@@ -2963,8 +2988,14 @@ def _disabled_providers(data: dict) -> set[str]:
 def load_pacing_config() -> dict[str, Any]:
     config = copy.deepcopy(DEFAULT_PACING_CONFIG)
     data = _read_json_dict(_pacing_path()) or {}
-    if type(data.get("version", 1)) is int and data.get("version", 1) == 1:
-        _merge_pacing_values(config, {k: v for k, v in data.items() if k != "boost_rules"})
+    if _valid_pacing_version(data):
+        for key in ("enabled", "surplus_boost_enabled"):
+            if type(data.get(key)) is bool:
+                config[key] = data[key]
+        for key, low, high in (("rho_max", 1, 2), ("min_effective_pct_for_boost", 0, 100)):
+            value = data.get(key)
+            if type(value) in (int, float) and low <= value <= high:
+                config[key] = float(value)
         config["deficit_guard_disabled_providers"] = sorted(_disabled_providers(data))
         rules = data.get("boost_rules")
         if isinstance(rules, dict):
@@ -2998,17 +3029,31 @@ def _provider_list(value: str) -> set[str]:
 def cmd_pacing(args: argparse.Namespace) -> int:
     disable = set().union(*args.disable_deficit)
     enable = set().union(*args.enable_deficit)
-    if disable or enable:
+    if args.set_rho_max is not None and not 1 <= args.set_rho_max <= 2:
+        print("rho_max 须在 [1, 2] 范围内", file=sys.stderr)
+        return 2
+    if disable or enable or args.disable or args.enable or args.set_rho_max is not None or args.downgrade_v1:
         if args.init or disable & enable:
             print("渠道开关不能与 --init 合用，也不能同时开启和关闭同一渠道", file=sys.stderr)
             return 2
         path = _pacing_path()
         with _file_lock(path.with_name(path.name + ".lock")):
             data = _read_json_dict(path) if os.path.lexists(path) else {"version": 1}
-            if data is None or type(data.get("version", 1)) is not int or data.get("version", 1) != 1:
+            if not _valid_pacing_version(data):
                 print("配速配置损坏或版本不支持，保留原文件", file=sys.stderr)
                 return 1
-            data["deficit_guard_disabled_providers"] = sorted((_disabled_providers(data) | disable) - enable)
+            if args.set_rho_max is not None:
+                backup = path.with_name("quota-pacing.v1.bak.json")
+                if data.get("version", 1) == 1 and not os.path.lexists(backup):
+                    fp._atomic_write_json(backup, data)
+                data.update(version=2, rho_max=args.set_rho_max)
+            elif args.downgrade_v1:
+                data["version"] = 1
+                data.pop("rho_max", None)
+            elif args.disable or args.enable:
+                data["enabled"] = args.enable
+            if disable or enable:
+                data["deficit_guard_disabled_providers"] = sorted((_disabled_providers(data) | disable) - enable)
             fp._atomic_write_json(path, data)
     if args.init:
         path = _pacing_path()
@@ -3029,133 +3074,84 @@ def _neutral_pacing() -> dict[str, Any]:
         "surplus_pct": None,
         "days_left": None,
         "score_delta": 0.0,
+        "rho": None, "mult": 1.0, "burst_mult": 1.0, "long_rem_pct": None,
         "boost_tier": None,
         "label": "-",
         "deficit_guard_disabled": False,
     }
 
 
-def compute_pacing(
-    rec: dict[str, Any] | None, now: float | None = None, provider: str | None = None,
-) -> dict[str, Any]:
-    """根据长周期(weekly/monthly)剩余额度与剩余时间比例计算跨周期配速与加减分。"""
-    return _compute_pacing(rec, now, load_pacing_config(), provider)
+def _calendar_month_duration_sec(reset_at: float) -> float:
+    end = datetime.datetime.fromtimestamp(reset_at, tz=datetime.timezone.utc)
+    month = end.month - 1 or 12
+    year = end.year - (month == 12)
+    day = min(end.day, calendar.monthrange(year, month)[1])
+    start = end.replace(year=year, month=month, day=day)
+    return max(28 * 86400.0, (end - start).total_seconds())
 
 
-def _compute_pacing(
-    rec: dict[str, Any] | None, now: float | None, config: dict, provider: str | None = None,
-) -> dict[str, Any]:
-    if provider is None and isinstance(rec, dict):
-        provider = rec.get("provider")
-    result = _cycle_pacing(rec, now, config)
-    disabled = provider in config.get("deficit_guard_disabled_providers", [])
+def compute_pacing(rec, now=None, provider=None, *, use_pacing=True):
+    return _runway_pacing(rec, now, load_pacing_config(), provider, use_pacing=use_pacing)
+
+
+def _runway_pacing(rec, now, config, provider, *, use_pacing=True):
+    """长窗按最紧的剩余量/剩余时间配速，短窗独立限速。"""
+    result = _neutral_pacing()
+    if not use_pacing or not config["enabled"] or not isinstance(rec, dict):
+        return result
+    ts = time.time() if now is None else now
+    disabled = (provider or rec.get("provider")) in config["deficit_guard_disabled_providers"]
     result["deficit_guard_disabled"] = disabled
-    # 保留原周期判定优先级，尤其不能让月额吃紧的 Kimi 回落到周额升档。
-    if disabled and result["state"] in ("deficit", "deficit_severe"):
-        result.update(state="neutral", score_delta=0.0, boost_tier=None,
-                      label=result["label"].replace("↓保护", "免保护"))
+    burst = rec.get("burst_remaining_pct")
+    if type(burst) in (float, int) and 0 <= burst <= 100:
+        result["burst_mult"] = min(1.0, burst / BURST_SOFT_PCT)
+    else:
+        burst = None
+
+    windows = []
+    for period in ("weekly", "monthly"):
+        rem, reset = rec.get(period + "_remaining_pct"), rec.get(period + "_reset_at")
+        if (rem is None or reset is None) and rec.get("cycle_period") == period:
+            rem, reset = rec.get("cycle_remaining_pct"), rec.get("cycle_reset_at")
+        if type(rem) not in (int, float) or not 0 <= rem <= 100:
+            continue
+        if type(reset) not in (int, float) or not ts < reset < math.inf:
+            continue
+        try:
+            duration = 7 * 86400.0 if period == "weekly" else _calendar_month_duration_sec(reset)
+        except (OverflowError, ValueError, OSError):
+            continue
+        seconds = reset - ts
+        left = min(1.0, seconds / duration)
+        rho = min(3.0, (rem / 100.0) / max(left, TL_FLOOR))
+        windows.append((rho, rem, seconds, left))
+    if not windows:
+        return result
+
+    rho, rem, seconds, left = min(windows, key=lambda row: row[0])
+    mult = min(config["rho_max"], max(RHO_MIN, rho))
+    tier = None
+    if disabled and mult < 1:
+        state, mult, label = "neutral", 1.0, "免保护"
+    elif rho >= BOOST_URGENT_RHO or (seconds <= BOOST_URGENT_HOURS * 3600 and rho >= BOOST_URGENT_NEAR_RHO):
+        state, tier, label = "surplus_urgent", "urgent", "盈余"
+    elif rho >= BOOST_HIGH_RHO:
+        state, tier, label = "surplus", "high", "盈余"
+    elif rho < 0.85:
+        state, label = ("deficit_severe" if rho < 0.5 else "deficit"), "↓保护"
+    else:
+        state, label = "neutral", "均衡"
+    if rem < config["min_effective_pct_for_boost"] or (burst is not None and burst < BURST_SOFT_PCT):
+        tier = None
+    result.update(rho=rho, mult=mult, long_rem_pct=rem, days_left=round(seconds / 86400, 2),
+                  surplus_pct=round(rem - left * 100, 1), state=state, boost_tier=tier,
+                  label=f"ρ={rho:.2f} {label}")
     return result
 
 
-def _cycle_pacing(rec: dict[str, Any] | None, now: float | None, config: dict) -> dict[str, Any]:
-    if not config["enabled"]:
-        return _neutral_pacing()
-    if not isinstance(rec, dict):
-        return _neutral_pacing()
-    rem_pct = rec.get("remaining_pct")
-    if rem_pct is None or isinstance(rem_pct, bool) or not isinstance(rem_pct, (int, float)) or not math.isfinite(rem_pct):
-        return _neutral_pacing()
-
-    ts_now = time.time() if now is None else float(now)
-
-    # 月额硬上限保护（如 Kimi 月度总池）：只要月额低余量或明显赤字，硬性禁止周额加权与升档
-    raw_m_rem = rec.get("monthly_remaining_pct")
-    guard = config["kimi_monthly_guard"]
-    if guard["enabled"] and type(raw_m_rem) in (int, float) and 0 <= raw_m_rem <= 100:
-        m_rem = float(raw_m_rem)
-        raw_m_reset = rec.get("monthly_reset_at")
-        m_surplus: float | None = None
-        m_days_left: float | None = None
-        if not isinstance(raw_m_reset, bool) and isinstance(raw_m_reset, (int, float)) and math.isfinite(raw_m_reset) and raw_m_reset > 0:
-            m_secs_left = max(0.0, float(raw_m_reset) - ts_now)
-            m_days_left = round(m_secs_left / 86400.0, 1)
-            m_time_left_pct = min(100.0, (m_secs_left / (config["monthly"]["cycle_days"] * 86400.0)) * 100.0)
-            m_surplus = round(m_rem - m_time_left_pct, 1)
-        if m_rem < guard["min_remaining_pct"] or (m_surplus is not None and m_surplus <= guard["deficit_pct"]):
-            is_severe = (m_rem < guard["severe_remaining_pct"]) or (m_surplus is not None and m_surplus <= guard["severe_deficit_pct"])
-            state = "deficit_severe" if is_severe else "deficit"
-            score_delta = guard["severe_deficit_score_delta"] if is_severe else guard["deficit_score_delta"]
-            label = (
-                f"{m_surplus:+.0f}%({m_days_left:.1f}d ↓保护)"
-                if (m_surplus is not None and m_days_left is not None)
-                else f"月余{m_rem:.0f}%(↓保护)"
-            )
-            return {
-                "state": state,
-                "surplus_pct": m_surplus,
-                "days_left": m_days_left,
-                "score_delta": score_delta,
-                "boost_tier": None,
-                "label": label,
-            }
-
-    period = rec.get("cycle_period")
-    reset_at = rec.get("cycle_reset_at")
-    if period not in ("weekly", "monthly") or reset_at is None:
-        return _neutral_pacing()
-    if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at) or reset_at <= 0:
-        return _neutral_pacing()
-
-    limits = config[period]
-    total_sec = limits["cycle_days"] * 86400.0
-    secs_left = max(0.0, float(reset_at) - ts_now)
-    days_left = round(secs_left / 86400.0, 1)
-    time_left_pct = min(100.0, (secs_left / total_sec) * 100.0)
-
-    raw_cycle_rem = rec.get("cycle_remaining_pct")
-    if not isinstance(raw_cycle_rem, bool) and isinstance(raw_cycle_rem, (int, float)) and math.isfinite(raw_cycle_rem):
-        cycle_rem = float(raw_cycle_rem)
-    else:
-        cycle_rem = float(rem_pct)
-    surplus_pct = round(cycle_rem - time_left_pct, 1)
-
-    state = "neutral"
-    score_delta = 0.0
-    boost_tier: str | None = None
-    if period == "weekly":
-        near_reset = (secs_left <= limits["urgent_hours_left"] * 3600.0
-                      and cycle_rem >= limits["urgent_min_remaining_pct"]
-                      and surplus_pct >= limits["urgent_min_surplus_pct"])
-        if near_reset or surplus_pct >= limits["urgent_surplus_pct"]:
-            state, score_delta, boost_tier = "surplus_urgent", limits["urgent_score_delta"], "urgent"
-        elif surplus_pct >= limits["surplus_pct"]:
-            state, score_delta, boost_tier = "surplus", limits["surplus_score_delta"], "high"
-        elif surplus_pct <= limits["deficit_pct"]:
-            state, score_delta = "deficit", limits["deficit_score_delta"]
-    elif surplus_pct <= limits["severe_deficit_pct"]:
-        state, score_delta = "deficit_severe", limits["severe_deficit_score_delta"]
-    elif surplus_pct <= limits["deficit_pct"]:
-        state, score_delta = "deficit", limits["deficit_score_delta"]
-    elif secs_left <= limits["end_days_left"] * 86400.0 and cycle_rem >= limits["end_min_remaining_pct"]:
-        state, score_delta = "surplus", limits["end_score_delta"]
-
-    if boost_tier is not None:
-        label = f"{surplus_pct:+.0f}%({days_left:.1f}d ↑升档)"
-    elif state in ("deficit", "deficit_severe"):
-        label = f"{surplus_pct:+.0f}%({days_left:.1f}d ↓保护)"
-    elif state == "surplus":
-        label = f"{surplus_pct:+.0f}%({days_left:.1f}d ↑)"
-    else:
-        label = f"{surplus_pct:+.0f}%({days_left:.1f}d)"
-
-    return {
-        "state": state,
-        "surplus_pct": surplus_pct,
-        "days_left": days_left,
-        "score_delta": score_delta,
-        "boost_tier": boost_tier,
-        "label": label,
-    }
+def _public_pacing(pacing):
+    # Keep full precision for ranking, but avoid fingerprint-like digit runs in JSON.
+    return {key: round(value, 6) if isinstance(value, float) else value for key, value in pacing.items()}
 
 
 def _boost_preview_tag(prov: str, entry: dict[str, Any], boost_meta: dict[str, Any] | None) -> str | None:
@@ -3176,10 +3172,11 @@ def apply_surplus_boost(
     view: dict[str, Any] | None,
     role: str,
     now: float | None = None,
+    *, use_pacing: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """周额盈余时为 worker 候选升档思考级别/模型等级；绝不修改原 dict。"""
+    """长窗盈余时为 worker 候选升档思考级别/模型等级；绝不修改原 dict。"""
     base = dict(entry)
-    if role != "worker":
+    if not use_pacing or role != "worker":
         return base, None
     config = load_pacing_config()
     if not config["surplus_boost_enabled"]:
@@ -3190,12 +3187,8 @@ def apply_surplus_boost(
         return base, None
     if view.get("routing_effect") in ("unknown", "blocked"):
         return base, None
-    rem_pct = view.get("remaining_pct")
-    if isinstance(rem_pct, bool) or not isinstance(rem_pct, (int, float)) or not math.isfinite(rem_pct) or float(rem_pct) < config["min_effective_pct_for_boost"]:
-        return base, None
-
     prov = quota_provider_for_entry(base)
-    pacing = _compute_pacing(view, now, config, provider=prov)
+    pacing = _runway_pacing(view, now, config, prov)
     tier = pacing.get("boost_tier")
     if tier not in ("high", "urgent"):
         return base, None
@@ -3223,6 +3216,92 @@ def apply_surplus_boost(
     return boosted, boost_meta
 
 
+def _bucket_key(entry):
+    account = entry.get("resolved_account") or entry.get("account") or "default"
+    return entry.get("bucket_key") or f"{quota_provider_for_entry(entry)}::{account}"
+
+
+def _rotation_rows(entries, events, active, quotas, now, use_pacing, *, survivors=None, cooldowns=None):
+    """Count legacy and bound events together, including load from inactive siblings."""
+    by_key = {e["candidate_key"]: _bucket_key(e) for e in entries if e.get("candidate_key")}
+    by_model = {e["model"]: quota_provider_for_entry(e) for e in entries}
+
+    def attribute(key, provider=None):
+        if key in by_key:
+            return by_key[key]
+        parts = key.split("|")
+        if len(parts) == 3:
+            channel, model, account = parts
+            provider = provider or quota_provider_for_entry(dict(channel=channel, model=model))
+        else:
+            account = "default"
+            provider = provider or by_model.get(key) or quota_provider_for_entry(dict(model=key))
+        return f"{provider}::{account}" if provider and provider != "unknown" else None
+
+    def model_count(counts, entry):
+        key = routing.state_key(entry)
+        count = counts.get(key, 0)
+        if key != entry["model"] and entry.get("resolved_account", "default") == "default":
+            count += counts.get(entry["model"], 0)
+        return count
+
+    used, bucket_used, bucket_active = Counter(), Counter(), Counter()
+    latest = None
+    for event in events:
+        key = routing.state_key(event)
+        used[key] += 1
+        bucket = event.get("bucket_key") or attribute(key, event.get("provider"))
+        if bucket:
+            bucket_used[bucket] += 1
+            if latest is None or event["ts"] >= latest[0]:
+                latest = (event["ts"], bucket, key)
+    for key, count in active.items():
+        if key != "unattributed":
+            bucket = attribute(key)
+            if bucket:
+                bucket_active[bucket] += count
+
+    config = load_pacing_config()
+    rows = []
+    weights = {}
+    for entry in entries if survivors is None else survivors:
+        provider = quota_provider_for_entry(entry)
+        bucket = _bucket_key(entry)
+        view = routing.quota(entry, provider, quotas) if quotas else {}
+        pacing = _runway_pacing(view, now, config, provider, use_pacing=use_pacing)
+        weight = float(entry.get("weight", 1))
+        skip = routing.skip_reason(view, routing.lookup(cooldowns or {}, entry))
+        if survivors is not None or (entry.get("enabled", True) and skip in (None, "low_quota")):
+            weights[bucket] = max(weights.get(bucket, 0), weight)
+        pct = view.get("remaining_pct")
+        rows.append(dict(entry=entry, model=entry["model"], provider=provider, weight=weight,
+                         bucket_key=bucket, bucket_used=bucket_used[bucket], bucket_active=bucket_active[bucket],
+                         used_in_window=model_count(used, entry), active_running=model_count(active, entry),
+                         pacing=pacing, remaining_pct=pct, skip_reason=skip,
+                         effective_pct=float(pct) if pct is not None else QUOTA_UNKNOWN_FALLBACK_PCT))
+    for row in rows:
+        p = row["pacing"]
+        row["effective_weight"] = weights.get(row["bucket_key"], 0) * p["mult"] * p["burst_mult"]
+        row["score"] = row["effective_weight"] / (1 + row["bucket_used"] + row["bucket_active"])
+    return rows, latest
+
+
+def _top_ties(items, score, key, last):
+    best = max(map(score, items))
+    tied = [item for item in items if abs(score(item) - best) < 1e-9]
+    alternatives = [item for item in tied if key(item) != last]
+    return alternatives or tied, bool(alternatives and len(alternatives) < len(tied))
+
+
+def _record_rotation(role, events, chosen, model, now, **extra):
+    bucket = _bucket_key(chosen)
+    event = dict(ts=now, model=model, provider=quota_provider_for_entry(chosen),
+                 candidate_key=chosen.get("candidate_key"), bucket_key=bucket, **extra)
+    events.append(event)
+    role.update(events=events, last_model=model, last_ts=now, last_candidate_key=event["candidate_key"],
+                last_bucket_key=bucket)
+
+
 def _select_candidate_unlocked(
     pools: dict[str, list[dict[str, Any]]],
     role: str,
@@ -3232,6 +3311,7 @@ def _select_candidate_unlocked(
     *,
     quotas: dict[str, dict[str, Any]] | None = None,
     use_quota: bool = True,
+    use_pacing: bool | None = None,
     use_rotation: bool = True,
     window_minutes: float = ROTATION_DEFAULT_WINDOW_MIN,
     rotation_state: dict[str, Any] | None = None,
@@ -3239,6 +3319,8 @@ def _select_candidate_unlocked(
     now: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool, bool, dict[str, Any]]:
     ts_now = time.time() if now is None else now
+    if use_pacing is None:
+        use_pacing = use_quota
     base = [
         e for e in pools[role]
         if e.get("enabled", True) and not routing.lookup(cooldowns, e) and float(e.get("weight", 1)) > 0
@@ -3327,70 +3409,28 @@ def _select_candidate_unlocked(
         rstate = (rotation_state or {}).get("roles", {}).get(role, {})
         window_sec = max(60.0, float(window_minutes) * 60.0)
         events = _prune_role_events(rstate, ts_now, window_sec)
-        used_counts: dict[str, int] = {}
-        for ev in events:
-            m = routing.state_key(ev)
-            used_counts[m] = used_counts.get(m, 0) + 1
-        last_model = str(rstate.get("last_candidate_key") or (routing.state_key(events[-1]) if events else rstate.get("last_model", "")))
-        act = active_counts or {}
-
-        rows: list[dict[str, Any]] = []
-        for e in pool_after_guard:
-            m = e["model"]
-            prov = quota_provider_for_entry(e)
-            w = float(e.get("weight", 1))
-            u = routing.lookup(used_counts, e) or 0
-            a = routing.lookup(act, e) or 0
-            qview = routing.quota(e, prov, quotas) if (use_quota and quotas) else None
-            pacing = compute_pacing(qview, now=ts_now, provider=prov) if use_quota else _neutral_pacing()
-            score = round(w + pacing["score_delta"] - u - a, 4)
-            pct = entry_pct(e) if use_quota else None
-            eff_pct = float(pct) if pct is not None else QUOTA_UNKNOWN_FALLBACK_PCT
-            rows.append({
-                "entry": e,
-                "model": m,
-                "provider": prov,
-                "weight": w,
-                "used_in_window": u,
-                "active_running": a,
-                "pacing": pacing,
-                "score": score,
-                "remaining_pct": pct,
-                "effective_pct": eff_pct,
-            })
-
-        # 1. Highest effective score = capability weight + pacing_delta - window usage - active running
-        best_score = max(r["score"] for r in rows)
-        top_scored = [r for r in rows if r["score"] == best_score]
-
-        # 2. Avoid immediate back-to-back repeat of last_model when another tied candidate exists
-        anti_repeat_applied = False
-        if len(top_scored) > 1 and last_model:
-            non_repeat = [r for r in top_scored if routing.state_key(r["entry"]) != last_model]
-            if non_repeat:
-                top_scored = non_repeat
-                anti_repeat_applied = True
-
-        # 3. Within the same score, prefer richest remaining quota (<= 5% band treated as tie)
-        if use_quota and quotas and len(top_scored) > 1:
-            best_q = max(r["effective_pct"] for r in top_scored)
-            top_band = [r for r in top_scored if r["effective_pct"] >= best_q - QUOTA_TIE_BAND_PCT]
-        else:
-            top_band = top_scored
-
-        # 4. Within the same (score, quota band), prefer fewer window uses so fresh models rotate in first
-        if len(top_band) > 1:
-            min_used = min(r["used_in_window"] for r in top_band)
-            top_band = [r for r in top_band if r["used_in_window"] == min_used]
-
+        rows, latest = _rotation_rows(pools[role], events, active_counts or {}, quotas if use_quota else {},
+                                      ts_now, use_pacing, survivors=pool_after_guard)
+        last_bucket = latest[1] if latest else rstate.get("last_bucket_key")
+        last_model = latest[2] if latest else rstate.get("last_candidate_key") or rstate.get("last_model")
+        buckets = {}
+        for row in rows:
+            buckets.setdefault(row["bucket_key"], []).append(row)
+        top_buckets, avoided_bucket = _top_ties(
+            list(buckets), lambda b: buckets[b][0]["score"], lambda b: b, last_bucket)
+        bucket = rng.choice(top_buckets)
+        top_band, avoided_model = _top_ties(
+            buckets[bucket], lambda r: r["weight"] / (1 + r["used_in_window"] + r["active_running"]),
+            lambda r: routing.state_key(r["entry"]), last_model)
         chosen_row = rng.choice(top_band)
+        anti_repeat_applied = avoided_bucket or avoided_model
         chosen_base = chosen_row["entry"]
         chosen_qview = routing.quota(chosen_base, chosen_row["provider"], quotas) if (use_quota and quotas) else None
-        chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now) if (use_quota and chosen_qview) else (dict(chosen_base), None)
+        chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now) if (use_pacing and chosen_qview) else (dict(chosen_base), None)
         meta.update({
             "rotation_routing": True,
             "window_minutes": float(window_minutes),
-            "formula": "weight + pacing_delta - used_in_window - active_running",
+            "formula": "effective_weight / (1 + bucket_used + bucket_active)",
             "base_model": chosen_base["model"],
             "chosen_provider": chosen_row["provider"],
             "chosen_remaining_pct": chosen_row["remaining_pct"],
@@ -3399,8 +3439,10 @@ def _select_candidate_unlocked(
             "chosen_used_in_window": chosen_row["used_in_window"],
             "chosen_active_running": chosen_row["active_running"],
             "chosen_pacing_delta": chosen_row["pacing"]["score_delta"],
-            "chosen_score": chosen_row["score"],
-            "pacing": chosen_row["pacing"],
+            "chosen_score": round(chosen_row["score"], 3),
+            **{key: chosen_row[key] for key in ("bucket_key", "bucket_active", "bucket_used")},
+            "effective_weight": round(chosen_row["effective_weight"], 6),
+            "pacing": _public_pacing(chosen_row["pacing"]),
             "pacing_boost": boost_meta,
             "anti_repeat_applied": anti_repeat_applied,
             "last_model": last_model or None,
@@ -3408,7 +3450,7 @@ def _select_candidate_unlocked(
                 {
                     "model": r["model"],
                     "provider": r["provider"],
-                    "score": r["score"],
+                    "score": round(r["score"], 3),
                     "used": r["used_in_window"],
                     "active": r["active_running"],
                     "remaining_pct": r["remaining_pct"],
@@ -3442,13 +3484,13 @@ def _select_candidate_unlocked(
     chosen_base, chosen_pct, chosen_score = rng.choice(top_band)
     chosen_prov = quota_provider_for_entry(chosen_base)
     chosen_qview = routing.quota(chosen_base, chosen_prov, quotas)
-    chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now)
+    chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now, use_pacing=use_pacing)
     meta["base_model"] = chosen_base["model"]
     meta["chosen_weight_tier"] = chosen_tier_w
     meta["chosen_provider"] = chosen_prov
     meta["chosen_remaining_pct"] = chosen_pct
     meta["chosen_effective_pct"] = chosen_score
-    meta["pacing"] = compute_pacing(chosen_qview, now=ts_now, provider=chosen_prov)
+    meta["pacing"] = _public_pacing(compute_pacing(chosen_qview, now=ts_now, provider=chosen_prov, use_pacing=use_pacing))
     meta["pacing_boost"] = boost_meta
     meta["tier_top_band"] = [
         {"model": e["model"], "provider": quota_provider_for_entry(e), "remaining_pct": pct}
@@ -3483,12 +3525,15 @@ def select_candidate(
     *,
     quotas: dict[str, dict[str, Any]] | None = None,
     use_quota: bool = True,
+    use_pacing: bool | None = None,
     use_rotation: bool = True,
     commit_rotation: bool = False,
     window_minutes: float = ROTATION_DEFAULT_WINDOW_MIN,
     rotation_state: dict[str, Any] | None = None,
     active_counts: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool, bool, dict[str, Any]]:
+    if use_pacing is None:
+        use_pacing = use_quota
     use_quota = use_quota or routing.has_account_quotas(quotas)
     # 全阻断硬失败前移：在取并发计数（GET /sessions）与轮转锁之前判定，避免无关请求与副作用
     if use_quota and quotas:
@@ -3502,7 +3547,7 @@ def select_candidate(
         act = active_counts if active_counts is not None else (_fetch_active_ao_counts() if use_rotation else {})
         return _select_candidate_unlocked(
             pools, role, excl_models, excl_families, cooldowns,
-            quotas=quotas, use_quota=use_quota, use_rotation=use_rotation,
+            quotas=quotas, use_quota=use_quota, use_pacing=use_pacing, use_rotation=use_rotation,
             window_minutes=window_minutes, rotation_state=rotation_state, active_counts=act,
         )
 
@@ -3515,7 +3560,7 @@ def select_candidate(
             state = _load_rotation_state()
             chosen, cand, fam_rel, mod_rel, meta = _select_candidate_unlocked(
                 pools, role, excl_models, excl_families, cooldowns,
-                quotas=quotas, use_quota=use_quota, use_rotation=True,
+                quotas=quotas, use_quota=use_quota, use_pacing=use_pacing, use_rotation=True,
                 window_minutes=window_minutes, rotation_state=state, active_counts=act, now=now,
             )
             if commit_rotation:
@@ -3524,16 +3569,8 @@ def select_candidate(
                 window_sec = max(60.0, float(window_minutes) * 60.0)
                 events = _prune_role_events(rstate, now, window_sec)
                 rot_model = str(meta.get("base_model") or chosen["model"])
-                events.append({
-                    "ts": round(now, 3),
-                    "model": rot_model,
-                    "candidate_key": chosen.get("candidate_key"),
-                    "provider": quota_provider_for_entry(chosen),
-                })
+                _record_rotation(rstate, events, chosen, rot_model, round(now, 3))
                 rstate["events"] = events[-200:]
-                rstate["last_model"] = rot_model
-                rstate["last_candidate_key"] = chosen.get("candidate_key")
-                rstate["last_ts"] = round(now, 3)
                 write_json_atomic(DEFAULT_ROTATION_PATH, state)
                 meta["rotation_committed"] = True
             else:
@@ -3549,7 +3586,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(json.dumps(pools_payload(pools_path), ensure_ascii=False))
         return 0
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
-    use_quota = not getattr(args, "no_quota", False)
+    use_pacing = use_quota = not getattr(args, "no_quota", False)
     pools, quotas, source = routing_inputs(pools_path, use_quota=use_quota, merge=False)
     use_quota = use_quota or routing.has_account_quotas(quotas)
     window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
@@ -3566,21 +3603,17 @@ def cmd_list(args: argparse.Namespace) -> int:
             return 2
         rstate = rot_state.get("roles", {}).get(r, {})
         events = _prune_role_events(rstate, now, window_sec)
-        used_counts: dict[str, int] = {}
-        for ev in events:
-            m = routing.state_key(ev)
-            used_counts[m] = used_counts.get(m, 0) + 1
+        rows, _ = _rotation_rows(pools[r], events, active_counts, quotas if use_quota else {},
+                                 now, use_pacing, cooldowns=cooldowns)
         items = []
-        for entry in pools[r]:
+        for row in rows:
+            entry = row["entry"]
             cd = routing.lookup(cooldowns, entry)
             prov = quota_provider_for_entry(entry)
             qrec = routing.quota(entry, prov, quotas) if use_quota else None
             qpct = qrec.get("remaining_pct") if qrec else None
-            w = float(entry.get("weight", 1))
-            used = routing.lookup(used_counts, entry) or 0
-            act = routing.lookup(active_counts, entry) or 0
-            pacing = compute_pacing(qrec, now=now, provider=prov) if use_quota else _neutral_pacing()
-            score = round(w + pacing["score_delta"] - used - act, 2)
+            used, act = row["used_in_window"], row["active_running"]
+            score = round(row["score"], 3)
             items.append({
                 **routing.public_binding(entry),
                 "channel": entry.get("channel"),
@@ -3604,7 +3637,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
-        print(f"Pools file: {pools_path} (rotation window: {window_min:g}m, score = w - used - active)")
+        print(f"Pools file: {pools_path} (rotation window: {window_min:g}m, score = effective_weight / (1 + bucket_used + bucket_active))")
         for r, items in out["roles"].items():
             print(f"\n[{r}]")
             for it in items:
@@ -3631,7 +3664,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 def cmd_pick(args: argparse.Namespace) -> int:
     pools_path = resolve_pools_path(args.pools)
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
-    use_quota = not getattr(args, "no_quota", False)
+    use_pacing = use_quota = not getattr(args, "no_quota", False)
     use_rotation = not getattr(args, "no_rotate", False)
     commit_rotation = use_rotation and (not getattr(args, "peek", False))
     window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
@@ -3645,7 +3678,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
             set(args.exclude_family or []),
             cooldowns,
             quotas=quotas,
-            use_quota=use_quota,
+            use_quota=use_quota, use_pacing=use_pacing,
             use_rotation=use_rotation,
             commit_rotation=commit_rotation,
             window_minutes=window_min,
@@ -3755,7 +3788,7 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                 chosen, _, family_relaxed, model_relaxed, qmeta = select_candidate(
                     pools, args.role, set(args.exclude_model or []), set(args.exclude_family or []),
                     cooldowns, quotas=quotas, use_quota=not args.no_quota or routing.has_account_quotas(quotas),
-                    use_rotation=not args.no_rotate, window_minutes=args.window_min)
+                    use_pacing=not args.no_quota, use_rotation=not args.no_rotate, window_minutes=args.window_min)
             except RuntimeError as exc:
                 if not args.account or args.dry_run:
                     print(str(exc), file=sys.stderr)
@@ -3783,11 +3816,13 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                     now = time.time()
                     role = state["roles"].setdefault(args.role, {})
                     events = _prune_role_events(role, now, args.window_min * 60)
-                    if not any(event.get("request_id") == key for event in events):
-                        events.append(dict(ts=now, request_id=key, model=base_model,
-                                           candidate_key=record["candidate_key"], provider=provider))
-                        role.update(events=events, last_candidate_key=record["candidate_key"],
-                                    last_model=base_model, last_ts=now)
+                    existing = next((e for e in events if e.get("request_id") == key), None)
+                    if existing is None:
+                        _record_rotation(role, events, chosen, base_model, now, request_id=key)
+                    else:
+                        existing["bucket_key"] = _bucket_key(chosen)
+                        if existing is events[-1]:
+                            role["last_bucket_key"] = existing["bucket_key"]
                     record["rotation_recorded"] = True
                 state.setdefault("dispatches", {})[key] = record
                 _write_json_0600(DEFAULT_ROTATION_PATH, state)
@@ -3863,13 +3898,164 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                     return _dispatch_error("AUTO_STARTUP_ACCOUNT_UNVERIFIED")
         save(state="delivery_uncertain")
         rc = _spawn_auto(args, chosen, project_id, prompt_text, request_id, qmeta,
-                         family_relaxed, model_relaxed, source, startup=startup, version=record["identity_version"])
-        if rc == 0:
+                         family_relaxed, model_relaxed, source, save=save if channel == "codebuddy-cli" else None,
+                         startup=startup, version=record["identity_version"])
+        if rc == 0 and record["state"] != "delivered":
             save(state="delivered")
         return rc
 
 
-def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, family_relaxed, model_relaxed, source, *, startup=None, version=None):
+REPORT_TEMPLATE_MARKER = "【汇报格式约束（原生 ao report --done --note，≤800字，不加新命令）】"
+
+
+CODEBUDDY_STATE = pathlib.Path.home() / ".ao/state"
+CODEBUDDY_JOBS = CODEBUDDY_STATE / "codebuddy-jobs"
+
+
+def codebuddy_prompt(prompt, parent, name, wt_name):
+    # The native report template is a footer, added before channel selection.
+    if REPORT_TEMPLATE_MARKER in prompt:
+        prompt = prompt.partition(REPORT_TEMPLATE_MARKER)[0].removesuffix("**").removesuffix("\n\n---\n\n")
+    marker = "【完工回报（codebuddy-cli 专用）】"
+    if marker in prompt:
+        return prompt
+    prompt += f"\n\n{marker}\n本渠道无独立 worker 会话，严禁调用 `ao report`。"
+    if parent:
+        prompt += (
+            f"完工提交后直接执行 `ao send --session {parent} --message \"...\"` 唤醒主控，"
+            f"短消息限 ≤600 字且 ≤1800B，超长附完整报告绝对路径。用以下六字段填写消息，保留任务名 {name} 和工作树名 {wt_name}。\n"
+            f"状态: <结果>\n基线: {wt_name} <分支与提交>\n实证: <命令、退出码和关键数字>\n"
+            "未做/未验: <剩余事项或无>\n隐式决策/外溢: <影响或无>\n下一步: <交接要点>"
+        )
+    return prompt
+
+
+def create_codebuddy_worktree(repo, wt_name, base):
+    if pathlib.Path(wt_name).is_absolute() or ".." in pathlib.Path(wt_name).parts:
+        raise ValueError("invalid worktree path")
+    wt = repo / ".codebuddy/worktrees" / wt_name
+    digest = hashlib.sha1(str(repo).encode()).hexdigest()[:12]
+    with _file_lock(CODEBUDDY_STATE / "dispatch-locks" / f"cb-worktree-{digest}.lock"):
+        if not base:
+            origin = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"],
+                                    cwd=repo, capture_output=True, text=True, check=False)
+            base = origin.stdout.strip() if origin.returncode == 0 else "HEAD"
+        subprocess.run(["git", "worktree", "add", "-b", f"worktree-{wt_name}", "--", str(wt), base],
+                       cwd=repo, capture_output=True, check=True)
+    return wt
+
+
+def _inbound_reports(conv):
+    for key in ("messages", "activities"):
+        for item in (conv or {}).get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            ts = parse_iso_ts(item.get("createdAt"))
+            if ts is None or ts <= 0:
+                continue
+            if key == "messages":
+                if item.get("role") != "user":
+                    continue
+                text, sender = item.get("text"), item.get("senderSessionId")
+            else:
+                detail, summary = item.get("detail"), item.get("summary")
+                if (item.get("activityKind") != "system" or not isinstance(detail, dict)
+                        or detail.get("event") != "steer" or detail.get("origin") != "automation"
+                        or not isinstance(summary, str) or "[via ao send]" not in summary):
+                    continue
+                text = " ".join(v for v in (summary, detail.get("text"), detail.get("providerInputText"))
+                                if isinstance(v, str))
+                sender = detail.get("senderSessionId")
+            if isinstance(text, str) and "[watchdog]" not in text and "[codebuddy-watchdog]" not in text:
+                yield ts, text, sender
+
+
+def codebuddy_report_received(conv, job):
+    tags = (job["wt_name"], job["display_name"])
+    return any(ts > job["started_at"] and any(tag and tag in text for tag in tags)
+               for ts, text, _ in _inbound_reports(conv))
+
+
+def _truncate_ao_send_message(message: str, max_chars: int = 800, max_bytes: int = 2400) -> str:
+    if len(message) <= max_chars and len(message.encode()) <= max_bytes:
+        return message
+    marker = "…[已截断]"
+    if max_chars < len(marker) or max_bytes < len(marker.encode()):
+        return marker[:max(0, max_chars)].encode()[:max(0, max_bytes)].decode(errors="ignore")
+    prefix = message[:max_chars - len(marker)].encode()[:max_bytes - len(marker.encode())]
+    return prefix.decode(errors="ignore") + marker
+
+
+def codebuddy_exit_summary(job):
+    head, error = "unknown", "无错误摘要"
+    try:
+        result = subprocess.run(["git", "log", "-1", "--format=%h %s"], cwd=job["wt_path"],
+                                capture_output=True, timeout=5, check=False)
+        head = result.stdout.decode(errors="replace").strip()[:160] or head
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        with open(job["log_path"], "rb") as stream:
+            if stream.seek(max(0, os.fstat(stream.fileno()).st_size - 8192)):
+                stream.readline()  # Discard a partial JSON event, which may contain task text.
+            for line in reversed(stream.read().decode(errors="replace").splitlines()):
+                if line.startswith("{"):
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    line = event.get("error")
+                    if not line and (event.get("is_error") or event.get("type") == "error"):
+                        line = event.get("result") or event.get("message")
+                    if isinstance(line, dict):
+                        line = line.get("message")
+                    if not isinstance(line, str):
+                        continue
+                elif not re.search(r"error|fatal|fail|exception|错误|失败", line, re.IGNORECASE):
+                    continue
+                error = "敏感内容已省略" if re.search(
+                    r"token|secret|password|cookie|authorization|api[_-]?key|bearer|sk-", line, re.IGNORECASE
+                ) else line.strip()[:240]
+                break
+    except OSError:
+        pass
+    name = _truncate_ao_send_message(job["display_name"], 120, 360)
+    wt = _truncate_ao_send_message(job["wt_name"], 120, 360)
+    prefix = f"[codebuddy-watchdog] {name} ({wt}) exit_code={job['exit_code']} HEAD={head} 日志末尾="
+    tail = f" log_path={job['log_path']}"
+    anchors = prefix + tail
+    error = _truncate_ao_send_message(error, 800 - len(anchors), 2400 - len(anchors.encode()))
+    return _truncate_ao_send_message(prefix + error + tail)
+
+
+def cmd_run_codebuddy_job(args):
+    # EOF follows publication of the wrapper PID. Do not persist the prompt in the job ledger.
+    cmd = json.load(sys.stdin)
+    job = _read_json_dict(args.job_file)
+    parent = job["parent_sid"]
+    try:
+        rc = subprocess.run(cmd, cwd=job["wt_path"], stdin=subprocess.DEVNULL, check=False).returncode
+    except OSError as exc:
+        print(f"CodeBuddy startup error: {exc}", file=sys.stderr, flush=True)
+        rc = 127
+    job.update(exit_code=rc, finished_at=time.time(), state="failed" if rc else "completed",
+               notify_pending=bool(parent))
+    _write_json_0600(args.job_file, job)
+    if parent:
+        try:
+            conv = request_ao_json("GET", f"sessions/{urllib.parse.quote(parent, safe='')}/conversation", timeout=10)
+            job["notified"] = not rc and codebuddy_report_received(conv, job)
+        except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+            pass
+        if not job["notified"]:
+            job["notified"], _ = send_watchdog_alert(parent, codebuddy_exit_summary(job))
+        job["notify_pending"] = not job["notified"]
+        _write_json_0600(args.job_file, job)
+    return rc
+
+
+def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, family_relaxed, model_relaxed,
+                source, save=None, *, startup=None, version=None):
     source = {**source, **routing.public_binding(chosen)}
     ch = chosen.get("channel")
     harness = chosen.get("harness")
@@ -3877,9 +4063,11 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
     effort = chosen.get("effort")
     fast = bool(chosen.get("fast", False))
     parent_sid = resolve_parent_orchestrator(project_id, args.parent_session or os.environ.get("AO_SESSION_ID", ""))
-    watchdog_enabled = (not getattr(args, "no_watchdog", False)) and ch in ("ao-kimi", "ao-codex", "ao-agy")
+    watchdog_enabled = (not getattr(args, "no_watchdog", False)) and ch in ("ao-kimi", "ao-codex", "ao-agy", "codebuddy-cli")
 
-    def maybe_attach_watchdog(worker_sid: str) -> dict[str, Any]:
+    def maybe_attach_watchdog(worker_sid: str | None) -> dict[str, Any]:
+        if save:
+            save(state="delivered", session_id=routing.label(worker_sid) if worker_sid else None)
         if not watchdog_enabled:
             return {"enabled": False, "reason": "disabled_or_unsupported_channel"}
         return ensure_global_watchdog_running(
@@ -3935,50 +4123,44 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
             pass
         slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in args.name).strip("-")[:32] or f"cb-{uuid.uuid4().hex[:6]}"
         wt_name = args.branch or f"cb-{slug}-{uuid.uuid4().hex[:4]}"
-        cb_prompt = prompt_text
-        if parent_sid and "ao send" not in cb_prompt:
-            cb_prompt = (
-                f"{cb_prompt}\n\n"
-                f"【完工回报】完成后请提交 git commit，并执行："
-                f"`ao send --session {parent_sid} --message \"CodeBuddy({model}) 已完成（{args.name}），分支 {wt_name}，请查收\"` 唤醒主控。"
-            )
-        # NOTE: Do NOT use `codebuddy --bg` (it spawns an interactive TUI inside PTY broker that stalls
-        # at runId=(none) in non-interactive worktrees, and subprocess.run(capture_output=True) hangs on pipe EOF).
-        # Instead run verified non-interactive headless `-p` detached with stdin=DEVNULL and log redirection.
-        log_dir = pathlib.Path.home() / ".ao" / "state" / "codebuddy-logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f"{wt_name}.log"
-        cmd = [
-            binary,
-            "-p",
-            "--worktree", wt_name,
-            "--permission-mode", "bypassPermissions",
-            "--model", model,
-            "--output-format", "json",
-        ]
+        repo = pathlib.Path(repo_path).resolve()
+        try:
+            wt_dir = create_codebuddy_worktree(repo, wt_name, args.base)
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            detail = exc.stderr.decode(errors="replace") if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+            return _dispatch_error("CODEBUDDY_WORKTREE_FAILED", detail=detail.strip()[:400],
+                                   candidate_key=chosen["candidate_key"])
+        log_path = CODEBUDDY_STATE / "codebuddy-logs" / f"{wt_name}.log"
+        job_id = uuid.uuid4().hex
+        job_file = CODEBUDDY_JOBS / f"{job_id}.json"
+        cmd = [binary, "-p", "--permission-mode", "bypassPermissions", "--model", model,
+               "--output-format", "stream-json"]
         if effort:
             cmd.extend(["--effort", str(effort)])
-        if args.base:
-            cmd.extend(["--worktree-branch", args.base])
-        cmd.append(cb_prompt)
+        cmd.append(codebuddy_prompt(prompt_text, parent_sid, args.name, wt_name))
+        env = dict(os.environ, AO_PARENT_SESSION_ID=parent_sid)
+        env.pop("AO_SESSION_ID", None)
         try:
-            with open(log_path, "ab") as log_f:
+            _ensure_private_dir(log_path.parent)
+            with open(log_path, "wb") as log_f:
+                os.fchmod(log_f.fileno(), 0o600)
                 proc = subprocess.Popen(
-                    cmd,
-                    cwd=repo_path,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_f,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    close_fds=True,
+                    [sys.executable, str(SCRIPT_REAL), "_run-codebuddy-job", "--job-file", str(job_file)],
+                    cwd=str(wt_dir), env=env, stdin=subprocess.PIPE, stdout=log_f, stderr=subprocess.STDOUT,
+                    start_new_session=True, close_fds=True, text=True, encoding="utf-8",
                 )
-        except OSError as e:
-            print(json.dumps({
-                "error": "CODEBUDDY_SPAWN_FAILED",
-                "detail": "AO request failed",
-                "candidate_key": chosen["candidate_key"],
-            }, ensure_ascii=False), file=sys.stderr)
-            return 1
+            with proc.stdin as pipe:
+                _write_json_0600(job_file, {
+                    "job_id": job_id, "pid": proc.pid, "project_id": project_id, "parent_sid": parent_sid,
+                    "model": model, "candidate_key": chosen["candidate_key"], "display_name": args.name,
+                    "wt_name": wt_name, "wt_path": str(wt_dir), "repo_path": str(repo), "log_path": str(log_path),
+                    "started_at": time.time(), "state": "running", "notified": False,
+                    "watchdog_enabled": watchdog_enabled,
+                })
+                json.dump(cmd, pipe, ensure_ascii=False)
+        except OSError:
+            return _dispatch_error("CODEBUDDY_SPAWN_FAILED", candidate_key=chosen["candidate_key"])
+        wd_info = maybe_attach_watchdog(None)
         print(json.dumps({
             **source,
             "role": args.role,
@@ -3991,6 +4173,9 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
             "approvalMode": "bypassPermissions",
             "mode": "headless-detached",
             "pid": proc.pid,
+            "jobId": job_id,
+            "watchdog": wd_info,
+            "worktreePath": str(wt_dir),
             "worktreeName": wt_name,
             "repoPath": repo_path,
             "logPath": str(log_path),
@@ -4243,38 +4428,58 @@ def extract_spawned_session_id(stdout: str, project_id: str, display_name: str) 
     return ""
 
 
-def parent_has_worker_report(parent_conv: dict[str, Any], worker_id: str, since_ts: float) -> bool:
-    marker = f"[from {worker_id}]"
-    cutoff = since_ts - 5.0
-    for msg in parent_conv.get("messages", []) or []:
-        if not isinstance(msg, dict):
+def parent_has_worker_report(parent_conv: dict[str, Any], worker_id: str, since_ts: float,
+                             *, before_ts: float | None = None) -> bool:
+    for ts, text, sender in _inbound_reports(parent_conv):
+        if ts < since_ts or (before_ts is not None and ts >= before_ts):
             continue
-        ts = parse_iso_ts(msg.get("createdAt"))
-        if ts is not None and ts < cutoff:
-            continue
-        text = str(msg.get("text") or "")
-        if text.lstrip().startswith("[watchdog]"):
-            continue
-        if marker in text or (worker_id in text and "<ao-worker-reports>" in text):
+        if sender == worker_id or f"[from {worker_id}]" in text:
             return True
-    for act in parent_conv.get("activities", []) or []:
-        if not isinstance(act, dict):
-            continue
-        ts = parse_iso_ts(act.get("createdAt"))
-        if ts is not None and ts < cutoff:
-            continue
-        detail = act.get("detail") if isinstance(act.get("detail"), dict) else {}
-        summary = str(act.get("summary") or "")
-        dtext = str(detail.get("text") or detail.get("providerInputText") or "")
-        if summary.lstrip().startswith("[watchdog]") or dtext.lstrip().startswith("[watchdog]"):
-            continue
-        if detail.get("senderSessionId") == worker_id:
-            return True
-        if marker in summary or marker in dtext:
-            return True
-        if worker_id in dtext and "<ao-worker-reports>" in dtext:
+        if "<ao-worker-reports>" in text and re.search(rf"(?<![\w-]){re.escape(worker_id)}(?![\w-])", text):
             return True
     return False
+
+
+def _current_turn_start(conv, fallback):
+    turns = (conv or {}).get("turns") or []
+    if turns and isinstance(turns[-1], dict):
+        return parse_iso_ts(turns[-1].get("startedAt")) or fallback
+    return fallback
+
+
+def _is_post_done_human_followup(w_conv, parent_conv, worker_id, parent_id, proj_id):
+    turns = (w_conv or {}).get("turns") or []
+    start = _current_turn_start(w_conv, None)
+    if len(turns) < 2 or not start or extract_failed_turn(w_conv, start):
+        return False
+    turn = turns[-1]
+    if turn.get("hasHumanPrompt") is not True or turn.get("hasEventPrompt"):
+        return False
+    found = False
+    for msg in w_conv.get("messages") or []:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        if msg.get("turnId"):
+            if msg["turnId"] != turn.get("id"):
+                continue
+        elif (parse_iso_ts(msg.get("createdAt")) or 0) < start:
+            continue
+        if (msg.get("origin") in ("automation", "daemon", "provider")
+                or msg.get("senderSessionId") == parent_id or "[via ao send]" in str(msg.get("text"))):
+            return False
+        found = True
+    if not found:
+        return False
+    if parent_has_worker_report(parent_conv, worker_id, 0, before_ts=start):
+        return True
+    query = urllib.parse.urlencode({"projectId": proj_id, "sessionId": worker_id})
+    try:
+        data = request_ao_json("GET", "reports?" + query, timeout=10)
+        reports = data.get("reports") if isinstance(data, dict) else data
+        return any(isinstance(r, dict) and r.get("state") == "done"
+                   and 0 < (parse_iso_ts(r.get("createdAt")) or 0) < start for r in reports or [])
+    except Exception:
+        return False
 
 
 def extract_worker_last_message_snippet(worker_conv: dict[str, Any] | None, max_chars: int = 320) -> str:
@@ -4352,7 +4557,7 @@ def extract_failed_turn(
         or parse_iso_ts(last.get("requestedAt"))
         or parse_iso_ts(last.get("startedAt"))
     )
-    if t_ts is not None and t_ts < since_ts - 5.0:
+    if t_ts is not None and t_ts < since_ts:
         return None
     err = str(last.get("errorMessage") or last.get("error") or "").strip()
     err_low = err.lower()
@@ -4642,6 +4847,117 @@ def uninstall_watchdog_launchd() -> dict[str, Any]:
     return {"ok": True, "label": LAUNCHD_LABEL, "removed": True}
 
 
+def notify_macos(title: str, message: str) -> tuple[bool, str]:
+    if platform.system() != "Darwin":
+        return False, "non_darwin"
+    safe_title = title.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:120]
+    safe_msg = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:260]
+    script = f'display notification "{safe_msg}" with title "{safe_title}"'
+    try:
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5, check=False)
+        if proc.returncode == 0:
+            return True, "ok"
+        return False, (proc.stderr or proc.stdout).strip()
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return False, str(e)
+
+
+def watch_codebuddy_jobs(now, cold_start_sec, stall_sec, alerted, log):
+    for path, job in codebuddy_jobs():
+        parent = job.get("parent_sid")
+        if not parent:
+            continue
+        try:
+            if job.get("notify_pending"):
+                if pid_alive(job.get("pid")) or not (_read_json_dict(path) or {}).get("notify_pending"):
+                    continue
+                ok, _ = send_watchdog_alert(parent, codebuddy_exit_summary(job))
+                if ok:
+                    job.update(notified=True, notify_pending=False)
+                    _write_json_0600(path, job)
+                log(f"retry codebuddy_exit job={path.stem} ok={ok}")
+                continue
+            if not job.get("watchdog_enabled", True):
+                continue
+            pid = job["pid"]
+            if not pid_alive(pid):
+                # The wrapper may have published its final state between our scan and kill(0).
+                if (_read_json_dict(path) or {}).get("state") != "running":
+                    continue
+                kind = "dead"
+            else:
+                try:
+                    stat_info = pathlib.Path(job["log_path"]).stat()
+                except FileNotFoundError:
+                    stat_info = None
+                if not stat_info or not stat_info.st_size:
+                    if now - job["started_at"] < cold_start_sec:
+                        continue
+                    kind = "cold_start"
+                elif now - max(job["started_at"], stat_info.st_mtime) >= stall_sec:
+                    kind = "stall"
+                else:
+                    continue
+            key = f"codebuddy:{path.stem}:{kind}"
+            if key in alerted:
+                continue
+            msg = (f"[codebuddy-watchdog] {kind} {job['wt_name']} pid={pid} "
+                   f"log_path={job['log_path']}，请核查任务进度。")
+            ok, _ = send_watchdog_alert(parent, msg)
+            log(f"alert codebuddy_{kind} job={path.stem} parent={parent} ok={ok}")
+            if ok:
+                if kind == "dead":
+                    job.update(state="dead_alerted", notified=True, finished_at=now)
+                    _write_json_0600(path, job)
+                alerted[key] = now
+        except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
+            log(f"warn: codebuddy job={path.stem} {type(exc).__name__}")
+
+
+def watch_orchestrator_queue(sessions, get_parent_conv, now, working_since, alerted, log):
+    working = {}
+    for s in sessions:
+        if (not isinstance(s, dict) or s.get("kind") != "orchestrator" or s.get("isTerminated")
+                or s.get("status") != "working" or not s.get("id")):
+            continue
+        sid = s["id"]
+        # Queue arrivals refresh lastInteractionAt, so seed the cache from the running turn.
+        cached_start = working_since.get(sid)
+        if cached_start is not None and now - cached_start < 1200:
+            working[sid] = cached_start
+            continue
+        conv = get_parent_conv(sid)
+        if not isinstance(conv, dict) or not isinstance(conv.get("turns"), list):
+            continue
+        turns = [turn for turn in conv["turns"] if isinstance(turn, dict)]
+        for i, turn in enumerate(turns):
+            if turn.get("state") != "running":
+                continue
+            start = parse_iso_ts(turn.get("startedAt"))
+            if start is None:
+                continue
+            working[sid] = start
+            if now - start < 1200:
+                continue
+            key = f"orch_turn_hung_queued:{sid}:{turn.get('id') or start}"
+            if key in alerted:
+                continue
+            for queued in turns[i + 1:]:
+                if queued.get("state") != "queued":
+                    continue
+                since = (parse_iso_ts(queued.get("requestedAt")) or parse_iso_ts(queued.get("queuedAt"))
+                         or parse_iso_ts(queued.get("createdAt")))
+                if since and start <= since <= now - 300:
+                    msg = (f"{sid} 本轮已运行 {int((now-start)/60)} 分钟，消息已排队 {int((now-since)/60)} 分钟。"
+                           "可能有未结束的交互命令阻塞了子代理回报队列。")
+                    ok, _ = notify_macos("AO 主控回报积压", msg)
+                    log(f"alert {key} notify_ok={ok} {msg}")
+                    alerted[key] = now
+                    break
+    working_since.clear()
+    working_since.update(working)
+
+
 def cmd__watch_global(args: argparse.Namespace) -> int:
     DEFAULT_WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
     lock_f = open(GLOBAL_WATCHDOG_LOCK_PATH, "a+", encoding="utf-8")
@@ -4676,6 +4992,7 @@ def cmd__watch_global(args: argparse.Namespace) -> int:
         except Exception:
             alerted = {}
 
+    orch_working_since: dict[str, float] = {}
     tracked: dict[str, dict[str, Any]] = {}
     poll_sec = max(5.0, float(args.poll_seconds))
     idle_grace = max(10.0, float(args.idle_grace_seconds))
@@ -4696,6 +5013,7 @@ def cmd__watch_global(args: argparse.Namespace) -> int:
             active_projects: list[str] = []
             working_workers: list[str] = []
 
+            watch_codebuddy_jobs(now, cold_start_sec, stall_sec, alerted, log)
             try:
                 data = request_ao_json("GET", "sessions?active=true&limit=200", timeout=10)
                 sessions = data.get("sessions", []) if isinstance(data, dict) else []
@@ -4736,6 +5054,7 @@ def cmd__watch_global(args: argparse.Namespace) -> int:
                             parent_conv_cache[parent_id] = None
                     return parent_conv_cache[parent_id]
 
+                watch_orchestrator_queue(sessions, get_parent_conv, now, orch_working_since, alerted, log)
                 for w in workers:
                     wid = str(w["id"])
                     proj_id = str(w.get("projectId") or "")
@@ -4877,6 +5196,7 @@ def cmd__watch_global(args: argparse.Namespace) -> int:
                         idle_key = f"{wid}:{int(entry['turn_ts'])}:idle_no_report"
 
                         # Fast path: detect explicit turn failure (e.g. 429 rate_limit / Token Plan limit / ACP error) immediately without waiting 60s
+                        w_conv = None
                         fail_check_sig = (entry["turn_ts"], last_evt_ts)
                         if entry.get("checked_failed_sig") != fail_check_sig:
                             entry["checked_failed_sig"] = fail_check_sig
@@ -4887,12 +5207,13 @@ def cmd__watch_global(args: argparse.Namespace) -> int:
                             except Exception:
                                 w_conv = None
                                 entry["checked_failed_sig"] = None
-                            failed = extract_failed_turn(w_conv, entry["turn_ts"])
+                            cur_start = _current_turn_start(w_conv, entry["turn_ts"])
+                            failed = extract_failed_turn(w_conv, cur_start)
                             if failed is not None:
                                 fkey = f"{wid}:{failed['turn_id'] or int(entry['turn_ts'])}:turn_failed"
                                 if fkey not in alerted:
                                     p_conv = get_parent_conv(parent_id)
-                                    if p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"]):
+                                    if p_conv and parent_has_worker_report(p_conv, wid, cur_start):
                                         alerted[fkey] = now
                                         alerted[idle_key] = now
                                         entry["seen_working"] = False
@@ -4923,18 +5244,21 @@ def cmd__watch_global(args: argparse.Namespace) -> int:
                                 continue
 
                         if stop_elapsed >= idle_grace and idle_key not in alerted:
-                            p_conv = get_parent_conv(parent_id)
-                            if p_conv and parent_has_worker_report(p_conv, wid, entry["turn_ts"]):
-                                entry["seen_working"] = False
-                                alerted[idle_key] = now
-                            else:
+                            if w_conv is None:
                                 try:
                                     w_conv = request_ao_json(
                                         "GET", f"sessions/{urllib.parse.quote(wid, safe='')}/conversation", timeout=10
                                     )
                                 except Exception:
                                     w_conv = None
-                                failed = extract_failed_turn(w_conv, entry["turn_ts"])
+                            cur_start = _current_turn_start(w_conv, entry["turn_ts"])
+                            p_conv = get_parent_conv(parent_id)
+                            if (parent_has_worker_report(p_conv, wid, cur_start)
+                                    or _is_post_done_human_followup(w_conv, p_conv, wid, parent_id, proj_id)):
+                                entry["seen_working"] = False
+                                alerted[idle_key] = now
+                            else:
+                                failed = extract_failed_turn(w_conv, cur_start)
                                 if failed is not None:
                                     model_name = str(w.get("model") or "unknown")
                                     err_text = failed["error"] or extract_worker_last_message_snippet(w_conv)
@@ -5129,13 +5453,14 @@ def evaluate_watchdog_tick(
     return "continue", None
 
 
-def send_watchdog_alert(parent_id: str, message: str) -> tuple[bool, str]:
+def send_watchdog_alert(parent_id: str, message: str, *, timeout: float = 30) -> tuple[bool, str]:
+    message = _truncate_ao_send_message(message)
     try:
         proc = subprocess.run(
             [AO_BIN, "send", "--session", parent_id, "--message", message],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
         if proc.returncode == 0:
             return True, proc.stdout.strip()
@@ -5877,7 +6202,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
 
     pools_path = resolve_pools_path(getattr(args, "pools", None))
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
-    use_quota = not getattr(args, "no_quota", False)
+    use_pacing = use_quota = not getattr(args, "no_quota", False)
     pools, quotas, source = routing_inputs(pools_path, dashboard=args.dashboard,
                                             cache_only=args.cache_only, use_quota=use_quota)
     use_quota = use_quota or routing.has_account_quotas(quotas)
@@ -5892,7 +6217,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
     out: dict[str, Any] = {
         **source,
         "unattributed_active": active_counts.get("unattributed", 0),
-        "formula": "score = weight + pacing_delta - used_in_window - active_running",
+        "formula": "score = effective_weight / (1 + bucket_used + bucket_active)",
         "window_minutes": window_min,
         "state_file": str(DEFAULT_ROTATION_PATH),
         "roles": {},
@@ -5906,25 +6231,21 @@ def cmd_rotation(args: argparse.Namespace) -> int:
         rstate = sim_state.setdefault("roles", {}).setdefault(r, {})
         rstate["events"] = _prune_role_events(rstate, now, window_sec)
 
-        # Snapshot current scores
-        used_now: dict[str, int] = {}
-        for ev in rstate["events"]:
-            m = routing.state_key(ev)
-            used_now[m] = used_now.get(m, 0) + 1
+        rows, _ = _rotation_rows(pools[r], rstate["events"], active_counts, quotas if use_quota else {},
+                                 now, use_pacing, cooldowns=cooldowns)
         snap = []
-        for e in pools[r]:
+        for row in rows:
+            e = row["entry"]
             if not e.get("enabled", True):
                 continue
             m = e["model"]
             prov = quota_provider_for_entry(e)
             qview = routing.quota(e, prov, quotas) if use_quota else {}
             qpct = qview.get("remaining_pct") if use_quota else None
-            skip = routing.skip_reason(qview, routing.lookup(cooldowns, e))
-            w = float(e.get("weight", 1))
-            u = routing.lookup(used_now, e) or 0
-            a = routing.lookup(active_counts, e) or 0
-            pacing = compute_pacing(qview, now=now, provider=prov) if use_quota else _neutral_pacing()
-            _, boost_meta = apply_surplus_boost(e, qview, r, now=now) if (use_quota and qview) else (dict(e), None)
+            skip = row["skip_reason"]
+            w, u, a = row["weight"], row["used_in_window"], row["active_running"]
+            pacing = _public_pacing(row["pacing"])
+            _, boost_meta = apply_surplus_boost(e, qview, r, now=now, use_pacing=use_pacing)
             boost_preview = _boost_preview_tag(prov, e, boost_meta)
             raw_effort = e.get("effort")
             effort_val = raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
@@ -5940,7 +6261,9 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 "weight": w,
                 "used": u,
                 "active": a,
-                "score": round(w + pacing["score_delta"] - u - a, 2),
+                "score": round(row["score"], 3),
+                "bucket_used": row["bucket_used"], "bucket_active": row["bucket_active"],
+                "effective_weight": round(row["effective_weight"], 6),
                 "quota_pct": qpct,
                 "quota_state": qview.get("quota_state") if use_quota else None,
                 "routing_effect": qview.get("routing_effect") if use_quota else None,
@@ -5952,11 +6275,12 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                     "surplus_pct": pacing["surplus_pct"],
                     "days_left": pacing["days_left"],
                     "score_delta": pacing["score_delta"],
+                    **{key: pacing[key] for key in ("rho", "mult", "burst_mult")},
                     "boost_preview": boost_preview,
                     "deficit_guard_disabled": pacing["deficit_guard_disabled"],
                     **({"label": "免保护"} if "免保护" in pacing["label"] else {}),
                 },
-                "_pace_label": pacing["label"],
+                "_pace_label": pacing["label"].replace("盈余", "↑升档") if boost_preview else pacing["label"],
             })
 
         # Simulate next N picks without mutating disk state
@@ -5965,7 +6289,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
             try:
                 chosen, _, _, _, meta = _select_candidate_unlocked(
                     pools, r, set(), set(), cooldowns,
-                    quotas=quotas, use_quota=use_quota, use_rotation=True,
+                    quotas=quotas, use_quota=use_quota, use_pacing=use_pacing, use_rotation=True,
                     window_minutes=window_min, rotation_state=sim_state,
                     active_counts=active_counts, now=now,
                 )
@@ -5985,14 +6309,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 "tie_band_size": len(meta.get("tier_top_band") or []),
             })
             rot_model = str(meta.get("base_model") or chosen["model"])
-            rstate["events"].append({
-                "ts": round(now, 3),
-                "model": rot_model,
-                "candidate_key": chosen["candidate_key"],
-                "provider": quota_provider_for_entry(chosen),
-            })
-            rstate["last_model"] = rot_model
-            rstate["last_candidate_key"] = chosen["candidate_key"]
+            _record_rotation(rstate, rstate["events"], chosen, rot_model, round(now, 3))
 
         out["roles"][r] = {"current": [{k: v for k, v in item.items() if k != "_pace_label"} for item in snap], "next_picks": preview, "_snap_with_labels": snap}
 
@@ -6007,7 +6324,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
         print(json.dumps(clean_out, indent=2, ensure_ascii=False))
         return 0
 
-    print(f"Rotation formula: score = weight + pacing_delta - used({window_min:g}m) - active_running  (tie: anti-repeat -> richest quota -> fewest used)")
+    print(f"Rotation formula: score = effective_weight / (1 + bucket_used({window_min:g}m) + bucket_active)")
     for r, data in out["roles"].items():
         print(f"\n[{r}]")
         for it in data["_snap_with_labels"]:
@@ -6024,6 +6341,10 @@ def cmd_rotation(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["_run-codebuddy-job"]:
+        runner = argparse.ArgumentParser(prog="ao-pool _run-codebuddy-job")
+        runner.add_argument("--job-file", type=pathlib.Path, required=True)
+        return cmd_run_codebuddy_job(runner.parse_args(sys.argv[2:]))
     parser = argparse.ArgumentParser(prog="ao-pool", description="Orchestrator 多渠道模型池路由（能力-窗口使用轮转 + 实时余量优先）、一键标准 AO 会话派发与限额冷却")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -6031,6 +6352,10 @@ def main() -> int:
     choice = p_pacing.add_mutually_exclusive_group()
     choice.add_argument("--show", action="store_true", help="输出生效配置")
     choice.add_argument("--init", action="store_true", help="创建默认配置")
+    choice.add_argument("--disable", action="store_true", help="关闭配速")
+    choice.add_argument("--enable", action="store_true", help="开启配速")
+    choice.add_argument("--set-rho-max", type=float, help="设置倍率上限并迁移为 v2")
+    choice.add_argument("--downgrade-v1", action="store_true", help="移除倍率上限并恢复 v1")
     p_pacing.add_argument("--force", action="store_true", help="配合 --init 覆盖已有配置")
     p_pacing.add_argument("--disable-deficit", action="append", type=_provider_list, default=[],
                           metavar="PROVIDER", help="关闭指定渠道降速保护，可重复或逗号分隔")
@@ -6067,7 +6392,7 @@ def main() -> int:
     p_ovc.set_defaults(func=cmd_quota)
     p_quota.set_defaults(func=cmd_quota)
 
-    p_rot = sub.add_parser("rotation", help="查看窗口轮转得分（能力 - 窗口使用 - 在跑并发）与后续轮转预览，或重置窗口计数")
+    p_rot = sub.add_parser("rotation", help="查看窗口轮转得分（额度桶有效权重 / (1 + 窗口派单 + 在跑并发)）与后续轮转预览，或重置窗口计数")
     p_rot.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
     p_rot.add_argument("--role", help="仅查看指定角色池")
     p_rot.add_argument("--steps", type=int, default=8, help="预览接下来 N 次派发顺序（默认 8）")
@@ -6091,7 +6416,7 @@ def main() -> int:
     p_list.add_argument("--schema", action="store_true", help="输出含模型能力的模型池 JSON")
     p_list.set_defaults(func=cmd_list)
 
-    p_pick = sub.add_parser("pick", help="按「能力 - 窗口使用 - 并发」轮转 + 同分余量最富裕优先抽取可用模型")
+    p_pick = sub.add_parser("pick", help="按额度桶与模型两级权重轮转")
     p_pick.add_argument("--role", required=True, help="角色池名：worker | reviewer | planner")
     p_pick.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
     p_pick.add_argument("--exclude-model", action="append", help="排除指定模型 ID（可重复）")
@@ -6104,7 +6429,7 @@ def main() -> int:
     p_pick.add_argument("--account", help="指定账号键或唯一别名")
     p_pick.set_defaults(func=cmd_pick)
 
-    p_spawn = sub.add_parser("spawn", help="按角色池轮转抽签（能力-窗口使用 + 同分余量优先）并创建 AO 会话")
+    p_spawn = sub.add_parser("spawn", help="按角色池轮转抽签（额度桶与模型两级权重）并创建 AO 会话")
     p_spawn.add_argument("--role", required=True, help="角色池名：worker | reviewer | planner")
     p_spawn.add_argument("--project", help="AO 项目 ID（默认读取 AO_PROJECT_ID）")
     p_spawn.add_argument("--name", required=True, help="AO 侧边栏显示的会话名")

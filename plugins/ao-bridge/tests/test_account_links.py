@@ -760,8 +760,9 @@ def test_anonymous_readings_reach_rotation_list_and_spawn(pool, ao, quota_fixtur
     assert current["claude-sonnet"]["skip_reason"] == "exhausted"
     assert current["gpt-6.3-astra"]["skip_reason"] is None
     # Real weekly pacing replaces the neutral score the unknown reading used to get.
-    assert current["gemini-helium-xhigh"]["pacing"]["state"] == "deficit"
-    assert current["gemini-helium-xhigh"]["pacing"]["score_delta"] < 0
+    pace = current["gemini-helium-xhigh"]["pacing"]
+    assert pace["state"] == "deficit_severe"
+    assert pace["mult"] == 0.25 and pace["score_delta"] == 0
     assert (current["gpt-6.3-astra"]["pacing"]["surplus_pct"],
             current["gpt-6.3-astra"]["pacing"]["days_left"]) == (-12.4, 5.0)
     assert [pick["model"] for pick in role["next_picks"]] == ["gpt-6.3-astra"] * 3

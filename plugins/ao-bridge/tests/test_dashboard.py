@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import plistlib
@@ -7,10 +8,97 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import jsonschema
 import dashboard as bridge
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+BINDING = {
+    "candidate_key": {"type": "string", "pattern": "^[^|]+[|][^|]+[|][^|]+$"},
+    "account": {"type": "string"}, "resolved_account": {"type": "string"},
+    "binding_mode": {"enum": ["auto", "strict"]},
+    "merged_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+    "account_alias": {"type": ["string", "null"]}, "org_name": {"type": ["string", "null"]},
+    "bucket_key": {"type": "string", "pattern": "^.+::.+$"},
+}
+
+
+def closed(properties, optional=()):
+    return {"type": "object", "properties": properties, "additionalProperties": False,
+            "required": sorted(set(properties) - set(optional))}
+
+
+COMMON = {
+    **BINDING,
+    "model": {"type": "string", "not": {"pattern": "[0-9a-fA-F]{16}"}},
+    "provider": {"enum": sorted(bridge.VALID_PROVIDERS)},
+    "score": {"type": "number"},
+    "quota_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "quota_state": {"enum": sorted(bridge.VALID_QUOTA_STATES)},
+}
+CANDIDATE = closed({
+    **COMMON,
+    "channel": {"enum": sorted(bridge.VALID_CHANNELS)}, "effort": {"enum": [None, *bridge.VALID_EFFORTS]},
+    "fast": {"type": "boolean"}, "eligible": {"type": "boolean"},
+    "recommendation_eligible": {"type": "boolean"}, "weight": {"type": "number"},
+    "active": {"type": "integer", "minimum": 0}, "used": {"type": "integer", "minimum": 0},
+    "routing_effect": {"enum": ["normal", "unknown", "blocked"]},
+    "skip_reason": {"enum": [None, "cooldown", "low_quota", "auth_blocked", "account_missing",
+                             "exhausted", "ACCOUNT_REBIND_REQUIRED", "unpaired"]},
+    "pacing": {
+        "type": ["object", "null"],
+        "additionalProperties": False,
+        "properties": {
+            "state": {"enum": ["surplus_urgent", "surplus", "neutral", "deficit", "deficit_severe"]},
+            "surplus_pct": {"type": ["number", "null"]},
+            "days_left": {"type": ["number", "null"], "minimum": 0},
+            "rho": {"type": ["number", "null"], "minimum": 0, "maximum": 3},
+            "mult": {"type": "number", "minimum": 0, "maximum": 3},
+            "burst_mult": {"type": "number", "minimum": 0, "maximum": 1},
+            "score_delta": {"type": "number"},
+            "deficit_guard_disabled": {"type": "boolean"},
+            "label": {"const": "免保护"},
+            "boost_preview": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "string", "maxLength": 24, "not": {"pattern": "[0-9a-fA-F]{16}|[\\r\\n]"}},
+                ]
+            },
+        },
+    },
+}, optional=["pacing"])
+PREVIEW = closed({**COMMON, "step": {"type": "integer", "minimum": 1},
+                  "tie_band_size": {"type": "integer", "minimum": 1}})
+ROLE = closed({
+    "role": {"enum": ["worker", "planner", "reviewer"]}, "state": {"enum": ["ok", "all_blocked"]},
+    "window_minutes": {"type": "number"}, "omitted_count": {"type": "integer", "minimum": 0},
+    "candidates": {"type": "array", "items": CANDIDATE},
+    "preview": {"type": "array", "items": PREVIEW, "maxItems": 3},
+})
+DASHBOARD_SCHEMA = closed({
+    "version": {"const": 1}, "pools_path": {"type": "string"},
+    "revision": {"type": "string"}, "pools_revision": {"type": "string"},
+    "rotation": ROLE,
+    "rotation_roles": closed(dict.fromkeys(("worker", "planner", "reviewer"), ROLE), ["planner", "reviewer"]),
+    "watchdog": closed({"state": {"enum": ["healthy", "stale", "stopped", "unknown"]}}),
+    "codex": closed({"alignment": {"enum": ["aligned", "unverified", "drift", "unknown"]}}),
+    "channels": {"const": []},
+})
+
+
+def check_dashboard(data):
+    schema = DASHBOARD_SCHEMA
+    jsonschema.validate(data, schema)
+    pace = data["rotation"]["candidates"][0]["pacing"]
+    assert (pace["rho"], pace["mult"], pace["burst_mult"]) == (0, 0.25, 0.5)
+    for key, value in (("extra", 1), ("rho", 3.1), ("mult", -1), ("burst_mult", 1.1),
+                       ("boost_preview", "0123456789abcdef")):
+        bad = copy.deepcopy(data)
+        bad["rotation"]["candidates"][0]["pacing"][key] = value
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(bad, schema)
 
 
 def test_http(monkeypatch, tmp_path):
@@ -23,14 +111,15 @@ def test_http(monkeypatch, tmp_path):
     def pool(*args):
         if args[0] == "rotation":
             row = {
-                "model": model,
+                "model": model, "candidate_key": f"ao-codex|{model}|default",
                 "provider": "codex",
                 "quota_pct": 65,
                 "quota_state": "measured",
                 "eligible": True,
                 "email": "private",
                 "score": 3.0 if disabled else 2.5,
-                "pacing": {"state": "neutral" if disabled else "deficit",
+                "pacing": {"rho": 0, "mult": 0.25, "burst_mult": 0.5, "extra": "private",
+                           "state": "neutral" if disabled else "deficit",
                            "deficit_guard_disabled": disabled, "boost_preview": "private@invalid",
                            "label": "免保护" if disabled else "private"},
             }
@@ -52,6 +141,7 @@ def test_http(monkeypatch, tmp_path):
             url = "http://127.0.0.1:" + str(srv.server_port)
             assert json.load(urllib.request.urlopen(url + "/health"))["ok"]
             data = json.load(urllib.request.urlopen(url + "/v1/snapshot"))
+            check_dashboard(data)
             assert data["rotation"]["preview"][0]["model"] == model
             assert data["watchdog"]["state"] == "stopped"
             assert set(data["rotation_roles"]) == {"worker", "planner", "reviewer"}
