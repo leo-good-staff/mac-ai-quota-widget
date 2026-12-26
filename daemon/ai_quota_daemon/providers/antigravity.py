@@ -1,8 +1,10 @@
-"""Antigravity provider plugin: `agy -p /usage --output-format json` dual cards."""
+"""Antigravity provider plugin: `agy usage --output-format json` dual cards."""
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -34,7 +36,14 @@ _AUTH_KEYWORDS = (
     "unauthenticated",
     "sign in",
 )
-_UNKNOWN_FLAG_KEYWORDS = ("unknown flag", "unknown shorthand", "flag provided but not defined")
+_UNKNOWN_FLAG_KEYWORDS = (
+    "unknown flag",
+    "unknown shorthand",
+    "flag provided but not defined",
+    "flags provided but not defined",
+    "unknown subcommand",
+    "unknown command",
+)
 _TOKEN_RELATIVE_PATHS = tuple(
     Path(folder) / filename
     for folder in ("antigravity-cli", "antigravity-acp")
@@ -267,6 +276,42 @@ def _agy_env(gemini_dir: Path | None) -> dict[str, str]:
     return env
 
 
+@contextmanager
+def _no_browser_env(base_env: Mapping[str, str]) -> Iterator[dict[str, str]]:
+    """Keep quota probes, including legacy slash commands, from launching a browser."""
+    with tempfile.TemporaryDirectory(prefix="ai-quota-nobrowser-") as directory:
+        shim_dir = Path(directory)
+        shim_dir.chmod(0o700)
+        for name in ("open", "xdg-open"):
+            shim = shim_dir / name
+            shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            shim.chmod(0o755)
+        env = dict(base_env)
+        env["PATH"] = directory + os.pathsep + (env.get("PATH") or os.defpath)
+        env["BROWSER"] = "/usr/bin/true"
+        yield env
+
+
+def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        [*command, "--output-format", "json"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd="/tmp",
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        _reap_process(proc)
+        raise
+    combined = _strip_ansi(f"{err}\n{out}").casefold() if proc.returncode else ""
+    return proc.returncode, out, combined
+
+
 def _run_isolated_agy(
     agy_bin: Path, gemini_dir: Path | None, timeout: float,
 ) -> dict[str, Any]:
@@ -274,69 +319,48 @@ def _run_isolated_agy(
     os.close(fd)
     log_path = Path(raw_log)
     os.chmod(log_path, 0o600)
+    command = [str(agy_bin)]
+    if gemini_dir is not None:
+        command.append(f"--gemini_dir={gemini_dir}")
+    extra_logfile = ["--log-file", str(log_path)]
+    extra_vmodule = [*extra_logfile, "--vmodule=http_helpers=2"]
     attempts = (
-        ["--log-file", str(log_path), "--vmodule=http_helpers=2"],
-        ["--log-file", str(log_path)],
-        [],
+        [*extra_vmodule, "usage"],
+        [*extra_logfile, "usage"],
+        ["usage"],
+        [*extra_vmodule, "--print", "/usage"],
+        ["--print", "/usage"],
     )
-    proc: subprocess.Popen[str] | None = None
     try:
-        for index, extra in enumerate(attempts):
-            command = [str(agy_bin)]
-            if gemini_dir is not None:
-                command.append(f"--gemini_dir={gemini_dir}")
-            command.extend([*extra, "--print", "/usage", "--output-format", "json"])
-            try:
-                proc = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    cwd="/tmp",
-                    env=_agy_env(gemini_dir),
-                    start_new_session=True,
-                )
-                try:
-                    out, err = proc.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    _reap_process(proc)
-                    proc = None
-                    return {"error_code": "timeout"}
-            except OSError:
+        with _no_browser_env(_agy_env(gemini_dir)) as env:
+            for args in attempts:
+                rc, out, combined = _run_agy_usage([*command, *args], env, timeout)
+                if rc == 0 or not any(keyword in combined for keyword in _UNKNOWN_FLAG_KEYWORDS):
+                    break
+            else:
                 return {"error_code": "source_unavailable"}
-            finally:
-                if proc is not None and proc.poll() is None:
-                    _reap_process(proc)
-                    proc = None
-
-            combined = _strip_ansi(f"{err}\n{out}").casefold()
-            if proc.returncode != 0 and any(keyword in combined for keyword in _UNKNOWN_FLAG_KEYWORDS):
-                if index + 1 < len(attempts):
-                    proc = None
-                    continue
-                return {"error_code": "source_unavailable"}
-            log_text = ""
-            try:
-                if log_path.is_file():
-                    log_text = log_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                pass
-            if proc.returncode != 0:
-                if any(keyword in combined for keyword in _AUTH_KEYWORDS):
-                    return {"error_code": "auth_blocked", "log_text": log_text}
-                return {"error_code": "network", "log_text": log_text}
-            payload = _extract_json_payload(out)
-            buckets = _extract_buckets(payload) if payload is not None else None
-            if buckets is None and payload is not None and isinstance(payload.get("response"), str):
-                buckets = _parse_text_fallback(payload["response"])
-            if buckets is None:
-                buckets = _parse_text_fallback(out) or None
-            return {"payload": payload, "buckets": buckets, "log_text": log_text, "error_code": None}
+        log_text = ""
+        try:
+            if log_path.is_file():
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+        if rc != 0:
+            if any(keyword in combined for keyword in _AUTH_KEYWORDS):
+                return {"error_code": "auth_blocked", "log_text": log_text}
+            return {"error_code": "network", "log_text": log_text}
+        payload = _extract_json_payload(out)
+        buckets = _extract_buckets(payload) if payload is not None else None
+        if buckets is None and payload is not None and isinstance(payload.get("response"), str):
+            buckets = _parse_text_fallback(payload["response"])
+        if buckets is None:
+            buckets = _parse_text_fallback(out) or None
+        return {"payload": payload, "buckets": buckets, "log_text": log_text, "error_code": None}
+    except subprocess.TimeoutExpired:
+        return {"error_code": "timeout"}
+    except OSError:
         return {"error_code": "source_unavailable"}
     finally:
-        if proc is not None and proc.poll() is None:
-            _reap_process(proc)
         try:
             log_path.unlink(missing_ok=True)
         except OSError:
@@ -529,21 +553,6 @@ class AntigravityProvider(ProviderPlugin):
     default_timeout = 75.0
     default_retries = 1
 
-    @staticmethod
-    def _reap(proc: subprocess.Popen[str]) -> None:
-        """Kill the whole child process group so no orphan `agy` survives a timeout."""
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (AttributeError, OSError, ProcessLookupError):
-            try:
-                proc.kill()
-            except (AttributeError, OSError):
-                pass
-        try:
-            proc.wait()
-        except (AttributeError, OSError, subprocess.TimeoutExpired):
-            pass
-
     def account_capabilities(self, home: Path) -> dict[str, Any]:
         return {
             "quota_scope": "multi_isolated",
@@ -566,31 +575,17 @@ class AntigravityProvider(ProviderPlugin):
         if agy_bin is None:
             return [ChannelResult.not_configured(cid) for cid in self.channel_ids]
 
-        env = dict(os.environ)
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.Popen(
-                [str(agy_bin), "-p", "/usage", "--output-format", "json"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd="/tmp",
-                env=env,
-                start_new_session=True,
-            )
-            try:
-                out, err = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                self._reap(proc)
-                return self._pair_failure("timeout", "timeout")
+            with _no_browser_env(os.environ) as env:
+                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+                rc, out, combined = _run_agy_usage([str(agy_bin), "usage"], env, timeout)
+                if rc != 0 and any(keyword in combined for keyword in _UNKNOWN_FLAG_KEYWORDS):
+                    rc, out, combined = _run_agy_usage([str(agy_bin), "-p", "/usage"], env, timeout)
 
-            if proc.returncode != 0:
-                combined = _strip_ansi(f"{err}\n{out}").casefold()
+            if rc != 0:
                 if any(kw in combined for kw in _AUTH_KEYWORDS):
                     return self._pair_failure("auth_required", "auth_required")
-                return self._pair_failure("error", "network", detail=f"exit {proc.returncode}")
+                return self._pair_failure("error", "network", detail=f"exit {rc}")
 
             payload = _extract_json_payload(out)
             buckets = _extract_buckets(payload) if payload is not None else None
@@ -607,7 +602,7 @@ class AntigravityProvider(ProviderPlugin):
                 _build_channel_from_buckets("agy-gemini", buckets, "gemini-weekly", "gemini-5h"),
                 _build_channel_from_buckets("agy-claude", buckets, "3p-weekly", "3p-5h"),
             ]
+        except subprocess.TimeoutExpired:
+            return self._pair_failure("timeout", "timeout")
         except Exception as exc:
-            if proc is not None and proc.poll() is None:
-                self._reap(proc)
             return self._pair_failure("error", "network", detail=sanitize_error_text(str(exc)))

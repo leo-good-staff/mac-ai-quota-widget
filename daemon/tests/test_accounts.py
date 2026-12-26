@@ -153,17 +153,28 @@ def _write_agy_multi_stub(path: Path, state_file: Path) -> Path:
     script = textwrap.dedent(
         f"""\
         #!{sys.executable}
-        import json, os, sys, time
+        import json, os, stat, subprocess, sys, time
         from pathlib import Path
         STATE = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
         args = sys.argv[1:]
         gemini_dir = next((a.split("=", 1)[1] for a in args if a.startswith("--gemini_dir=")), "")
         profile_dir = gemini_dir or STATE.get("default_dir", "")
         profile = STATE.get("profiles", {{}}).get(profile_dir, STATE.get("canary", {{"returncode": 1}}))
+        browser = {{}}
+        if STATE.get("try_open"):
+            first = Path(os.environ["PATH"].split(os.pathsep)[0])
+            browser = {{"browser": os.environ.get("BROWSER"), "first": str(first),
+                "modes": [stat.S_IMODE(p.stat().st_mode) for p in (first, first / "open", first / "xdg-open")]}}
+            if profile.get("returncode") or "/usage" in args:
+                for opener in ("open", "xdg-open"):
+                    subprocess.run([opener, "https://accounts.google.com/"], check=True)
         with open(STATE["args_log"], "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({{"args": args, "gemini_dir": gemini_dir,
+            fh.write(json.dumps({{**browser, "args": args, "gemini_dir": gemini_dir,
                 "force_file": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
                 "gemini_home": os.environ.get("GEMINI_HOME")}}) + "\\n")
+        if STATE.get("legacy") and "usage" in args:
+            sys.stderr.write("unknown subcommand: usage\\n")
+            raise SystemExit(2)
         for flag in profile.get("unknown_flags", []):
             if flag in args:
                 sys.stderr.write("error: unknown flag " + flag + "\\n")
@@ -964,6 +975,63 @@ def _register_agy_ab(agy_env, capsys):
     return key_a, key_b
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_agy_quota_probes_never_open_browser(agy_env, tmp_path, monkeypatch, capsys, legacy):
+    opened = tmp_path / "opened"
+    for name in ("open", "xdg-open"):
+        opener = tmp_path / name
+        opener.write_text(f'#!/bin/sh\necho {name} >> "{opened}"\n')
+        opener.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("BROWSER", "open")
+    target = str(agy_env["dir_a"].resolve())
+    state = agy_env["state"]
+    state.update(try_open=True, legacy=legacy, default_dir=target)
+    state["canary"]["stderr"] = "Please sign in to view account usage"
+    if legacy:
+        state["profiles"][target]["unknown_flags"] = ["--vmodule=http_helpers=2"]
+    agy_env["save_state"]()
+
+    provider = AntigravityProvider()
+    anonymous = provider.fetch(agy_env["home"], 5.0)
+    assert [r.gauges[0].remaining_pct for r in anonymous] == [80.0, 40.0]
+    added = _cli(capsys, "accounts", "add", "--provider", "antigravity", "--gemini-dir", target)
+    assert added["isolation_verified"] is True
+    snapshot = _cli(capsys, "refresh-now", "--provider", "antigravity")
+    channels = {ch["id"]: ch for ch in snapshot["channels"]}
+    assert [channels[cid]["accounts"][0]["gauges"][0]["remaining_pct"]
+            for cid in ("agy-gemini", "agy-claude")] == [80.0, 40.0]
+    assert not opened.exists(), opened.read_text()
+    assert os.environ["PATH"] == str(tmp_path) and os.environ["BROWSER"] == "open"
+
+    calls = [json.loads(line) for line in agy_env["args_log"].read_text().splitlines()]
+    for call in calls:
+        assert call["browser"] == "/usr/bin/true"
+        assert call["modes"] == [0o700, 0o755, 0o755]
+        assert not Path(call["first"]).exists()
+    usage = ["usage", "--output-format", "json"]
+    anonymous_args = [c["args"] for c in calls if not c["gemini_dir"]]
+    assert anonymous_args == ([usage, ["-p", "/usage", "--output-format", "json"]] if legacy else [usage])
+    isolated = [c for c in calls if c["gemini_dir"]]
+    for is_target in (False, True):
+        probes = [c for c in isolated if (c["gemini_dir"] == target) == is_target]
+        commands = []
+        for call in probes:
+            args = call["args"][1:]
+            if "--log-file" in args:
+                assert args[0] == "--log-file"
+                args = ["--log-file", *args[2:]]
+            commands.append(args)
+        verbose = ["--log-file", "--vmodule=http_helpers=2"]
+        expected = [verbose + usage]
+        if legacy:
+            fallback = ["--print", "/usage", "--output-format", "json"]
+            expected.extend([["--log-file", *usage], usage, verbose + fallback])
+            if is_target:
+                expected.append(fallback)
+        assert commands == expected * 2  # Both add and refresh probe the canary and the account.
+
+
 def test_agy_isolated_multi_account_refresh_and_token_precheck(agy_env, capsys):
     secrets = (agy_env["email_a"], agy_env["email_b"], "subject-alpha", "subject-beta", "secret-subject")
     added_a = _cli(capsys, "accounts", "add", "--provider", "antigravity",
@@ -990,7 +1058,7 @@ def test_agy_isolated_multi_account_refresh_and_token_precheck(agy_env, capsys):
     for call in target_calls:
         args = call["args"]
         assert args[0] == "--gemini_dir=" + str(agy_env["dir_a"].resolve())
-        assert "--gemini-dir" not in args and "--print" in args
+        assert "--gemini-dir" not in args and args[-3:] == ["usage", "--output-format", "json"]
         assert call["force_file"] == "true" and call["gemini_home"] == str(agy_env["dir_a"].resolve())
         if "--log-file" in args:
             assert not Path(args[args.index("--log-file") + 1]).exists()
@@ -1218,7 +1286,7 @@ def test_agy_anonymous_dual_buckets_and_no_history_carry(tmp_path: Path, monkeyp
 
     # Verify CLI never passed --app-data-dir or --profile
     invocations = [json.loads(line) for line in args_log.read_text().splitlines()]
-    assert invocations == [["-p", "/usage", "--output-format", "json"]]
+    assert invocations == [["usage", "--output-format", "json"]]
 
     # Legacy files left intact
     assert sel_gem.read_bytes() == gem_bytes
